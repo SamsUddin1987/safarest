@@ -54,6 +54,236 @@
         return JSON.parse(JSON.stringify(value));
     }
 
+    // Path Extrusion creates THREE.ExtrudeGeometry with a CurvePath in its
+    // constructor parameters. Three.js r128 ObjectLoader cannot reliably
+    // reconstruct that CurvePath from Object3D.toJSON(). Persist the finished
+    // vertices as ordinary BufferGeometry instead; the mesh no longer needs
+    // its construction-time Shape or CurvePath to render.
+    function bufferGeometryJSON(geometry, uuid) {
+        if (!geometry || !global.THREE || !global.THREE.BufferGeometry) {
+            throw new Error('Cannot serialize Path Extrusion: Three.js BufferGeometry is unavailable.');
+        }
+        const buffer = new global.THREE.BufferGeometry();
+        buffer.copy(geometry);
+        const json = buffer.toJSON();
+        json.uuid = uuid || geometry.uuid;
+        json.type = 'BufferGeometry';
+        if (geometry.name) json.name = geometry.name;
+        if (geometry.userData && Object.keys(geometry.userData).length) {
+            json.userData = cloneJSON(geometry.userData);
+        }
+        buffer.dispose();
+        return json;
+    }
+
+    function serializeEntity(object) {
+        // Object3D.toJSON() delegates to ExtrudeGeometry.toJSON(). In Three.js
+        // r128 that method calls parameters.extrudePath.toJSON() whenever the
+        // parameter exists. Older/live Path Extrusion meshes may still hold a
+        // CurvePath without a toJSON method, so temporarily remove that
+        // construction-only parameter while serializing. The finished sweep
+        // vertices are preserved below as BufferGeometry, and the live
+        // geometry parameters are restored immediately afterwards.
+        const geometries = new Map();
+        const derivedGeometryIds = new Set();
+        const strippedExtrudePaths = [];
+        if (object && typeof object.traverse === 'function') {
+            object.traverse(function (child) {
+                if (!child) return;
+                const isDerivedEdge =
+                    child !== object &&
+                    child.userData &&
+                    child.userData.isCadSolidEdges;
+                if (child.geometry && child.geometry.uuid) {
+                    if (isDerivedEdge) derivedGeometryIds.add(child.geometry.uuid);
+                    else geometries.set(child.geometry.uuid, child.geometry);
+                }
+                const geometry = child.geometry;
+
+                if (geometry && geometry.type === 'ExtrudeGeometry' && geometry.parameters) {
+
+                    // Three.js r128 stores extrudePath inside parameters.options.
+                    const options = geometry.parameters.options;
+
+                    if (
+                        options &&
+                        Object.prototype.hasOwnProperty.call(options, 'extrudePath')
+                    ) {
+                        strippedExtrudePaths.push({
+                            target: options,
+                            value: options.extrudePath
+                        });
+
+                        delete options.extrudePath;
+                    }
+
+                    // Also handle older geometries that stored it directly.
+                    if (
+                        Object.prototype.hasOwnProperty.call(
+                            geometry.parameters,
+                            'extrudePath'
+                        )
+                    ) {
+                        strippedExtrudePaths.push({
+                            target: geometry.parameters,
+                            value: geometry.parameters.extrudePath
+                        });
+
+                        delete geometry.parameters.extrudePath;
+                    }
+                }
+            });
+        }
+
+        let json;
+        try {
+            json = object.toJSON();
+        } finally {
+            strippedExtrudePaths.forEach(function (item) {
+                item.target.extrudePath = item.value;
+            });
+        }
+        if (!Array.isArray(json.geometries) || !object.traverse) return json;
+
+        // Solid outlines are derived display helpers. They are rebuilt from
+        // the authoritative solid mesh after load, so do not persist them.
+        function removeDerivedChildren(node) {
+            if (!node || !Array.isArray(node.children)) return;
+            node.children = node.children.filter(function (child) {
+                const data = child && child.userData;
+                return !(data && data.isCadSolidEdges) &&
+                    !(child && child.name === 'SAFAR_EDGE_SOLID_OUTLINES');
+            });
+            node.children.forEach(removeDerivedChildren);
+        }
+        removeDerivedChildren(json.object);
+
+        json.geometries = json.geometries
+            .filter(function (entry) {
+                return entry && !derivedGeometryIds.has(entry.uuid);
+            })
+            .map(function (entry) {
+                if (!entry || entry.type !== 'ExtrudeGeometry') return entry;
+                const liveGeometry = geometries.get(entry.uuid);
+                if (!liveGeometry || !liveGeometry.getAttribute || !liveGeometry.getAttribute('position')) {
+                    throw new Error('Path Extrusion geometry is missing its vertex data; recreate the sweep before saving.');
+                }
+                return bufferGeometryJSON(liveGeometry, entry.uuid);
+            });
+
+        // Shape construction data is unnecessary once the finished sweep has
+        // been baked into BufferGeometry.
+        if (!json.geometries.some(function (entry) { return entry.type === 'ExtrudeGeometry'; })) {
+            delete json.shapes;
+        }
+        return json;
+    }
+
+    function removeSerializedEdgeHelpers(entityJSON) {
+        if (!entityJSON || !entityJSON.object) return;
+        const helperIds = new Set();
+        (entityJSON.geometries || []).forEach(function (entry) {
+            if (entry && entry.type === 'EdgesGeometry') helperIds.add(entry.uuid);
+        });
+        function clean(node) {
+            if (!node || !Array.isArray(node.children)) return;
+            node.children = node.children.filter(function (child) {
+                const data = child && child.userData;
+                const isHelper = (data && data.isCadSolidEdges) ||
+                    (child && child.name === 'SAFAR_EDGE_SOLID_OUTLINES') ||
+                    (child && helperIds.has(child.geometry));
+                return !isHelper;
+            });
+            node.children.forEach(clean);
+        }
+        clean(entityJSON.object);
+        entityJSON.geometries = (entityJSON.geometries || []).filter(function (entry) {
+            return entry && entry.type !== 'EdgesGeometry' && !helperIds.has(entry.uuid);
+        });
+    }
+
+    // Migrate .est files written before Path Extrusion was normalized to
+    // BufferGeometry. The legacy file stores the original Shape and path
+    // coordinates, so rebuild the sweep once, then hand ObjectLoader a plain
+    // BufferGeometry definition. This also repairs files saved by the earlier
+    // workaround that removed geometry.parameters.extrudePath.
+    function shapeFromLegacyJSON(shapeData) {
+        if (!shapeData || !Array.isArray(shapeData.curves) || !shapeData.curves.length) {
+            throw new Error('Legacy Path Extrusion file is missing its profile shape data.');
+        }
+        const shape = new global.THREE.Shape();
+        const curves = shapeData.curves;
+        const first = curves[0];
+        if (!first || !Array.isArray(first.v1)) {
+            throw new Error('Legacy Path Extrusion profile contains an unsupported curve.');
+        }
+        shape.moveTo(Number(first.v1[0]), Number(first.v1[1]));
+        curves.forEach(function (curve) {
+            if (!curve || curve.type !== 'LineCurve' || !Array.isArray(curve.v2)) {
+                throw new Error('Legacy Path Extrusion profile contains a curve type that cannot be migrated safely.');
+            }
+            shape.lineTo(Number(curve.v2[0]), Number(curve.v2[1]));
+        });
+        (shapeData.holes || []).forEach(function (holeData) {
+            if (!holeData || !Array.isArray(holeData.curves) || !holeData.curves.length) return;
+            const hole = new global.THREE.Path();
+            const holeCurves = holeData.curves;
+            if (!Array.isArray(holeCurves[0].v1)) return;
+            hole.moveTo(Number(holeCurves[0].v1[0]), Number(holeCurves[0].v1[1]));
+            holeCurves.forEach(function (curve) {
+                if (curve.type !== 'LineCurve' || !Array.isArray(curve.v2)) {
+                    throw new Error('Legacy Path Extrusion hole contains an unsupported curve type.');
+                }
+                hole.lineTo(Number(curve.v2[0]), Number(curve.v2[1]));
+            });
+            shape.holes.push(hole);
+        });
+        return shape;
+    }
+
+    function pathFromLegacyJSON(pathData) {
+        if (!pathData || !Array.isArray(pathData.curves) || !pathData.curves.length) {
+            throw new Error('Legacy Path Extrusion file is missing its path coordinates.');
+        }
+        const path = new global.THREE.CurvePath();
+        pathData.curves.forEach(function (curve) {
+            if (!curve || curve.type !== 'LineCurve3' || !Array.isArray(curve.v1) || !Array.isArray(curve.v2)) {
+                throw new Error('Legacy Path Extrusion contains an unsupported path curve. Use an open polyline path.');
+            }
+            path.add(new global.THREE.LineCurve3(
+                new global.THREE.Vector3().fromArray(curve.v1),
+                new global.THREE.Vector3().fromArray(curve.v2)
+            ));
+        });
+        return path;
+    }
+
+    function migrateLegacyExtrusionGeometries(entityJSON) {
+        if (!entityJSON || !Array.isArray(entityJSON.geometries)) return;
+        entityJSON.geometries = entityJSON.geometries.map(function (entry) {
+            if (!entry || entry.type !== 'ExtrudeGeometry') return entry;
+            const shapeId = Array.isArray(entry.shapes) ? entry.shapes[0] : null;
+            const shapeData = (entityJSON.shapes || []).find(function (item) {
+                return item && item.uuid === shapeId;
+            });
+            const options = entry.options || {};
+            const shape = shapeFromLegacyJSON(shapeData);
+            const path = pathFromLegacyJSON(options.extrudePath);
+            const geometry = new global.THREE.ExtrudeGeometry(shape, {
+                steps: Math.max(8, Math.min(128, (options.extrudePath.curves.length || 1) * 8)),
+                bevelEnabled: false,
+                curveSegments: 24,
+                extrudePath: path
+            });
+            geometry.computeVertexNormals();
+            geometry.computeBoundingBox();
+            geometry.computeBoundingSphere();
+            const result = bufferGeometryJSON(geometry, entry.uuid);
+            geometry.dispose();
+            return result;
+        });
+    }
+
     function getSpreadsheetSheets() {
         if (
             !global.luckysheet ||
@@ -85,6 +315,7 @@
         const state = context.getState();
         const objects = context.getObjects();
 
+        const sharedImagesById = new Map();
         const entities = objects.map((object, index) => {
             if (!object || typeof object.toJSON !== 'function') {
                 throw new Error(
@@ -92,8 +323,19 @@
                 );
             }
 
-            return object.toJSON();
+            const entityJSON = serializeEntity(object);
+            // Three.js Object3D.toJSON() embeds every referenced image in
+            // every entity. Textured solids often share the same four image
+            // assets, so store each image once at drawing level instead.
+            (entityJSON.images || []).forEach(function (image) {
+                if (image && image.uuid && !sharedImagesById.has(image.uuid)) {
+                    sharedImagesById.set(image.uuid, image);
+                }
+            });
+            delete entityJSON.images;
+            return entityJSON;
         });
+        const sharedImages = Array.from(sharedImagesById.values());
 
         return {
             magic: FORMAT_MAGIC,
@@ -122,7 +364,8 @@
                     ? global.SafarEdge3D.getMode() : '2D',
                 navigation3D: global.SafarEdge3D && typeof global.SafarEdge3D.getNavigationState === 'function'
                     ? global.SafarEdge3D.getNavigationState() : null,
-                entities: entities
+                entities: entities,
+                sharedImages: sharedImages
             },
 
             spreadsheet: {
@@ -289,7 +532,27 @@
         const loader = new global.THREE.ObjectLoader();
 
         const restoredObjects = data.drawing.entities.map(function (json) {
-            return loader.parse(json);
+            // Work on a detached JSON copy so opening an older project never
+            // mutates the parsed source data or the recovery snapshot.
+            const entityJSON = cloneJSON(json);
+            // Backward compatible: older .est files keep images inside each
+            // entity; newer files hold deduplicated images in drawing.sharedImages.
+            if (!Array.isArray(entityJSON.images) || !entityJSON.images.length) {
+                const sharedImageMap = new Map(
+                    (data.drawing.sharedImages || []).map(function (image) {
+                        return [image.uuid, image];
+                    })
+                );
+                const requiredImageIds = new Set(
+                    (entityJSON.textures || []).map(function (texture) { return texture.image; }).filter(Boolean)
+                );
+                entityJSON.images = Array.from(requiredImageIds)
+                    .map(function (id) { return sharedImageMap.get(id); })
+                    .filter(Boolean);
+            }
+            removeSerializedEdgeHelpers(entityJSON);
+            migrateLegacyExtrusionGeometries(entityJSON);
+            return loader.parse(entityJSON);
         });
 
         // Restore project-specific settings.

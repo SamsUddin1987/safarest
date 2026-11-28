@@ -770,29 +770,57 @@ function applyBoxSelection(r, crossing, removeMode) {
     setCommandPrompt(`${crossing ? 'Crossing' : 'Window'}: ${selectedObjects.length} object(s) selected. ${removeMode ? 'Shift removal' : 'Click to add; Shift+click to remove'}.`);
 }
 
-// Convert an entity to screen-pixel points (relative to the canvas)
+// Convert an entity to screen-pixel points (relative to the canvas).
+// CAD entities are normally Mesh/Line/Sprite objects, but imported or
+// compound entities may be Groups whose geometry lives on child objects.
+// Traverse the complete entity so one Group cannot abort the whole selection.
 function getScreenGeometry(obj) {
     const rect = renderer.domElement.getBoundingClientRect();
     const toScreen = v => {
         const p = v.clone().project(camera);
-        return { x: ((p.x + 1) / 2) * rect.width, y: ((1 - p.y) / 2) * rect.height };
+        return {
+            x: ((p.x + 1) / 2) * rect.width,
+            y: ((1 - p.y) / 2) * rect.height
+        };
     };
-    obj.updateMatrixWorld();
 
-    if (obj.isSprite) {  // text: use its bounding rectangle
-        const hw = obj.scale.x / 2, hh = obj.scale.y / 2;
-        const pts = [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]].map(([dx, dy]) =>
-            toScreen(new THREE.Vector3(obj.position.x + dx, obj.position.y + dy, 0)));
-        return { pts, filled: true };
-    }
-
-    const pos = obj.geometry.attributes.position;
+    obj.updateMatrixWorld(true);
     const pts = [];
-    for (let i = 0; i < pos.count; i++) {
-        const v = new THREE.Vector3().fromBufferAttribute(pos, i).applyMatrix4(obj.matrixWorld);
-        pts.push(toScreen(v));
-    }
-    return { pts, filled: false };
+    let filled = false;
+
+    const visit = node => {
+        if (!node || node.visible === false) return;
+
+        // Text sprites are selected by their world-space bounding rectangle.
+        if (node.isSprite) {
+            const box = new THREE.Box3().setFromObject(node);
+            if (!box.isEmpty()) {
+                const min = box.min, max = box.max;
+                [
+                    [min.x, min.y, min.z], [max.x, min.y, min.z],
+                    [max.x, max.y, max.z], [min.x, max.y, max.z]
+                ].forEach(([x, y, z]) => pts.push(toScreen(new THREE.Vector3(x, y, z))));
+                filled = true;
+            }
+            return;
+        }
+
+        const geometry = node.geometry;
+        const position = geometry && geometry.attributes && geometry.attributes.position;
+        if (position && position.count) {
+            for (let i = 0; i < position.count; i++) {
+                const worldPoint = new THREE.Vector3()
+                    .fromBufferAttribute(position, i)
+                    .applyMatrix4(node.matrixWorld);
+                pts.push(toScreen(worldPoint));
+            }
+        }
+    };
+
+    if (typeof obj.traverse === 'function') obj.traverse(visit);
+    else visit(obj);
+
+    return { pts, filled };
 }
 
 function pointInRect(p, r) {

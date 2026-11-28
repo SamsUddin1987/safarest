@@ -137,13 +137,20 @@
     function ensureSolidEdges(object) {
         if (!object || !object.geometry || !object.children) return null;
 
-        const position = object.geometry.getAttribute('position');
-        if (!position || !position.count) return null;
-
-        const positionVersion = position.version || 0;
         let edgeLines = object.children.find(child =>
             child && child.userData && child.userData.isCadSolidEdges
         );
+
+        // Outlines are derived display helpers. Avoid generating a potentially
+        // expensive line mesh while FILL is ON; build it only for FILL OFF.
+        if (solidFillEnabled) {
+            if (edgeLines) edgeLines.visible = false;
+            return edgeLines;
+        }
+
+        const position = object.geometry.getAttribute('position');
+        if (!position || !position.count) return null;
+        const positionVersion = position.version || 0;
 
         const edgePosition = edgeLines && edgeLines.geometry &&
             edgeLines.geometry.getAttribute &&
@@ -157,7 +164,7 @@
 
         if (!edgeLines) {
             edgeLines = new THREE.LineSegments(
-                new THREE.EdgesGeometry(object.geometry, 1.5),
+                new THREE.EdgesGeometry(object.geometry, 5),
                 new THREE.LineBasicMaterial({
                     color: getSolidLayerColor(object),
                     depthTest: false,
@@ -172,7 +179,7 @@
             object.add(edgeLines);
         } else if (needsGeometry) {
             if (edgeLines.geometry) edgeLines.geometry.dispose();
-            edgeLines.geometry = new THREE.EdgesGeometry(object.geometry, 1.5);
+            edgeLines.geometry = new THREE.EdgesGeometry(object.geometry, 5);
         }
 
         const rebuiltPosition = edgeLines.geometry &&
@@ -977,7 +984,7 @@
         extrudeTerminationSelect = global.document.createElement('select');
         extrudeTerminationSelect.id = 'safar-extrude-termination';
         extrudeTerminationSelect.style.cssText = extrudeDirectionSelect.style.cssText;
-        [['DISTANCE','By Distance'],['TO_OBJECT','To Object (select target solid too)']].forEach(([value,label]) => {
+        [['DISTANCE','By Distance'],['TO_OBJECT','To Object (select target solid too)'],['PATH','Along Path (select one open polyline)']].forEach(([value,label]) => {
             const option = global.document.createElement('option'); option.value=value; option.textContent=label;
             extrudeTerminationSelect.appendChild(option);
         });
@@ -1906,15 +1913,159 @@
         };
     }
 
+    function isClosedExtrusionProfile(object) {
+        if (!object || !object.userData) return false;
+        const type = String(object.userData.type || '').toLowerCase();
+        if (['rect', 'rectangle', 'square', 'circle'].includes(type)) return true;
+        if (type !== 'polyline') return false;
+        const data = object.userData;
+        if (data.closed === true || data.isClosed === true) return true;
+        const points = Array.isArray(data.points) ? data.points : [];
+        return points.length > 2 && points[0] && points[points.length - 1] &&
+            new THREE.Vector3(points[0].x, points[0].y, points[0].z)
+                .distanceTo(new THREE.Vector3(points[points.length - 1].x, points[points.length - 1].y, points[points.length - 1].z)) <= 1e-7;
+    }
+
+    function getOpenPolylinePath(object) {
+        if (!object || !object.userData || String(object.userData.type || '').toLowerCase() !== 'polyline') return null;
+        const data = object.userData;
+        if (data.closed === true || data.isClosed === true) return null;
+        const source = Array.isArray(data.points) ? data.points : [];
+        if (source.length < 2) return null;
+        object.updateMatrixWorld(true);
+        const points = [];
+        for (const value of source) {
+            const point = value && value.isVector3
+                ? value.clone()
+                : new THREE.Vector3(Number(value && value.x) || 0, Number(value && value.y) || 0, Number(value && value.z) || 0);
+            object.localToWorld(point);
+            if (!points.length || points[points.length - 1].distanceTo(point) > 1e-7) points.push(point);
+        }
+        if (points.length < 2 || points[0].distanceTo(points[points.length - 1]) <= 1e-7) return null;
+        const curve = new THREE.CurvePath();
+        curve.autoClose = false;
+        for (let i = 1; i < points.length; i++) {
+            curve.add(new THREE.LineCurve3(points[i - 1].clone(), points[i].clone()));
+        }
+        const length = curve.getLength();
+        return length > 1e-7 ? { curve, points, length, object } : null;
+    }
+
+    // Sweep one closed profile along one open polyline. The first path vertex
+    // is treated as the profile centre; the profile's current work-plane
+    // orientation is carried into the path's initial Frenet frame.
+    function buildPathExtrusionGeometry(profile, pathObject) {
+        const frame = getDrawingFrame();
+        const result = profileToShape(profile, frame);
+        const path = getOpenPolylinePath(pathObject);
+        if (!result || !path) return null;
+
+        const steps = Math.max(8, Math.min(128, (path.points.length - 1) * 8));
+        const frames = path.curve.computeFrenetFrames(steps, false);
+        const n0 = frames.normals[0];
+        const b0 = frames.binormals[0];
+        const firstTangent = path.curve.getTangentAt(0, new THREE.Vector3()).normalize();
+        const alignProfile = new THREE.Quaternion().setFromUnitVectors(frame.normal, firstTangent);
+        const profileU = frame.u.clone().applyQuaternion(alignProfile);
+        const profileV = frame.v.clone().applyQuaternion(alignProfile);
+
+        // Rebuild the 2D contour around its bounding-box centre and rotate it
+        // so the first swept section matches the source profile orientation,
+        // rotated into the plane perpendicular to the path's first tangent.
+        const contour = result.shape.getPoints(24);
+        if (!contour || contour.length < 3) return null;
+        const xs = contour.map(point => point.x), ys = contour.map(point => point.y);
+        const cx = (Math.min(...xs) + Math.max(...xs)) / 2;
+        const cy = (Math.min(...ys) + Math.max(...ys)) / 2;
+        const ux = profileU.dot(n0), uy = profileU.dot(b0);
+        const vx = profileV.dot(n0), vy = profileV.dot(b0);
+        const sweptShape = new THREE.Shape();
+        contour.forEach((point, index) => {
+            const x = point.x - cx;
+            const y = point.y - cy;
+            const tx = ux * x + vx * y;
+            const ty = uy * x + vy * y;
+            if (index === 0) sweptShape.moveTo(tx, ty);
+            else sweptShape.lineTo(tx, ty);
+        });
+        sweptShape.closePath();
+
+        const geometry = new THREE.ExtrudeGeometry(sweptShape, {
+            steps,
+            bevelEnabled: false,
+            extrudePath: path.curve,
+            curveSegments: 24
+        });
+        // The sweep is already baked into the geometry's vertices. Keep the
+        // source path in solid.userData (extrusionPathPoints), not in the
+        // transient ExtrudeGeometry parameters: Three.js project serialization
+        // expects parameters.extrudePath to implement toJSON(), while the
+        // CurvePath assembled above does not. Removing this parameter does not
+        // change the generated mesh; it makes Object3D.toJSON() save-safe.
+        if (geometry.parameters && Object.prototype.hasOwnProperty.call(geometry.parameters, 'extrudePath')) {
+            delete geometry.parameters.extrudePath;
+        }
+        geometry.computeVertexNormals();
+        geometry.computeBoundingBox();
+        geometry.computeBoundingSphere();
+        return { geometry, path, frame, result };
+    }
+
+    function extrudeAlongPath(ctx, allSelected) {
+        const profiles = allSelected.filter(isClosedExtrusionProfile);
+        const paths = allSelected.map(getOpenPolylinePath).filter(Boolean);
+        if (profiles.length !== 1 || paths.length !== 1) {
+            ctx.setPrompt('EXTRUDE PATH — Select exactly one closed profile and one open polyline path, then run EXTRUDE. The path start point is the profile centre.');
+            return false;
+        }
+        if (Math.abs(extrudeTaperAngle) > 1e-8) {
+            ctx.setPrompt('EXTRUDE PATH — Taper is not yet supported for path sweeps. Set TAPER ANGLE to 0° and try again.');
+            return false;
+        }
+        const profile = profiles[0];
+        const pathObject = paths[0].object;
+        const built = buildPathExtrusionGeometry(profile, pathObject);
+        if (!built) {
+            ctx.setPrompt('EXTRUDE PATH — Could not build the sweep. Check that the path is an open polyline with at least two distinct points.');
+            return false;
+        }
+
+        const layerName = String((profile.userData && profile.userData.layer) || '0');
+        const material = new THREE.MeshStandardMaterial({ color: 0x8aa7bd, metalness: 0.18, roughness: 0.52, side: THREE.DoubleSide });
+        material.colorWrite = solidFillEnabled;
+        const solid = new THREE.Mesh(built.geometry, material);
+        solid.castShadow = true;
+        solid.receiveShadow = true;
+        // Outlines are generated lazily by applySolidDisplay only when FILL is OFF.
+        solid.userData = {
+            type: 'solid', closed: true, is3D: true, layer: layerName,
+            profileType: String(profile.userData.type || 'polyline').toLowerCase(),
+            extrusionMode: 'PATH', extrusionPathEntityId: pathObject.uuid,
+            extrusionPathLength: built.path.length,
+            extrusionPathPoints: built.path.points.map(point => point.toArray()),
+            extrusionMetadataVersion: 1, workPlane: built.frame.name,
+            originalColor: 0x8aa7bd, colorMode: 'ByLayer', isCadSolidEdges: true
+        };
+
+        ctx.removeEntity(profile);
+        ctx.addEntity(solid, false);
+        ctx.recordReplace([profile], [solid]);
+        ctx.clearSelection();
+        ctx.setSelection([solid]);
+        applySolidDisplay();
+        refreshDimensionPanel();
+        if (global.SafarEdgeMeasurements && typeof global.SafarEdgeMeasurements.syncFromMenu === 'function') {
+            global.SafarEdgeMeasurements.syncFromMenu({ source: 'manual' });
+        }
+        ctx.setPrompt(`EXTRUDE PATH — Created one swept solid along ${built.path.length.toFixed(2)} mm of open polyline path. The source path was retained.`);
+        return true;
+    }
+
     function extrudeSelected(height) {
         const ctx = context();
 
         const allSelected = Array.from(new Set(ctx.getSelectedObjects())).filter(Boolean);
-        const selected = allSelected.filter(o =>
-            ['rect', 'rectangle', 'square', 'polyline', 'circle'].includes(
-                String((o.userData || {}).type).toLowerCase()
-            )
-        );
+        const selected = allSelected.filter(isClosedExtrusionProfile);
         const targetSolids = allSelected.filter(o => o.userData && o.userData.type === 'solid' && o.isMesh);
 
         if (!selected.length) {
@@ -1927,6 +2078,10 @@
         if (!Number.isFinite(height) || height <= 0) {
             ctx.setPrompt('EXTRUDE — Height must be a positive number in mm.');
             return false;
+        }
+
+        if (extrudeTerminationMode === 'PATH') {
+            return extrudeAlongPath(ctx, allSelected);
         }
 
         const frame = getDrawingFrame();
@@ -2184,6 +2339,14 @@
     }
 
     function buildExtrusionPreviewGeometry(profile, height) {
+        if (extrudeTerminationMode === 'PATH') {
+            const paths = context().getSelectedObjects().map(getOpenPolylinePath).filter(Boolean);
+            if (paths.length !== 1 || !isClosedExtrusionProfile(profile) || Math.abs(extrudeTaperAngle) > 1e-8) return null;
+            const swept = buildPathExtrusionGeometry(profile, paths[0].object);
+            if (!swept) return null;
+            const tangent = swept.path.curve.getTangentAt(0, new THREE.Vector3()).normalize();
+            return { geometry: swept.geometry, direction: tangent, frame: swept.frame, profile };
+        }
         const frame = getDrawingFrame();
         const result = profileToShape(profile, frame);
         if (!result) return null;
@@ -2268,11 +2431,7 @@
         clearExtrusionPreview();
         extrusionPreviewActive = true;
 
-        const selected = context().getSelectedObjects().filter(object =>
-            object && ['rect', 'rectangle', 'square', 'polyline', 'circle'].includes(
-                String((object.userData || {}).type).toLowerCase()
-            )
-        );
+        const selected = context().getSelectedObjects().filter(isClosedExtrusionProfile);
 
         if (!selected.length) {
             context().setPrompt('EXTRUDE PREVIEW — Select at least one closed profile.');
@@ -2317,7 +2476,7 @@
             extrusionPreviewGroup.add(ghost);
 
             const edges = new THREE.LineSegments(
-                new THREE.EdgesGeometry(built.geometry, 1.5),
+                new THREE.EdgesGeometry(built.geometry, 5),
                 new THREE.LineBasicMaterial({
                     color: 0x8be9ff,
                     transparent: true,
@@ -2340,11 +2499,13 @@
         const previewBox = new THREE.Box3().setFromObject(extrusionPreviewGroup);
         const origin = previewBox.getCenter(new THREE.Vector3());
         const size = previewBox.getSize(new THREE.Vector3()).length();
-        extrusionGizmoGroup = createExtrusionGizmo(
-            origin,
-            firstDirection || new THREE.Vector3(0, 0, 1),
-            Math.max(size * 0.22, 100)
-        );
+        if (extrudeTerminationMode !== 'PATH') {
+            extrusionGizmoGroup = createExtrusionGizmo(
+                origin,
+                firstDirection || new THREE.Vector3(0, 0, 1),
+                Math.max(size * 0.22, 100)
+            );
+        }
     }
 
     function chooseExtrusionGizmoDirection(name) {
@@ -2404,10 +2565,19 @@
             return;
         }
         const sharedHeight = getSharedExtrudeHeight();
-        const profiles = selected.filter(o => o && ['rect','rectangle','square','polyline','circle'].includes(String((o.userData || {}).type).toLowerCase()));
+        const profiles = selected.filter(isClosedExtrusionProfile);
         if (!profiles.length) {
-            ctx.setPrompt('EXTRUDE — Select a closed profile first.');
+            ctx.setPrompt(extrudeTerminationMode === 'PATH'
+                ? 'EXTRUDE PATH — Select one closed profile and one open polyline path.'
+                : 'EXTRUDE — Select a closed profile first.');
             return;
+        }
+        if (extrudeTerminationMode === 'PATH') {
+            const paths = selected.map(getOpenPolylinePath).filter(Boolean);
+            if (profiles.length !== 1 || paths.length !== 1) {
+                ctx.setPrompt('EXTRUDE PATH — Select exactly one closed profile and one open polyline path. The path start point is the profile centre.');
+                return;
+            }
         }
         // Phase 4 intentionally opens a preview instead of immediately
         // committing the default side-panel height.
@@ -2415,11 +2585,19 @@
         extrusionPreviewHeight = sharedHeight || extrudeHeightMm || 3000;
         if (extrudeHeightInput) extrudeHeightInput.value = String(extrusionPreviewHeight);
         updateExtrusionPreview(extrusionPreviewHeight);
-        ctx.setPrompt('EXTRUDE PREVIEW — Translucent solid shown. Enter a new height to update it, press Enter to create the solid, or Esc to cancel.');
+        ctx.setPrompt(extrudeTerminationMode === 'PATH'
+            ? 'EXTRUDE PATH PREVIEW — Review the swept profile. Press Enter to create the solid, or Esc to cancel.'
+            : 'EXTRUDE PREVIEW — Translucent solid shown. Enter a new height to update it, press Enter to create the solid, or Esc to cancel.');
         ctx.setPendingCommand({
             name: 'EXTRUDE',
-            prompt: 'EXTRUDE — Enter a height to update preview, then press Enter again to create the solid. Esc cancels.',
+            prompt: extrudeTerminationMode === 'PATH'
+                ? 'EXTRUDE PATH — Path length controls the sweep. Press Enter to create the solid, or Esc to cancel.'
+                : 'EXTRUDE — Enter a height to update preview, then press Enter again to create the solid. Esc cancels.',
             onText: (upper, raw) => {
+                if (extrudeTerminationMode === 'PATH') {
+                    ctx.setPrompt('EXTRUDE PATH — Sweep length is controlled by the selected open polyline. Press Enter to create the solid, or Esc to cancel.');
+                    return true;
+                }
                 const height = Number(raw);
                 if (!Number.isFinite(height) || height <= 0) {
                     ctx.setPrompt('EXTRUDE — Height must be a positive number in millimetres. Enter height:');
