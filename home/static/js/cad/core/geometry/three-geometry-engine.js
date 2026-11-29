@@ -140,6 +140,7 @@
                 radiusBottom: radiusBottom,
                 height: height,
                 radialSegments: radialSegments,
+                openEnded: payload.openEnded === true,
                 unit: payload.unit || 'mm'
             }
         };
@@ -191,6 +192,16 @@
                 depth: depth,
                 bevelEnabled: bevelEnabled,
                 steps: Math.max(1, Math.floor(finiteNumber(payload.steps, 1, 'steps'))),
+                // Retain original straight-sided polygon vertices so analytical
+                // area, perimeter and volume can be calculated independently
+                // of the tessellated display mesh.
+                points: Array.isArray(payload.points)
+                    ? payload.points.map(function (point) {
+                        return Array.isArray(point)
+                            ? [Number(point[0]), Number(point[1])]
+                            : [Number(point.x), Number(point.y)];
+                    })
+                    : null,
                 unit: payload.unit || 'mm'
             }
         };
@@ -325,6 +336,384 @@
             triangleCount: triangleCount,
             volumeNote: 'Triangle-based mesh volume. Treat as an engineering solid quantity only when the mesh is closed, manifold and consistently oriented.'
         };
+    }
+
+
+    function polygonMetrics(points) {
+        if (!Array.isArray(points) || points.length < 3) return null;
+
+        let twiceArea = 0;
+        let perimeter = 0;
+
+        for (let i = 0; i < points.length; i++) {
+            const current = points[i];
+            const next = points[(i + 1) % points.length];
+
+            if (
+                !Array.isArray(current) || current.length < 2 ||
+                !Array.isArray(next) || next.length < 2 ||
+                !Number.isFinite(Number(current[0])) ||
+                !Number.isFinite(Number(current[1])) ||
+                !Number.isFinite(Number(next[0])) ||
+                !Number.isFinite(Number(next[1]))
+            ) {
+                return null;
+            }
+
+            const x1 = Number(current[0]);
+            const y1 = Number(current[1]);
+            const x2 = Number(next[0]);
+            const y2 = Number(next[1]);
+
+            twiceArea += x1 * y2 - x2 * y1;
+            perimeter += Math.hypot(x2 - x1, y2 - y1);
+        }
+
+        const area = Math.abs(twiceArea) / 2;
+        if (!Number.isFinite(area) || area <= 0 || perimeter <= 0) return null;
+
+        return { area: area, perimeter: perimeter };
+    }
+
+    function getUniformScale(mesh) {
+        const sx = Math.abs(mesh.scale.x);
+        const sy = Math.abs(mesh.scale.y);
+        const sz = Math.abs(mesh.scale.z);
+        const tolerance = 1e-8;
+
+        if (
+            Math.abs(sx - sy) > tolerance ||
+            Math.abs(sy - sz) > tolerance
+        ) {
+            return null;
+        }
+
+        return sx;
+    }
+
+    function calculateAnalyticalMetrics(mesh, definition) {
+        if (!definition || !definition.parameters) {
+            return {
+                available: false,
+                method: 'none',
+                reason: 'No engineering geometry definition is attached.'
+            };
+        }
+
+        const p = definition.parameters;
+        const unit = String(p.unit || 'mm').toLowerCase();
+        if (unit !== 'mm' && unit !== 'm') {
+            return {
+                available: false,
+                method: 'unsupported-unit',
+                reason: 'Analytical calculations currently support mm and m.'
+            };
+        }
+
+        const scale = getUniformScale(mesh);
+        if (scale === null) {
+            return {
+                available: false,
+                method: 'unsupported-nonuniform-scale',
+                reason: 'Analytical area and volume are not reported for non-uniformly scaled primitives.'
+            };
+        }
+
+        let volume = null;
+        let surfaceArea = null;
+        let method = null;
+        let assumptions = [];
+
+        if (definition.type === 'box') {
+            const width = Number(p.width);
+            const depth = Number(p.depth);
+            const height = Number(p.height);
+
+            if (![width, depth, height].every(function (v) {
+                return Number.isFinite(v) && v > 0;
+            })) {
+                return { available: false, method: 'box', reason: 'Box dimensions are missing or invalid.' };
+            }
+
+            const x = width * scale;
+            const y = depth * scale;
+            const z = height * scale;
+
+            volume = x * y * z;
+            surfaceArea = 2 * (x * y + y * z + z * x);
+            method = 'analytical-rectangular-prism';
+        } else if (definition.type === 'cylinder') {
+            const radiusTop = Number(
+                p.radiusTop === undefined ? p.radius : p.radiusTop
+            );
+            const radiusBottom = Number(
+                p.radiusBottom === undefined ? p.radius : p.radiusBottom
+            );
+            const height = Number(p.height);
+            const openEnded = p.openEnded === true;
+
+            if (
+                !Number.isFinite(radiusTop) || radiusTop <= 0 ||
+                !Number.isFinite(radiusBottom) || radiusBottom <= 0 ||
+                !Number.isFinite(height) || height <= 0
+            ) {
+                return { available: false, method: 'cylinder', reason: 'Cylinder dimensions are missing or invalid.' };
+            }
+
+            if (openEnded) {
+                return {
+                    available: false,
+                    method: 'analytical-cylinder',
+                    reason: 'Open-ended cylinders are not closed solids.'
+                };
+            }
+
+            const r1 = radiusTop * scale;
+            const r2 = radiusBottom * scale;
+            const h = height * scale;
+            const slant = Math.hypot(h, r1 - r2);
+
+            volume = Math.PI * h * (r1 * r1 + r1 * r2 + r2 * r2) / 3;
+            surfaceArea = Math.PI * (r1 + r2) * slant +
+                Math.PI * r1 * r1 + Math.PI * r2 * r2;
+            method = radiusTop === radiusBottom
+                ? 'analytical-cylinder'
+                : 'analytical-conical-frustum';
+        } else if (definition.type === 'extrusion') {
+            if (p.bevelEnabled === true) {
+                return {
+                    available: false,
+                    method: 'analytical-polygon-extrusion',
+                    reason: 'Bevelled extrusions require a separate analytical boundary calculation.'
+                };
+            }
+
+            const polygon = polygonMetrics(p.points);
+            const depth = Number(p.depth);
+
+            if (!polygon || !Number.isFinite(depth) || depth <= 0) {
+                return {
+                    available: false,
+                    method: 'analytical-polygon-extrusion',
+                    reason: 'A valid straight-sided polygon and positive depth are required.'
+                };
+            }
+
+            const factor = scale;
+            const baseArea = polygon.area * factor * factor;
+            const perimeter = polygon.perimeter * factor;
+            const extrusionDepth = depth * factor;
+
+            volume = baseArea * extrusionDepth;
+            surfaceArea = 2 * baseArea + perimeter * extrusionDepth;
+            method = 'analytical-polygon-extrusion';
+            assumptions.push('Straight-sided, closed, non-self-intersecting polygon without holes or bevels.');
+        } else {
+            return {
+                available: false,
+                method: 'unsupported-geometry',
+                reason: 'No analytical formula is registered for geometry type "' + definition.type + '".'
+            };
+        }
+
+        const toM3 = unit === 'mm' ? 1e9 : 1;
+        const toM2 = unit === 'mm' ? 1e6 : 1;
+
+        return {
+            available: true,
+            method: method,
+            unit: unit,
+            volume: volume,
+            volumeM3: volume / toM3,
+            surfaceArea: surfaceArea,
+            surfaceAreaM2: surfaceArea / toM2,
+            assumptions: assumptions
+        };
+    }
+
+    function validateTriangleMesh(mesh) {
+        if (
+            !mesh || !mesh.geometry ||
+            !mesh.geometry.isBufferGeometry
+        ) {
+            return {
+                available: false,
+                isClosedManifold: false,
+                isValidClosedSolid: false,
+                reason: 'A BufferGeometry mesh is required.'
+            };
+        }
+
+        const geometry = mesh.geometry;
+        const position = geometry.getAttribute('position');
+        if (!position || position.count < 3) {
+            return {
+                available: true,
+                isClosedManifold: false,
+                isValidClosedSolid: false,
+                reason: 'Position attribute is missing or incomplete.'
+            };
+        }
+
+        const index = geometry.index;
+        const triangleCount = index ? index.count / 3 : position.count / 3;
+        if (!Number.isInteger(triangleCount)) {
+            return {
+                available: true,
+                isClosedManifold: false,
+                isValidClosedSolid: false,
+                reason: 'Triangle index data is incomplete.'
+            };
+        }
+
+        const tolerance = 1e-7;
+        const edgeMap = new Map();
+        const a = new THREE.Vector3();
+        const b = new THREE.Vector3();
+        const c = new THREE.Vector3();
+        let degenerateTriangleCount = 0;
+
+        function vertexKey(vertexIndex) {
+            const v = new THREE.Vector3().fromBufferAttribute(position, vertexIndex);
+            return [
+                Math.round(v.x / tolerance),
+                Math.round(v.y / tolerance),
+                Math.round(v.z / tolerance)
+            ].join(',');
+        }
+
+        function addDirectedEdge(from, to) {
+            if (from === to) return;
+
+            const forward = from < to;
+            const key = forward ? from + '|' + to : to + '|' + from;
+            let record = edgeMap.get(key);
+
+            if (!record) {
+                record = { count: 0, forward: 0, reverse: 0 };
+                edgeMap.set(key, record);
+            }
+
+            record.count++;
+            if (forward) record.forward++;
+            else record.reverse++;
+        }
+
+        for (let i = 0; i < triangleCount; i++) {
+            const ia = index ? index.getX(i * 3) : i * 3;
+            const ib = index ? index.getX(i * 3 + 1) : i * 3 + 1;
+            const ic = index ? index.getX(i * 3 + 2) : i * 3 + 2;
+
+            a.fromBufferAttribute(position, ia);
+            b.fromBufferAttribute(position, ib);
+            c.fromBufferAttribute(position, ic);
+
+            const area2 = b.clone().sub(a).cross(c.clone().sub(a)).length();
+            if (!Number.isFinite(area2) || area2 <= 1e-12) {
+                degenerateTriangleCount++;
+            }
+
+            const ka = vertexKey(ia);
+            const kb = vertexKey(ib);
+            const kc = vertexKey(ic);
+
+            addDirectedEdge(ka, kb);
+            addDirectedEdge(kb, kc);
+            addDirectedEdge(kc, ka);
+        }
+
+        let boundaryEdgeCount = 0;
+        let nonManifoldEdgeCount = 0;
+        let orientationMismatchEdgeCount = 0;
+
+        edgeMap.forEach(function (edge) {
+            if (edge.count === 1) boundaryEdgeCount++;
+            else if (edge.count !== 2) nonManifoldEdgeCount++;
+
+            if (edge.count === 2 && (edge.forward !== 1 || edge.reverse !== 1)) {
+                orientationMismatchEdgeCount++;
+            }
+        });
+
+        const isClosedManifold =
+            boundaryEdgeCount === 0 && nonManifoldEdgeCount === 0;
+
+        const metrics = calculateMeshMetrics(mesh, {
+            unit: mesh.userData &&
+                mesh.userData.safarGeometry &&
+                mesh.userData.safarGeometry.parameters &&
+                mesh.userData.safarGeometry.parameters.unit
+                ? mesh.userData.safarGeometry.parameters.unit
+                : 'mm'
+        });
+
+        const hasNonZeroVolume = Math.abs(metrics.signedVolume) > 1e-12;
+        const isValidClosedSolid =
+            isClosedManifold &&
+            orientationMismatchEdgeCount === 0 &&
+            degenerateTriangleCount === 0 &&
+            hasNonZeroVolume;
+
+        return {
+            available: true,
+            isClosedManifold: isClosedManifold,
+            isValidClosedSolid: isValidClosedSolid,
+            boundaryEdgeCount: boundaryEdgeCount,
+            nonManifoldEdgeCount: nonManifoldEdgeCount,
+            orientationMismatchEdgeCount: orientationMismatchEdgeCount,
+            degenerateTriangleCount: degenerateTriangleCount,
+            triangleCount: triangleCount,
+            signedVolume: metrics.signedVolume,
+            note: 'Topology validation is based on position-welded triangle edges; it is a mesh diagnostic, not an OCCT B-Rep validity check.'
+        };
+    }
+
+    function measureGeometry(mesh, options) {
+        options = options || {};
+        const definition = manager.getDefinition(mesh);
+        const measurementOptions = Object.assign({}, options, {
+            unit: options.unit || (
+                definition && definition.parameters && definition.parameters.unit
+                    ? definition.parameters.unit
+                    : 'mm'
+            )
+        });
+        const meshMetrics = calculateMeshMetrics(mesh, measurementOptions);
+        const analytical = calculateAnalyticalMetrics(mesh, definition);
+        const validation = validateTriangleMesh(mesh);
+
+        let comparison = {
+            available: false,
+            reason: 'Analytical measurement is unavailable.'
+        };
+
+        if (analytical.available && meshMetrics.volumeM3 !== null) {
+            const difference = meshMetrics.volumeM3 - analytical.volumeM3;
+            const absoluteDifference = Math.abs(difference);
+            const percentageDifference = analytical.volumeM3 === 0
+                ? null
+                : absoluteDifference / analytical.volumeM3 * 100;
+
+            comparison = {
+                available: true,
+                analyticalVolumeM3: analytical.volumeM3,
+                meshVolumeM3: meshMetrics.volumeM3,
+                differenceM3: difference,
+                absoluteDifferenceM3: absoluteDifference,
+                percentageDifference: percentageDifference
+            };
+        }
+
+        return Object.assign({}, meshMetrics, {
+            analytical: analytical,
+            validation: validation,
+            comparison: comparison,
+            quantityStatus: validation.isValidClosedSolid && analytical.available
+                ? 'analytical-and-mesh-validated'
+                : analytical.available
+                    ? 'analytical-available-mesh-not-validated'
+                    : 'mesh-estimate-only'
+        });
     }
 
     function resolveCurrentLayer(options) {
@@ -483,7 +872,10 @@
             }, payload, options);
         },
 
-        measure: calculateMeshMetrics,
+        measure: measureGeometry,
+        measureMesh: calculateMeshMetrics,
+        validateMesh: validateTriangleMesh,
+        calculateAnalyticalMetrics: calculateAnalyticalMetrics,
 
         dispose: function (object) {
             if (!object) return false;
