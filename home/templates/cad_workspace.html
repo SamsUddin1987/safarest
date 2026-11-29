@@ -781,6 +781,8 @@
 <!-- CORE -->
 <script src="{% static 'js/cad/core/cad-registry.js' %}?v=20261123-5"></script>
 <script src="{% static 'js/cad/core/cad-core.js' %}?v=20261128-hide-selection-stretch-grips-move-copy-1"></script>
+<script src="{% static 'js/cad/core/geometry/geometry-types.js' %}?v=20261129-day3-1"></script>
+<script src="{% static 'js/cad/core/geometry/geometry-manager.js' %}?v=20261129-day3-1"></script>
 
 <!-- DRAW COMMANDS -->
 <!-- INDEPENDENT DRAW COMMANDS -->
@@ -846,7 +848,7 @@
 <!-- CAD CLOSED-POLYLINE MEASUREMENT TAKEOFF -->
 <script src="{% static 'js/cad/io/cad-measurement-takeoff.js' %}?v=20261127-measurement-audit-1"></script>
 <script src="{% static 'js/cad/interaction/cad-split-view.js' %}?v=20261126-split-2"></script>
-<script src="{% static 'js/cad/interaction/cad-3d-modeling.js' %}?v=20261128-phase4-multiprofile-preview-1"></script>
+<script src="{% static 'js/cad/interaction/cad-3d-modeling.js' %}?v=20261129-day4-geometry-metadata-1"></script>
 
 <script>
 // ============================================
@@ -1043,7 +1045,10 @@ document.addEventListener("DOMContentLoaded", function() {
             data: [{
                 name: "{{ tool_title|escapejs }}",
                 status: 1,
-                celldata: []
+                order: 0,
+                index: "sheet_1",
+                celldata: [],
+                config: {}
             }],
             // Connect the initial workbook to the local .est AutoSave system.
             hook: window.SafarEdgeProjectFiles.createSpreadsheetHooks()

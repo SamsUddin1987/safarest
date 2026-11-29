@@ -9,6 +9,55 @@
     const THREE = global.THREE;
     if (!CAD || !THREE) throw new Error('SAFAR EDGE 3D: CAD core or Three.js is unavailable.');
 
+
+    // Attach the independent engineering geometry definition after the legacy
+    // CAD userData has been populated. Keep this metadata additive: existing
+    // solid properties used by rendering, selection and project files remain intact.
+    function attachEngineeringGeometry(solid, options) {
+        const manager = global.SafarEdgeGeometry;
+        if (!manager || typeof manager.attachNew !== 'function') {
+            console.warn('SAFAR EDGE: Geometry manager is unavailable; solid created without engineering metadata.');
+            return false;
+        }
+
+        options = options || {};
+        const data = solid && solid.userData ? solid.userData : {};
+        const position = solid && solid.position ? solid.position : { x: 0, y: 0, z: 0 };
+        const rotation = solid && solid.rotation ? solid.rotation : { x: 0, y: 0, z: 0 };
+        const scale = solid && solid.scale ? solid.scale : { x: 1, y: 1, z: 1 };
+
+        try {
+            manager.attachNew(solid, {
+                type: options.type || 'extrusion',
+                representation: 'mesh',
+                name: options.name || 'CAD Solid',
+                engine: 'three',
+                operation: options.operation || 'extrusion',
+                sourceEntityId: options.sourceEntityId || null,
+                category: options.category || 'unclassified-solid',
+                parameters: options.parameters || {},
+                transform: {
+                    position: { x: Number(position.x) || 0, y: Number(position.y) || 0, z: Number(position.z) || 0 },
+                    rotation: { x: Number(rotation.x) || 0, y: Number(rotation.y) || 0, z: Number(rotation.z) || 0 },
+                    scale: { x: Number(scale.x) || 1, y: Number(scale.y) || 1, z: Number(scale.z) || 1 }
+                },
+                engineering: {
+                    category: options.category || 'unclassified-solid',
+                    properties: {
+                        layer: data.layer || '0',
+                        profileType: data.profileType || 'unknown',
+                        extrusionMode: data.extrusionMode || 'DISTANCE',
+                        measurementStatus: 'not-classified'
+                    }
+                }
+            });
+            return true;
+        } catch (error) {
+            console.error('SAFAR EDGE: Could not attach engineering geometry metadata.', error);
+            return false;
+        }
+    }
+
     // SAFAR EDGE now runs as one continuous 3D model workspace.
     let mode = '3D';
     let activeStandardView = 'top';
@@ -2047,6 +2096,21 @@
             originalColor: 0x8aa7bd, colorMode: 'ByLayer', isCadSolidEdges: true
         };
 
+        attachEngineeringGeometry(solid, {
+            type: 'sweep',
+            name: 'Path Extrusion',
+            operation: 'path-extrusion',
+            sourceEntityId: profile.uuid,
+            parameters: {
+                profileType: solid.userData.profileType,
+                pathEntityId: pathObject.uuid,
+                pathLength: built.path.length,
+                pathPoints: built.path.points.map(point => point.toArray()),
+                workPlane: built.frame.name,
+                unit: 'mm'
+            }
+        });
+
         ctx.removeEntity(profile);
         ctx.addEntity(solid, false);
         ctx.recordReplace([profile], [solid]);
@@ -2261,6 +2325,26 @@
                 colorMode: 'ByLayer',
                 isCadSolidEdges: true
             };
+
+            attachEngineeringGeometry(solid, {
+                type: 'extrusion',
+                name: 'CAD Extrusion',
+                operation: 'profile-extrusion',
+                sourceEntityId: profile.uuid,
+                parameters: {
+                    profileType: profileType,
+                    height: depth,
+                    baseArea: result.area,
+                    baseAreaFactor: factor,
+                    workPlane: frame.name,
+                    extrusionDirection: direction.clone().normalize().toArray(),
+                    extrusionOrigin: frame.origin.toArray(),
+                    extentMode: extrudeSideMode,
+                    taperAngle: extrudeTaperAngle,
+                    startOffset: startOffset,
+                    unit: 'mm'
+                }
+            });
 
             created.push({ profile, solid });
         }
