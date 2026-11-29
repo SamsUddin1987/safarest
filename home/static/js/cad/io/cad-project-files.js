@@ -624,15 +624,60 @@
         }
     }
 
-    function downloadProject(data, filename) {
+    // .est files are stored as GZIP-compressed JSON. The GZIP magic bytes
+    // (1F 8B) distinguish compressed projects from legacy plain-JSON projects.
+    // Recovery snapshots in IndexedDB remain ordinary objects.
+    async function createProjectBlob(data) {
+        const json = JSON.stringify(data);
+
+        if (typeof global.CompressionStream !== 'function') {
+            // Keep compatibility with browsers that do not support CompressionStream.
+            return new Blob([json], { type: 'application/json' });
+        }
+
+        const source = new Blob([json]).stream();
+        const compressedStream = source.pipeThrough(
+            new global.CompressionStream('gzip')
+        );
+
+        return await new Response(compressedStream, {
+            headers: { 'Content-Type': 'application/gzip' }
+        }).blob();
+    }
+
+    async function readProjectFile(file) {
+        const buffer = await file.arrayBuffer();
+        const bytes = new Uint8Array(buffer);
+
+        // GZIP signature: 1F 8B. Files without it are legacy JSON .est files.
+        const isGzip = bytes.length >= 2 &&
+            bytes[0] === 0x1f &&
+            bytes[1] === 0x8b;
+
+        if (isGzip) {
+            if (typeof global.DecompressionStream !== 'function') {
+                throw new Error(
+                    'This compressed SAFAR EDGE project requires a browser with GZIP decompression support. Please open it in a current Chrome or Edge browser.'
+                );
+            }
+
+            const decompressed = new Blob([buffer])
+                .stream()
+                .pipeThrough(new global.DecompressionStream('gzip'));
+
+            const json = await new Response(decompressed).text();
+            return JSON.parse(json);
+        }
+
+        return JSON.parse(new TextDecoder().decode(buffer));
+    }
+
+    async function downloadProject(data, filename) {
         const finalName = filename.toLowerCase().endsWith('.est')
             ? filename
             : filename + '.est';
 
-        const blob = new Blob(
-            [JSON.stringify(data, null, 2)],
-            { type: 'application/json' }
-        );
+        const blob = await createProjectBlob(data);
 
         const url = URL.createObjectURL(blob);
         const link = document.createElement('a');
@@ -654,12 +699,7 @@
         const writable = await handle.createWritable();
 
         try {
-            await writable.write(
-                new Blob(
-                    [JSON.stringify(data, null, 2)],
-                    { type: 'application/json' }
-                )
-            );
+            await writable.write(await createProjectBlob(data));
 
             await writable.close();
         } catch (error) {
@@ -713,7 +753,7 @@
         // Save therefore downloads an updated copy using the same filename.
         if (typeof global.showSaveFilePicker !== 'function') {
             const data = buildProjectData();
-            downloadProject(data, currentFileName);
+            await downloadProject(data, currentFileName);
             isDirty = false;
             lastAutoSavedVersion = dirtyVersion;
             currentFileHandle = null;
@@ -782,7 +822,7 @@
         const filename = currentFileName || 'Untitled.est';
         const data = buildProjectData();
 
-        downloadProject(data, filename);
+        await downloadProject(data, filename);
         currentFileName = filename;
         currentFileHandle = null;
         isDirty = false;
@@ -797,8 +837,7 @@
     }
 
     async function openProjectFile(file, handle = null) {
-        const text = await file.text();
-        const data = JSON.parse(text);
+        const data = await readProjectFile(file);
 
         loadProjectData(data);
 
