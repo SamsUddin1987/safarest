@@ -32,6 +32,9 @@
 
     let syncTimer = null;
     let isSyncing = false;
+    let autoSyncRetryCount = 0;
+    const MAX_AUTO_SYNC_RETRIES = 12;
+    const AUTO_SYNC_RETRY_DELAY = 250;
     let hasWarnedAboutSheet = false;
     const AUTO_UPDATE_STORAGE_KEY = 'safaredge.cad.measurements.autoUpdate';
     const OUTPUT_UNIT_STORAGE_KEY = 'safaredge.cad.measurements.outputUnit';
@@ -89,6 +92,49 @@
             return global.luckysheet.getAllSheets() || [];
         } catch (_) {
             return [];
+        }
+    }
+
+    // Luckysheet can expose worksheet configuration before its internal
+    // two-dimensional cell grid is ready for setCellValue(). Check both the
+    // workbook sheet data and the active grid before attempting any writes.
+    function isSpreadsheetGridReady(targetSheet) {
+        const luckysheet = global.luckysheet;
+        if (!luckysheet ||
+            typeof luckysheet.getAllSheets !== 'function' ||
+            typeof luckysheet.getSheetData !== 'function' ||
+            typeof luckysheet.setCellValue !== 'function') {
+            return false;
+        }
+
+        try {
+            const sheets = luckysheet.getAllSheets();
+            if (!Array.isArray(sheets) || !sheets.length) return false;
+
+            const activeSheet = typeof luckysheet.getSheet === 'function'
+                ? luckysheet.getSheet()
+                : null;
+            const activeData = luckysheet.getSheetData();
+
+            const isGrid = data =>
+                Array.isArray(data) &&
+                data.length > 0 &&
+                Array.isArray(data[0]);
+
+            if (!isGrid(activeData)) return false;
+            if (activeSheet && !isGrid(activeSheet.data)) return false;
+
+            if (targetSheet) {
+                const order = sheetOrder(targetSheet, sheets);
+                if (!Number.isInteger(order) || order < 0 || order >= sheets.length) {
+                    return false;
+                }
+                if (!isGrid(targetSheet.data)) return false;
+            }
+
+            return true;
+        } catch (_) {
+            return false;
         }
     }
 
@@ -646,9 +692,21 @@
             if (manager && typeof manager.markDirty === 'function') manager.markDirty();
         }
 
-        // Force the target sheet to become active and refresh the visible grid if supported.
+        // Activate the target sheet only when it is not already active.
+        // Luckysheet may emit a merge-border warning when the active sheet is
+        // re-activated unnecessarily, even when no merged cells are present.
         if (typeof global.luckysheet.setSheetActive === 'function') {
-            global.luckysheet.setSheetActive(order);
+            const activeSheet = typeof global.luckysheet.getSheet === 'function'
+                ? global.luckysheet.getSheet()
+                : null;
+            const activeIndex = activeSheet && activeSheet.index != null
+                ? Number(activeSheet.index)
+                : NaN;
+            const targetIndex = Number(order);
+
+            if (!activeSheet || !Number.isFinite(activeIndex) || activeIndex !== targetIndex) {
+                global.luckysheet.setSheetActive(order);
+            }
         }
         if (typeof global.luckysheet.refresh === 'function') {
             try { global.luckysheet.refresh(); } catch (_) {}
@@ -696,6 +754,15 @@
 
         const ensured = ensureMeasurementSheetForManualSync();
         if (!ensured.ok) return ensured;
+
+        // Do not enter ensureHeaders()/writeMeasurementRows() until Luckysheet's
+        // internal active and target worksheet grids are fully available.
+        if (!isSpreadsheetGridReady(ensured.sheet)) {
+            return {
+                ok: false,
+                message: 'The spreadsheet is still initializing. Please wait a moment and retry.'
+            };
+        }
 
         const supportedCount = objects.reduce((count, object) => {
             try { return count + (getEntityKind(object) ? 1 : 0); }
@@ -1014,13 +1081,37 @@
         syncTimer = global.setTimeout(function () {
             syncTimer = null;
             if (!autoUpdateEnabled || isSyncing) return;
-            if (!global.luckysheet || typeof global.luckysheet.setCellValue !== 'function') return;
+
+            // A fixed timeout alone is not sufficient: Luckysheet may have
+            // created its worksheet configs but not its internal cell grid.
+            if (!isSpreadsheetGridReady()) {
+                if (autoSyncRetryCount < MAX_AUTO_SYNC_RETRIES) {
+                    autoSyncRetryCount += 1;
+                    scheduleSync(AUTO_SYNC_RETRY_DELAY);
+                } else {
+                    autoSyncRetryCount = 0;
+                    console.debug(
+                        'SAFAR EDGE automatic measurement update was deferred because the spreadsheet grid did not become ready.'
+                    );
+                }
+                return;
+            }
 
             const result = syncFromMenu({ source: 'auto' });
             if (!result || !result.ok) {
+                const notReady = result &&
+                    /spreadsheet is still initializing|spreadsheet is not ready|spreadsheet.*not ready/i.test(result.message || '');
+                if (notReady && autoSyncRetryCount < MAX_AUTO_SYNC_RETRIES) {
+                    autoSyncRetryCount += 1;
+                    scheduleSync(AUTO_SYNC_RETRY_DELAY);
+                    return;
+                }
+                autoSyncRetryCount = 0;
                 // Keep automatic updates quiet; manual MEASURE provides
                 // actionable feedback if the workbook is not ready.
                 console.debug('SAFAR EDGE automatic measurement update was skipped.', result && result.message);
+            } else {
+                autoSyncRetryCount = 0;
             }
         }, wait);
     }
@@ -1042,7 +1133,7 @@
 
         // Reconcile once on startup only if Auto Update was previously enabled.
         // Project restoration schedules another sync after its workbook is ready.
-        if (autoUpdateEnabled) scheduleSync(300);
+        if (autoUpdateEnabled) scheduleSync(500);
     }
 
     global.SafarEdgeMeasurements = {

@@ -156,10 +156,21 @@
             throw new TypeError('Extrusion requires a THREE.Shape or at least three 2D points.');
         }
 
+        const validator = global.SafarEdgeGeometryValidator;
+        if (!validator || typeof validator.validateProfile2D !== 'function') {
+            throw new Error('SAFAR EDGE Geometry Validator must load before the Three.js geometry engine.');
+        }
+
+        const profileCheck = validator.validateProfile2D(points);
+        if (!profileCheck.valid) {
+            throw new TypeError('Invalid extrusion profile: ' + profileCheck.errors.join(' '));
+        }
+
+        const validPoints = profileCheck.points;
         const shape = new THREE.Shape();
-        points.forEach(function (point, index) {
-            const x = finiteNumber(Array.isArray(point) ? point[0] : point.x, NaN, 'point.x');
-            const y = finiteNumber(Array.isArray(point) ? point[1] : point.y, NaN, 'point.y');
+        validPoints.forEach(function (point, index) {
+            const x = finiteNumber(point[0], NaN, 'point.x');
+            const y = finiteNumber(point[1], NaN, 'point.y');
             if (index === 0) shape.moveTo(x, y);
             else shape.lineTo(x, y);
         });
@@ -875,6 +886,12 @@
         measure: measureGeometry,
         measureMesh: calculateMeshMetrics,
         validateMesh: validateTriangleMesh,
+        validateProfile: function (points, options) {
+            return global.SafarEdgeGeometryValidator.validateProfile2D(points, options);
+        },
+        validateExtrusion: function (payload) {
+            return global.SafarEdgeGeometryValidator.validateExtrusion(payload);
+        },
         calculateAnalyticalMetrics: calculateAnalyticalMetrics,
 
         dispose: function (object) {

@@ -284,6 +284,80 @@
         });
     }
 
+    function normalizeSpreadsheetSheets(sheets) {
+        if (!Array.isArray(sheets)) return [];
+
+        const normalized = sheets
+            .filter(function (sheet) {
+                return sheet && typeof sheet === 'object' && !Array.isArray(sheet);
+            })
+            .map(function (sheet, index) {
+                const item = cloneJSON(sheet);
+
+                // Luckysheet requires config to be an object on EVERY sheet.
+                // Older/recovery workbooks can contain null or missing config.
+                if (!item.config || typeof item.config !== 'object' || Array.isArray(item.config)) {
+                    item.config = {};
+                }
+
+                // Merge settings are also expected to be an object. Preserve
+                // valid merge definitions and discard only malformed entries.
+                const merge = item.config.merge;
+                if (!merge || typeof merge !== 'object' || Array.isArray(merge)) {
+                    item.config.merge = {};
+                } else {
+                    const validMerge = {};
+                    Object.keys(merge).forEach(function (key) {
+                        const cell = merge[key];
+                        if (!cell || typeof cell !== 'object' || Array.isArray(cell)) return;
+                        const r = Number(cell.r);
+                        const c = Number(cell.c);
+                        const rs = Number(cell.rs);
+                        const cs = Number(cell.cs);
+                        if (
+                            Number.isInteger(r) && r >= 0 &&
+                            Number.isInteger(c) && c >= 0 &&
+                            Number.isInteger(rs) && rs > 0 &&
+                            Number.isInteger(cs) && cs > 0
+                        ) {
+                            validMerge[key] = { ...cell, r: r, c: c, rs: rs, cs: cs };
+                        }
+                    });
+                    item.config.merge = validMerge;
+                }
+
+                // A worksheet must have a stable identity and an initial cell
+                // collection. Do not replace runtime `data` when it is present.
+                if (item.index === undefined || item.index === null || item.index === '') {
+                    item.index = 'sheet_' + (index + 1);
+                }
+                if (item.name === undefined || item.name === null || item.name === '') {
+                    item.name = 'Sheet' + (index + 1);
+                }
+                if (item.order === undefined || item.order === null || item.order === '') {
+                    item.order = index;
+                }
+                if (item.status === undefined || item.status === null) {
+                    item.status = index === 0 ? 1 : 0;
+                }
+                if (!Array.isArray(item.celldata) && !Array.isArray(item.data)) {
+                    item.celldata = [];
+                }
+
+                return item;
+            });
+
+        // At least one sheet must be active. Preserve existing active status
+        // whenever the workbook already contains one.
+        if (normalized.length && !normalized.some(function (sheet) {
+            return Number(sheet.status) === 1;
+        })) {
+            normalized[0].status = 1;
+        }
+
+        return normalized;
+    }
+
     function getSpreadsheetSheets() {
         if (
             !global.luckysheet ||
@@ -292,9 +366,9 @@
             return [];
         }
 
-        // getAllSheets() returns worksheet configurations suitable
-        // for reinitializing Luckysheet.
-        return cloneJSON(global.luckysheet.getAllSheets());
+        // Save a structurally safe workbook while retaining existing cells,
+        // formatting, valid merges, dimensions and other sheet properties.
+        return normalizeSpreadsheetSheets(global.luckysheet.getAllSheets());
     }
 
     function getCameraData() {
@@ -458,6 +532,15 @@
             throw new Error('Spreadsheet engine is not available.');
         }
 
+        // Normalise every restored worksheet before Luckysheet reads its
+        // configuration. This protects startup recovery and older .est files
+        // where a sheet may have config missing, null, or malformed merge data.
+        const safeSheets = normalizeSpreadsheetSheets(sheets);
+
+        if (!safeSheets.length) {
+            throw new Error('The project contains no valid spreadsheet worksheets.');
+        }
+
         if (typeof global.luckysheet.destroy === 'function') {
             global.luckysheet.destroy();
         }
@@ -471,7 +554,7 @@
             enableAddRow: true,
             allowCopy: true,
             showtoolbar: true,
-            data: sheets,
+            data: safeSheets,
             hook: createSpreadsheetHooks()
         });
 

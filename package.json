@@ -1,0 +1,11 @@
+{
+  "name": "safar-edge-occt-build",
+  "private": true,
+  "version": "1.0.1",
+  "scripts": {
+    "build:occt": "node scripts/build-occt.mjs"
+  },
+  "dependencies": {
+    "occt-wasm": "5.18.6"
+  }
+}

@@ -33,34 +33,54 @@
     function completeMirror(eraseOriginals, context) {
         if (!sourceObjects.length || !firstPoint || !secondPoint) return;
 
-        const matrix = mirrorMatrix(context.getThree(), firstPoint, secondPoint);
+        const matrix = mirrorMatrix(
+            context.getThree(),
+            firstPoint,
+            secondPoint
+        );
+
+        // Create all mirrored copies before modifying the originals.
         const mirroredObjects = sourceObjects.map(source => {
             const copy = context.cloneObject(source);
             context.applyMatrix([copy], matrix);
             return copy;
         });
 
-        // Record the two operations separately so existing undo/redo handlers
-        // can reverse them in the correct order.
+        // Remove originals only when the user answers Yes.
         if (eraseOriginals) {
             sourceObjects.forEach(object => {
                 if (object.material && object.material.color) {
-                    object.material.color.setHex(object.userData.originalColor || 0xffffff);
+                    object.material.color.setHex(
+                        object.userData.originalColor || 0xffffff
+                    );
                 }
+
                 context.removeEntity(object);
             });
-            undoStack.push({ type: 'delete', objs: [...sourceObjects] });
         }
 
-        mirroredObjects.forEach(object => context.addEntity(object, false));
-        undoStack.push({ type: 'add', objs: mirroredObjects });
-        redoStack = [];
+        // Add mirrored objects without creating individual history entries.
+        mirroredObjects.forEach(object => {
+            context.addEntity(object, false);
+        });
+
+        // Record the complete MIRROR operation as ONE Undo/Redo transaction.
+        // If originals are retained, an empty beforeObjects array means
+        // Undo removes the mirrored copies only.
+        context.recordReplace(
+            eraseOriginals ? sourceObjects : [],
+            mirroredObjects
+        );
 
         context.clearSelection();
+
         context.notify(
             `MIRROR — ${mirroredObjects.length} mirrored object(s) created. ` +
-            (eraseOriginals ? 'Original objects deleted.' : 'Original objects retained.')
+            (eraseOriginals
+                ? 'Original objects deleted.'
+                : 'Original objects retained.')
         );
+
         reset();
         context.finishCurrentTool();
     }
