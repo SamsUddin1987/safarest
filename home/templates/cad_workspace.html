@@ -555,7 +555,7 @@
                         <button class="cad-menu-item" onclick="window.runCADCommand('MIRROR')">Mirror (MI)</button>
                         <button class="cad-menu-item" onclick="window.runCADCommand('JOIN')">Join (J)</button>
                         <button class="cad-menu-item" onclick="window.runCADCommand('EXTRUDE')">Extrude (EXTD)</button>
-                        <button class="cad-menu-item" disabled>Offset</button>
+                        <button class="cad-menu-item" onclick="window.CAD.createContext().setTool('offset')">Offset (O)</button>
 
                         <hr>
 
@@ -786,6 +786,7 @@
 <script src="{% static 'js/cad/core/geometry/geometry-validator.js' %}?v=20261129-day8-validation-1"></script>
 <script src="{% static 'js/cad/core/geometry/three-geometry-engine.js' %}?v=20261129-day8-validation-1"></script>
 <script src="{% static 'js/cad/engines/occt-engine/occt-geometry-engine.js' %}?v=20261129-day8-occt-1"></script>
+<script src="{% static 'js/cad/engines/occt-engine/occt-primitives.js' %}?v=20261130-day8-primitives-1"></script>
 <script>
     window.SAFAR_EDGE_OCCT_WASM_URL =
         "{% static 'js/cad/engines/occt-engine/dist/occt-wasm/occt-wasm.wasm' %}";

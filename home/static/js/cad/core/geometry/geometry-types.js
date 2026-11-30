@@ -17,6 +17,10 @@
     const TYPES = Object.freeze({
         BOX: 'box',
         CYLINDER: 'cylinder',
+        SPHERE: 'sphere',
+        CONE: 'cone',
+        TORUS: 'torus',
+        ELLIPSOID: 'ellipsoid',
         EXTRUSION: 'extrusion',
         REVOLUTION: 'revolution',
         SWEEP: 'sweep',
