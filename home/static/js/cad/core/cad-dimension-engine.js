@@ -17,21 +17,23 @@
             'ISO-25': {
                 name: 'ISO-25', linearFormat: 'Decimal', displayUnit: 'mm',
                 precision: 0, angularFormat: 'Decimal Degrees', angularPrecision: 0,
-                scale: 1, dimensionScale: 1, prefix: '', suffix: '', textHeight: 2.5, arrowSize: 2.5,
+                scale: 1, dimensionScale: 1, prefix: '', suffix: '', textHeight: 200, arrowSize: 100,
                 textGap: 0.8, extensionOffset: 1.25, extensionOvershoot: 1.25,
                 dimensionColor: 'ByLayer', extensionColor: 'ByLayer', textColor: 'ByLayer',
                 layer: 'DIMENSION', lineweight: 0.18, linetype: 'Continuous',
                 textStyle: 'Standard', textFont: 'Arial', textPlacement: 'Above',
+                textOrientation: 'Along dimension line',
                 arrowType: 'Closed filled'
             },
             'CIVIL-2.5': {
                 name: 'CIVIL-2.5', linearFormat: 'Decimal', displayUnit: 'mm',
                 precision: 0, angularFormat: 'Decimal Degrees', angularPrecision: 0,
-                scale: 1, dimensionScale: 1, prefix: '', suffix: ' mm', textHeight: 2.5, arrowSize: 2.5,
+                scale: 1, dimensionScale: 1, prefix: '', suffix: ' mm', textHeight: 200, arrowSize: 100,
                 textGap: 0.8, extensionOffset: 1.25, extensionOvershoot: 1.25,
                 dimensionColor: 'ByLayer', extensionColor: 'ByLayer', textColor: 'ByLayer',
                 layer: 'DIMENSION', lineweight: 0.18, linetype: 'Continuous',
                 textStyle: 'Standard', textFont: 'Arial', textPlacement: 'Above',
+                textOrientation: 'Along dimension line',
                 arrowType: 'Closed filled'
             }
         },
@@ -56,6 +58,32 @@
         } catch (_) { return clone(defaults); }
     }
     let settings = loadSettings();
+    Object.values(settings.styles || {}).forEach(style => {
+        if (style && !style.textOrientation) style.textOrientation = 'Along dimension line';
+    });
+
+    // SAFAR EDGE: migrate legacy default dimension sizes.
+    (function migrateDefaultDimensionSizes() {
+        let changed = false;
+
+        ['ISO-25', 'CIVIL-2.5'].forEach(name => {
+            const style = settings.styles[name];
+            if (!style) return;
+
+            if (Number(style.arrowSize) === 2.5) {
+                style.arrowSize = 100;
+                changed = true;
+            }
+
+            if (Number(style.textHeight) === 2.5) {
+                style.textHeight = 200;
+                changed = true;
+            }
+        });
+
+        if (changed) save();
+    })();
+
     function save() {
         try { global.localStorage.setItem(STORAGE_KEY, JSON.stringify(settings)); }
         catch (_) { /* storage may be unavailable in private browsing */ }
@@ -147,29 +175,66 @@
     // All dimension segments use the same [start, end] pair structure.
     // The previous flattened-vector structure broke DIMANGULAR rendering.
     function addSegment(out, a, b) { out.push([vec(a), vec(b)]); }
-    function arrowSegments(out, tip, direction, size, type) {
+
+    function arrowSegments(out, tip, direction, size, type, arrowFaces) {
         const d = vec(direction).normalize();
         const n = new THREE.Vector3(-d.y, d.x, 0);
+
         const back = vec(tip).addScaledVector(d, size);
         const half = size * 0.34;
+
         const left = back.clone().addScaledVector(n, half);
         const right = back.clone().addScaledVector(n, -half);
+
         if (type === 'Open') {
-            addSegment(out, left, tip); addSegment(out, tip, right);
+            addSegment(out, left, tip);
+            addSegment(out, tip, right);
+
         } else if (type === 'Architectural tick') {
-            addSegment(out, tip.clone().addScaledVector(n, half), tip.clone().addScaledVector(n, -half));
+            addSegment(
+                out,
+                tip.clone().addScaledVector(n, half),
+                tip.clone().addScaledVector(n, -half)
+            );
+
         } else if (type === 'Dot') {
             const r = size * 0.22;
-            for (let i=0;i<12;i++) {
-                const a=i*Math.PI/6, b=(i+1)*Math.PI/6;
-                addSegment(out,
-                    new THREE.Vector3(tip.x+Math.cos(a)*r,tip.y+Math.sin(a)*r,tip.z),
-                    new THREE.Vector3(tip.x+Math.cos(b)*r,tip.y+Math.sin(b)*r,tip.z));
+
+            for (let i = 0; i < 12; i++) {
+                const a = i * Math.PI / 6;
+                const b = (i + 1) * Math.PI / 6;
+
+                addSegment(
+                    out,
+                    new THREE.Vector3(
+                        tip.x + Math.cos(a) * r,
+                        tip.y + Math.sin(a) * r,
+                        tip.z
+                    ),
+                    new THREE.Vector3(
+                        tip.x + Math.cos(b) * r,
+                        tip.y + Math.sin(b) * r,
+                        tip.z
+                    )
+                );
             }
+
         } else {
-            addSegment(out, tip, left); addSegment(out, left, right); addSegment(out, right, tip);
+            // Closed filled arrow: retain the outline and add a solid face.
+            addSegment(out, tip, left);
+            addSegment(out, left, right);
+            addSegment(out, right, tip);
+
+            if (arrowFaces) {
+                arrowFaces.push([
+                    tip.clone(),
+                    left.clone(),
+                    right.clone()
+                ]);
+            }
         }
     }
+
     function makeTextSprite(text, position, style, color) {
         const canvas = document.createElement('canvas');
         const fontPx = 64;
@@ -194,8 +259,22 @@
         sprite.userData.isDimensionText = true;
         return sprite;
     }
-    function makeEntity(segments, text, textPoint, meta, styleOverride) {
+    function getDimensionTextRotation(style, meta) {
+        let rotation = Number.isFinite(meta && meta.textRotation) ? meta.textRotation : 0;
+
+        if ((style && style.textOrientation) === 'Perpendicular to dimension line') {
+            rotation += Math.PI / 2;
+        }
+
+        // Keep dimension text upright instead of allowing upside-down labels.
+        while (rotation > Math.PI / 2) rotation -= Math.PI;
+        while (rotation < -Math.PI / 2) rotation += Math.PI;
+        return rotation;
+    }
+
+    function makeEntity(segments, text, textPoint, meta, styleOverride, arrowFaces) {
         const style = Object.assign(currentStyle(), styleOverride || {});
+        if (!style.textOrientation) style.textOrientation = 'Along dimension line';
         const layer = style.layer || 'DIMENSION';
         const dimColor = resolveColor(style.dimensionColor, layer);
         const extColor = resolveColor(style.extensionColor, layer);
@@ -232,7 +311,48 @@
                 textColor: style.textColor, lineweight: style.lineweight, linetype: style.linetype }
         };
         const sprite = makeTextSprite(text, vec(textPoint), style, textColor);
-        if (style.textPlacement === 'Aligned' && Number.isFinite(meta.textRotation)) sprite.material.rotation = meta.textRotation;
+
+        // Render closed-filled arrowheads independently of the CAD FILL setting.
+        if (arrowFaces && arrowFaces.length) {
+            const arrowVertices = [];
+
+            arrowFaces.forEach(face => {
+                arrowVertices.push(
+                    face[0].x, face[0].y, face[0].z,
+                    face[1].x, face[1].y, face[1].z,
+                    face[2].x, face[2].y, face[2].z
+                );
+            });
+
+            const arrowGeometry = new THREE.BufferGeometry();
+
+            arrowGeometry.setAttribute(
+                'position',
+                new THREE.Float32BufferAttribute(arrowVertices, 3)
+            );
+
+            arrowGeometry.computeVertexNormals();
+
+            const arrowMaterial = new THREE.MeshBasicMaterial({
+                color: dimColor,
+                side: THREE.DoubleSide,
+                depthTest: false,
+                depthWrite: false,
+                transparent: false
+            });
+
+            const filledArrows = new THREE.Mesh(
+                arrowGeometry,
+                arrowMaterial
+            );
+
+            filledArrows.renderOrder = 8999;
+            filledArrows.userData.isDimensionArrowFill = true;
+
+            entity.add(filledArrows);
+        }
+
+        sprite.material.rotation = getDimensionTextRotation(style, meta);
         entity.add(sprite);
         return entity;
     }
@@ -273,13 +393,21 @@
         const leftGap=midpoint.clone().addScaledVector(u,-gapHalf);
         const rightGap=midpoint.clone().addScaledVector(u,gapHalf);
         const segs=[[e1,e2],[e3,e4],[q1,leftGap],[rightGap,q2]];
+        const arrowFaces = [];
         const as=(Number(style.arrowSize)||2.5)*dimScale;
-        arrowSegments(segs,q1,u,as,style.arrowType);
-        arrowSegments(segs,q2,u.clone().negate(),as,style.arrowType);
+        arrowSegments(segs, q1, u, as, style.arrowType, arrowFaces);
+        arrowSegments(segs, q2, u.clone().negate(), as, style.arrowType, arrowFaces);
         const textPoint=midpoint.clone();
         if (style.textPlacement === 'Above') textPoint.addScaledVector(n,Number(style.textHeight)*0.7*dimScale);
-        const meta={type:aligned?'aligned':'linear',p1:p1.toArray(),p2:p2.toArray(),location:location.toArray(),aligned:!!aligned,measured:measured,extensionCount:2,textRotation:aligned?Math.atan2(delta.y,delta.x):0};
-        return makeEntity(segs,text,textPoint,meta,style);
+        const meta={type:aligned?'aligned':'linear',p1:p1.toArray(),p2:p2.toArray(),location:location.toArray(),aligned:!!aligned,measured:measured,extensionCount:2,textRotation:Math.atan2(u.y,u.x)};
+        return makeEntity(
+            segs,
+            text,
+            textPoint,
+            meta,
+            style,
+            arrowFaces
+        );
     }
     function createAngular(vertex, ray1, ray2, arcPoint, styleOverride) {
         vertex=vec(vertex); ray1=vec(ray1); ray2=vec(ray2); arcPoint=vec(arcPoint);
@@ -293,6 +421,7 @@
         if (test>sweep) { const t=a1; a1=a2; a2=t; sweep=Math.PI*2-sweep; }
         const radius=Math.max(1e-4,arcPoint.distanceTo(vertex));
         const segments=[];
+        const arrowFaces = [];
         const steps=Math.max(12,Math.ceil(sweep*24));
         let prev=new THREE.Vector3(vertex.x+Math.cos(a1)*radius,vertex.y+Math.sin(a1)*radius,vertex.z);
         for(let i=1;i<=steps;i++){
@@ -305,12 +434,12 @@
         addSegment(segments,vertex,end1); addSegment(segments,vertex,end2);
         const t1=new THREE.Vector3(vertex.x+Math.cos(a1)*radius,vertex.y+Math.sin(a1)*radius,vertex.z);
         const t2=new THREE.Vector3(vertex.x+Math.cos(a1+sweep)*radius,vertex.y+Math.sin(a1+sweep)*radius,vertex.z);
-        arrowSegments(segments,t1,new THREE.Vector3(-Math.sin(a1),Math.cos(a1),0),style.arrowSize*(Number(style.dimensionScale)||1),style.arrowType);
-        arrowSegments(segments,t2,new THREE.Vector3(Math.sin(a1+sweep),-Math.cos(a1+sweep),0),style.arrowSize*(Number(style.dimensionScale)||1),style.arrowType);
+        arrowSegments(segments,t1,new THREE.Vector3(-Math.sin(a1),Math.cos(a1),0),style.arrowSize*(Number(style.dimensionScale)||1),style.arrowType,arrowFaces);
+        arrowSegments(segments,t2,new THREE.Vector3(Math.sin(a1+sweep),-Math.cos(a1+sweep),0),style.arrowSize*(Number(style.dimensionScale)||1),style.arrowType,arrowFaces);
         const angle=Math.min(sweep,Math.PI*2-sweep);
         const textPoint=new THREE.Vector3(vertex.x+Math.cos(a1+sweep/2)*(radius+style.textHeight*(Number(style.dimensionScale)||1)),vertex.y+Math.sin(a1+sweep/2)*(radius+style.textHeight*(Number(style.dimensionScale)||1)),vertex.z);
         return makeEntity(segments,style.textOverride || formatAngle(angle,style),textPoint,
-            {type:'angular',vertex:vertex.toArray(),ray1:ray1.toArray(),ray2:ray2.toArray(),arcPoint:arcPoint.toArray(),radians:angle},style);
+            {type:'angular',vertex:vertex.toArray(),ray1:ray1.toArray(),ray2:ray2.toArray(),arcPoint:arcPoint.toArray(),radians:angle,textRotation:a1+sweep/2+Math.PI/2},style,arrowFaces);
     }
     function createRadial(center, radius, location, diameter, styleOverride) {
         center=vec(center); location=vec(location); radius=Math.abs(Number(radius));
@@ -322,18 +451,19 @@
         const edge=center.clone().addScaledVector(dir,radius);
         const opposite=center.clone().addScaledVector(dir,-radius);
         const segs=diameter?[[opposite,edge]]:[[center,edge]];
+        const arrowFaces = [];
         if(diameter){
-            arrowSegments(segs,edge,dir.clone().negate(),style.arrowSize*(Number(style.dimensionScale)||1),style.arrowType);
-            arrowSegments(segs,opposite,dir,style.arrowSize*(Number(style.dimensionScale)||1),style.arrowType);
+            arrowSegments(segs,edge,dir.clone().negate(),style.arrowSize*(Number(style.dimensionScale)||1),style.arrowType,arrowFaces);
+            arrowSegments(segs,opposite,dir,style.arrowSize*(Number(style.dimensionScale)||1),style.arrowType,arrowFaces);
         }else{
-            arrowSegments(segs,edge,dir.clone().negate(),style.arrowSize*(Number(style.dimensionScale)||1),style.arrowType);
+            arrowSegments(segs,edge,dir.clone().negate(),style.arrowSize*(Number(style.dimensionScale)||1),style.arrowType,arrowFaces);
         }
         const value=diameter?radius*2:radius;
         const prefix=diameter?'Ø':'R';
         const textBase=diameter?center:edge;
         const textPoint=textBase.clone().addScaledVector(new THREE.Vector3(-dir.y,dir.x,0),style.textHeight*(Number(style.dimensionScale)||1));
         return makeEntity(segs,style.textOverride || `${prefix}${formatLinear(value,style)}`,textPoint,
-            {type:diameter?'diameter':'radius',center:center.toArray(),radius:radius,location:location.toArray()},style);
+            {type:diameter?'diameter':'radius',center:center.toArray(),radius:radius,location:location.toArray(),textRotation:Math.atan2(dir.y,dir.x)},style,arrowFaces);
     }
     function createOrdinate(point, location, axis, styleOverride) {
         point=vec(point); location=vec(location);
@@ -344,7 +474,7 @@
         const val=axis==='Y'?point.y:point.x;
         const text=style.textOverride || `${axis}=${formatLinear(val,style)}`;
         const textPoint=end.clone().add(new THREE.Vector3(0,style.textHeight*(Number(style.dimensionScale)||1),0));
-        return makeEntity(segs,text,textPoint,{type:'ordinate',point:point.toArray(),location:location.toArray(),axis:axis},style);
+        return makeEntity(segs,text,textPoint,{type:'ordinate',point:point.toArray(),location:location.toArray(),axis:axis,textRotation:Math.atan2(end.y-elbow.y,end.x-elbow.x)},style);
     }
     function createCenterMark(center, radius) {
         center=vec(center); radius=Math.abs(Number(radius)||5);
@@ -454,7 +584,7 @@
         const specs={
           'Lines':[['layer','Dimension layer','select',()=>Object.keys(settings.layers)],['dimensionColor','Dimension line colour','color'],['extensionColor','Extension line colour','color'],['lineweight','Lineweight','select',()=>['ByLayer','Default','0.00','0.05','0.09','0.13','0.15','0.18','0.20','0.25','0.30','0.35','0.40','0.50','0.53','0.60','0.70','0.80','1.00','1.06','1.20','1.40','1.58','2.00','2.11']],['linetype','Linetype','select',()=>['ByLayer','Continuous','Dashed','Hidden','Center','Dotted']],['extensionOffset','Extension line offset','number'],['extensionOvershoot','Extension line overshoot','number']],
           'Symbols & Arrows':[['arrowType','Arrowhead type','select',()=>['Closed filled','Open','Dot','Architectural tick']],['arrowSize','Arrow size','number'],['centerMarkSize','Center mark size','number'],['textGap','Text gap','number']],
-          'Text':[['textFont','Text font','select',()=>['Arial','Arial Narrow','Calibri','Tahoma','Verdana','Times New Roman','Consolas']],['textHeight','Text height','number'],['textColor','Text colour','color'],['textPlacement','Text placement','select',()=>['Above','Centered','Aligned']],['textStyle','Text style','text']],
+          'Text':[['textFont','Text font','select',()=>['Arial','Arial Narrow','Calibri','Tahoma','Verdana','Times New Roman','Consolas']],['textHeight','Text height','number'],['textColor','Text colour','color'],['textPlacement','Text placement','select',()=>['Above','Centered','Aligned']],['textOrientation','Text orientation','select',()=>['Along dimension line','Perpendicular to dimension line']],['textStyle','Text style','text']],
           'Fit':[['dimensionScale','Overall dimension scale','number'],['scale','Measurement scale factor','number'],['fitMode','Fit preference','select',()=>['Best fit','Text only','Arrows only','Always keep text between extension lines']],['textOutside','Allow text outside','select',()=>['true','false']],['arrowsOutside','Allow arrows outside','select',()=>['true','false']]],
           'Primary Units':[['linearFormat','Linear unit format','select',()=>['Decimal','Architectural','Engineering','Fractional','Scientific']],['displayUnit','Display unit','select',()=>['mm','cm','m','inch','ft']],['precision','Linear precision','select',()=>['0','1','2','3','4','5','6','7','8']],['angularFormat','Angular unit format','select',()=>['Decimal Degrees','Degrees Minutes Seconds','Gradians','Radians']],['angularPrecision','Angular precision','select',()=>['0','1','2','3','4','5','6']],['prefix','Text prefix','text'],['suffix','Text suffix','text']]
         };
@@ -464,7 +594,7 @@
         function current(){return settings.styles[activeName]||currentStyle();}
         function saveVisibleToStyle(){const st=Object.assign({},settings.styles[activeName]||currentStyle());Object.keys(controls).forEach(k=>{const el=controls[k];let v=el && el.mode ? (el.mode.value==='Custom'?el.color.value:el.mode.value) : el.value;if(k==='precision'||k==='angularPrecision')v=Number(v);if(['arrowSize','centerMarkSize','textGap','textHeight','dimensionScale','scale','extensionOffset','extensionOvershoot'].includes(k))v=Number(v);if(k==='lineweight')v=v==='Default'?0:(v==='ByLayer'?'ByLayer':Number(v));if(k==='textOutside'||k==='arrowsOutside')v=v==='true';st[k]=v;});settings.styles[activeName]=st;}
         function renderTabs(){tabs.innerHTML='';tabNames.forEach(t=>{const b=document.createElement('button');b.type='button';b.className='safar-tab'+(t===activeTab?' active':'');b.textContent=t;b.onclick=()=>{saveVisibleToStyle();activeTab=t;renderTabs();renderFields();};tabs.append(b);});}
-        function renderFields(){panel.querySelectorAll('.safar-fields').forEach(x=>x.remove());const grid=document.createElement('div');grid.className='safar-grid safar-fields';const st=current();Object.keys(controls).forEach(k=>delete controls[k]);specs[activeTab].forEach(([key,label,kind])=>{let value=st[key];if(value===undefined){value=key==='centerMarkSize'?2.5:key==='fitMode'?'Best fit':key==='textOutside'||key==='arrowsOutside'?'true':'';}let el;if(kind==='select')el=ui.select(value,specs[activeTab].find(x=>x[0]===key)[3]());else if(kind==='number')el=ui.input(value,'number');else if(kind==='color'){const wrap=document.createElement('div');wrap.style.cssText='display:grid;grid-template-columns:110px 1fr;gap:7px';const mode=ui.select(String(value).startsWith('#')?'Custom':(value||'ByLayer'),['ByLayer','ByBlock','Custom']);const color=ui.input(String(value).startsWith('#')?value:getLayer(st.layer).color,'color');color.disabled=mode.value!=='Custom';mode.onchange=()=>{color.disabled=mode.value!=='Custom';};wrap.append(mode,color);el={mode,color};}else el=ui.input(value);controls[key]=el;ui.field(grid,label,el);});panel.insertBefore(grid,preview);}
+        function renderFields(){panel.querySelectorAll('.safar-fields').forEach(x=>x.remove());const grid=document.createElement('div');grid.className='safar-grid safar-fields';const st=current();Object.keys(controls).forEach(k=>delete controls[k]);specs[activeTab].forEach(([key,label,kind])=>{let value=st[key];if(value===undefined){value=key==='centerMarkSize'?2.5:key==='fitMode'?'Best fit':key==='textOrientation'?'Along dimension line':key==='textOutside'||key==='arrowsOutside'?'true':'';}let el;if(kind==='select')el=ui.select(value,specs[activeTab].find(x=>x[0]===key)[3]());else if(kind==='number')el=ui.input(value,'number');else if(kind==='color'){const wrap=document.createElement('div');wrap.style.cssText='display:grid;grid-template-columns:110px 1fr;gap:7px';const mode=ui.select(String(value).startsWith('#')?'Custom':(value||'ByLayer'),['ByLayer','ByBlock','Custom']);const color=ui.input(String(value).startsWith('#')?value:getLayer(st.layer).color,'color');color.disabled=mode.value!=='Custom';mode.onchange=()=>{color.disabled=mode.value!=='Custom';};wrap.append(mode,color);el={mode,color};}else el=ui.input(value);controls[key]=el;ui.field(grid,label,el);});panel.insertBefore(grid,preview);}
         function renderStyleList(){styleList.innerHTML='';Object.keys(settings.styles).sort().forEach(n=>{const b=document.createElement('button');b.type='button';b.className='safar-style-item'+(n===activeName?' active':'');b.textContent=n+(n===settings.currentStyle?'  ✓':'');b.onclick=()=>{saveVisibleToStyle();activeName=n;renderStyleList();renderFields();};styleList.append(b);});}
         ui.button('New style',false,()=>{saveVisibleToStyle();const n=global.prompt('New dimension style name:','CUSTOM');if(!n)return;if(settings.styles[n]){styleStatus.textContent='That style name already exists.';return;}settings.styles[n]=Object.assign({},current(),{name:n});activeName=n;renderStyleList();renderFields();});
         ui.button('Rename',false,()=>{if(activeName==='ISO-25'){styleStatus.textContent='The standard ISO-25 style is protected.';return;}const n=global.prompt('Rename style:',activeName);if(!n||settings.styles[n])return;saveVisibleToStyle();settings.styles[n]=Object.assign({},settings.styles[activeName],{name:n});delete settings.styles[activeName];if(settings.currentStyle===activeName)settings.currentStyle=n;activeName=n;renderStyleList();renderFields();});
@@ -631,7 +761,9 @@
         entity.geometry.computeBoundingBox();
         const b=entity.geometry.boundingBox;
         if(b)pos.set((b.min.x+b.max.x)/2,(b.min.y+b.max.y)/2+Number(style.textHeight)*0.7,0);
-        entity.add(makeTextSprite(String(text),pos,style,color));
+        const overrideSprite = makeTextSprite(String(text),pos,style,color);
+        overrideSprite.material.rotation = getDimensionTextRotation(style, entity.userData.dimensionData || {});
+        entity.add(overrideSprite);
         return true;
     }
     function openUnitsManager() {
@@ -671,6 +803,17 @@
                 currentLayer: projectSettings.currentLayer || '0',
                 units: Object.assign(clone(defaults.units), clone(projectSettings.units || {}))
             };
+
+            ['ISO-25', 'CIVIL-2.5'].forEach(name => {
+                const st = restored.styles[name];
+                if (!st) return;
+                if (Number(st.arrowSize) === 2.5) st.arrowSize = 100;
+                if (Number(st.textHeight) === 2.5) st.textHeight = 200;
+                if (!st.textOrientation) st.textOrientation = 'Along dimension line';
+            });
+            Object.values(restored.styles).forEach(st => {
+                if (st && !st.textOrientation) st.textOrientation = 'Along dimension line';
+            });
 
             Object.keys(settings).forEach(key => delete settings[key]);
             Object.assign(settings, restored);
