@@ -42,20 +42,43 @@
         return !!object && context.getObjects().includes(object);
     }
 
-    function isExtendable(object) {
+    function isExtendableSource(object) {
         return !!(
             object && object.userData &&
             ['line', 'polyline', 'rect'].includes(object.userData.type)
         );
     }
 
-    function getTargetAtPointer(context, excluded = []) {
-        const hits = typeof context.getObjectsAtPointer === 'function'
-            ? context.getObjectsAtPointer()
-            : [context.getObjectAtPointer()];
-        return hits.find(object =>
-            object && !excluded.includes(object) && isExtendable(object)
-        ) || null;
+    function isExtendBoundary(object) {
+        return !!(
+            object && object.userData &&
+            ['line', 'polyline', 'rect', 'circle'].includes(object.userData.type)
+        );
+    }
+
+    function getTargetAtPointer(context, point, excluded = [], boundaryMode = false) {
+        // Prefer the closest geometry to the actual CAD world-space pick.
+        // Raycaster order is not guaranteed when objects overlap.
+        const candidates = context.getObjects().filter(object =>
+            object && !excluded.includes(object) &&
+            (boundaryMode ? isExtendBoundary(object) : isExtendableSource(object))
+        );
+        let best = null;
+        let bestDistance = Infinity;
+        candidates.forEach(object => {
+            const points = Utils.pointFromGeometry(object);
+            for (let i = 1; i < points.length; i += 1) {
+                const distance = Utils.distanceToSegment(point, points[i - 1], points[i]);
+                if (distance < bestDistance) {
+                    bestDistance = distance;
+                    best = object;
+                }
+            }
+        });
+        const tolerance = context.getPickTolerance
+            ? context.getPickTolerance(24)
+            : 24;
+        return bestDistance <= tolerance ? best : null;
     }
 
     function highlightBoundary(object) {
@@ -103,9 +126,9 @@
 
         onClick(point, context) {
             if (phase === PHASE.PICK_BOUNDARY) {
-                const pickedBoundary = getTargetAtPointer(context);
+                const pickedBoundary = getTargetAtPointer(context, point, [], true);
                 if (!pickedBoundary) {
-                    context.setPrompt('EXTEND — Select a LINE, POLYLINE or RECTANGLE as the boundary.');
+                    context.setPrompt('EXTEND — Select a LINE, POLYLINE, RECTANGLE or CIRCLE as the boundary.');
                     return;
                 }
 
@@ -113,7 +136,7 @@
                 highlightBoundary(boundaryTarget);
                 phase = PHASE.PICK_SOURCE;
                 context.setPrompt(
-                    'EXTEND — Boundary selected and highlighted. Click anywhere on the LINE/POLYLINE/RECTANGLE to extend it toward this boundary.'
+                    'EXTEND — Boundary selected and highlighted. Click the source curve nearer the endpoint you want to extend.'
                 );
                 return;
             }
@@ -126,9 +149,9 @@
                     return;
                 }
 
-                const source = getTargetAtPointer(context, [boundaryTarget]);
+                const source = getTargetAtPointer(context, point, [boundaryTarget], false);
                 if (!source) {
-                    context.setPrompt('EXTEND — Click the object/endpoint to extend. The selected boundary remains highlighted.');
+                    context.setPrompt('EXTEND — Click the source curve nearer the endpoint to extend. The selected boundary remains highlighted.');
                     return;
                 }
 
@@ -159,14 +182,14 @@
             }
 
             if (phase === PHASE.QUICK) {
-                const source = getTargetAtPointer(context);
+                const source = getTargetAtPointer(context, point);
                 if (!source) {
                     context.setPrompt('EXTEND — Select an object/endpoint to extend, or press ENTER to finish.');
                     return;
                 }
 
                 const boundaries = context.getObjects().filter(object =>
-                    object !== source && isExtendable(object)
+                    object !== source && isExtendBoundary(object)
                 );
                 if (!boundaries.length) {
                     context.setPrompt('EXTEND — No other eligible boundary objects are available.');
@@ -201,7 +224,7 @@
                 // A second ENTER with no boundary selected explicitly chooses
                 // quick mode. Quick mode uses the first valid boundary only.
                 phase = PHASE.QUICK;
-                context.setPrompt('EXTEND — Automatic mode. Click an object/endpoint to extend to the first boundary ahead. Press ENTER to finish.');
+                context.setPrompt('EXTEND — Automatic mode. Click an open line/polyline/arc nearer the endpoint to extend to the first boundary ahead. Press ENTER to finish.');
                 return;
             }
 

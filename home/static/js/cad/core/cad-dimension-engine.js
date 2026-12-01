@@ -266,9 +266,12 @@
             rotation += Math.PI / 2;
         }
 
-        // Keep dimension text upright instead of allowing upside-down labels.
-        while (rotation > Math.PI / 2) rotation -= Math.PI;
-        while (rotation < -Math.PI / 2) rotation += Math.PI;
+        // Keep text readable while using the CAD convention for vertical
+        // dimension text: it must read from bottom to top. SpriteMaterial's
+        // positive quarter-turn produces that reading direction in this
+        // viewport, so preserve +90 degrees at the vertical boundary.
+        while (rotation > Math.PI / 2 + 1e-9) rotation -= Math.PI;
+        while (rotation <= -Math.PI / 2 + 1e-9) rotation += Math.PI;
         return rotation;
     }
 
@@ -286,7 +289,62 @@
             ? new THREE.LineDashedMaterial({ color: color, linewidth: lineweight,
                 dashSize: lineType === 'Center' ? 4 : 3, gapSize: lineType === 'Dotted' ? 2 : 1.5 })
             : new THREE.LineBasicMaterial({ color: color, linewidth: lineweight });
-        const mainSegments = segments.slice(extensionCount);
+        // Create the text sprite before building the dimension line so the
+        // line can be interrupted precisely beneath the text. The gap is
+        // measured along each segment using the rotated text bounding box.
+        const sprite = makeTextSprite(text, vec(textPoint), style, textColor);
+        sprite.material.rotation = getDimensionTextRotation(style, meta);
+        const textCenter = vec(textPoint);
+        const hasVisibleText = String(text || '').length > 0;
+        const textRotation = sprite.material.rotation || 0;
+        const halfWidth = sprite.scale.x * 0.5;
+        const halfHeight = sprite.scale.y * 0.5;
+        const textPadding = Math.max(0.5, (Number(style.textGap) || 0.8) * (Number(style.dimensionScale) || 1));
+
+        const mainSegments = [];
+        segments.slice(extensionCount).forEach(segment => {
+            const a = vec(segment[0]);
+            const b = vec(segment[1]);
+            const delta = b.clone().sub(a);
+            const length = delta.length();
+            if (length < 1e-9) return;
+            const direction = delta.clone().normalize();
+            const fromA = textCenter.clone().sub(a);
+            const along = fromA.dot(direction);
+            const closest = a.clone().addScaledVector(direction, Math.max(0, Math.min(length, along)));
+            const perpendicularDistance = closest.distanceTo(textCenter);
+            const segmentAngle = Math.atan2(direction.y, direction.x);
+            const angleToText = segmentAngle - textRotation;
+            const projectedHalf = Math.abs(Math.cos(angleToText)) * halfWidth +
+                Math.abs(Math.sin(angleToText)) * halfHeight + textPadding;
+            const projectedPerpendicularHalf =
+                Math.abs(Math.sin(angleToText)) * halfWidth +
+                Math.abs(Math.cos(angleToText)) * halfHeight + textPadding;
+            // Treat the text gap as an interval on the segment. Dimension
+            // lines are often already split into two pieces that meet exactly
+            // at the text midpoint (along === 0 or along === length). The old
+            // strict interior test skipped both pieces, leaving the line
+            // visible through the text. Clip each piece independently so the
+            // gap is removed even when the text centre is a shared endpoint.
+            const gapStart = along - projectedHalf;
+            const gapEnd = along + projectedHalf;
+            const intersectsText = hasVisibleText &&
+                perpendicularDistance <= Math.max(0.75, projectedPerpendicularHalf) &&
+                projectedHalf > 0 &&
+                gapEnd > 0 && gapStart < length;
+            if (!intersectsText) {
+                mainSegments.push([a, b]);
+                return;
+            }
+            const keptStart = Math.max(0, gapStart);
+            const keptEnd = Math.min(length, gapEnd);
+            if (keptStart > 0.01) {
+                mainSegments.push([a, a.clone().addScaledVector(direction, keptStart)]);
+            }
+            if (keptEnd < length - 0.01) {
+                mainSegments.push([a.clone().addScaledVector(direction, keptEnd), b]);
+            }
+        });
         const vertices = [];
         mainSegments.forEach(s => vertices.push(vec(s[0]), vec(s[1])));
         const geometry = new THREE.BufferGeometry().setFromPoints(vertices);
@@ -310,8 +368,6 @@
             properties: { dimensionColor: style.dimensionColor, extensionColor: style.extensionColor,
                 textColor: style.textColor, lineweight: style.lineweight, linetype: style.linetype }
         };
-        const sprite = makeTextSprite(text, vec(textPoint), style, textColor);
-
         // Render closed-filled arrowheads independently of the CAD FILL setting.
         if (arrowFaces && arrowFaces.length) {
             const arrowVertices = [];
@@ -352,7 +408,6 @@
             entity.add(filledArrows);
         }
 
-        sprite.material.rotation = getDimensionTextRotation(style, meta);
         entity.add(sprite);
         return entity;
     }
@@ -387,7 +442,14 @@
         const e3=p2.clone().addScaledVector(n,extOff), e4=q2.clone().addScaledVector(n,over);
         const text=style.textOverride || formatLinear(measured,style);
         const midpoint=q1.clone().add(q2).multiplyScalar(0.5);
-        const gapHalf=style.textPlacement==='Centered'
+        const textHeight = Math.max(0.1, Number(style.textHeight) || 2.5) * dimScale;
+        const estimatedTextWidth = Math.max(textHeight * 1.2, textHeight * (text.length || 1) * 0.62);
+        const fitMargin = Math.max(0.5, (Number(style.textGap) || 0.8) * dimScale);
+        const arrowClearance = (Number(style.arrowSize) || 2.5) * dimScale;
+        // If the text cannot fit between the arrowheads with readable margins,
+        // place it just outside the second arrow instead of squeezing it.
+        const textFits = estimatedTextWidth + 2 * (fitMargin + arrowClearance) <= length;
+        const gapHalf=style.textPlacement==='Centered' && textFits
             ? ((text.length * Number(style.textHeight) * 0.30) + Number(style.textGap||0))*dimScale
             : 0;
         const leftGap=midpoint.clone().addScaledVector(u,-gapHalf);
@@ -397,8 +459,25 @@
         const as=(Number(style.arrowSize)||2.5)*dimScale;
         arrowSegments(segs, q1, u, as, style.arrowType, arrowFaces);
         arrowSegments(segs, q2, u.clone().negate(), as, style.arrowType, arrowFaces);
-        const textPoint=midpoint.clone();
-        if (style.textPlacement === 'Above') textPoint.addScaledVector(n,Number(style.textHeight)*0.7*dimScale);
+        const textPoint = midpoint.clone();
+        const perpendicularText = style.textOrientation === 'Perpendicular to dimension line';
+        // Perpendicular text is centred directly on the dimension-line midpoint.
+        // Do not apply the normal "Above" offset in this mode: that offset moves
+        // the text sideways and prevents the line-gap calculation from cutting
+        // the line through the actual centre of the text.
+        if (perpendicularText) {
+            const perpendicularTextExtent = Math.max(0.1, Number(style.textHeight) || 2.5) *
+                1.35 * dimScale;
+            const perpendicularTextFits = perpendicularTextExtent +
+                2 * (fitMargin + arrowClearance) <= length;
+            if (!perpendicularTextFits) {
+                textPoint.copy(q2).addScaledVector(u, arrowClearance + fitMargin + perpendicularTextExtent * 0.5);
+            }
+        } else if (style.textPlacement === 'Above') {
+            textPoint.addScaledVector(n, Number(style.textHeight) * 0.7 * dimScale);
+        } else if (!textFits) {
+            textPoint.copy(q2).addScaledVector(u, arrowClearance + fitMargin + estimatedTextWidth * 0.5);
+        }
         const meta={type:aligned?'aligned':'linear',p1:p1.toArray(),p2:p2.toArray(),location:location.toArray(),aligned:!!aligned,measured:measured,extensionCount:2,textRotation:Math.atan2(u.y,u.x)};
         return makeEntity(
             segs,
@@ -460,9 +539,31 @@
         }
         const value=diameter?radius*2:radius;
         const prefix=diameter?'Ø':'R';
-        const textBase=diameter?center:edge;
-        const textPoint=textBase.clone().addScaledVector(new THREE.Vector3(-dir.y,dir.x,0),style.textHeight*(Number(style.dimensionScale)||1));
-        return makeEntity(segs,style.textOverride || `${prefix}${formatLinear(value,style)}`,textPoint,
+        const text=style.textOverride || `${prefix}${formatLinear(value,style)}`;
+        // Radial and diameter labels are centred on their dimension line,
+        // matching linear dimensions. Move outside the arrow only when there
+        // is insufficient room for the complete label and its clear margins.
+        const lineStart = diameter ? opposite : center;
+        const lineEnd = edge;
+        const textPoint = lineStart.clone().add(lineEnd).multiplyScalar(0.5);
+        const dimScale = Number(style.dimensionScale) || 1;
+        // Resolve text height before using it to calculate the radial label offset.
+        const textHeight = Math.max(0.1, Number(style.textHeight) || 2.5) * dimScale;
+        // For radial dimensions, Along-dimension text sits just above the
+        // radius/diameter line while remaining centred along its length.
+        // The positive 2D normal is the readable 'above' side of the line.
+        if (style.textOrientation !== 'Perpendicular to dimension line') {
+            const normal = new THREE.Vector3(-dir.y, dir.x, 0);
+            textPoint.addScaledVector(normal, Math.max(0.5, textHeight * 0.7));
+        }
+        const estimatedTextWidth = Math.max(textHeight * 1.2, textHeight * (text.length || 1) * 0.62);
+        const fitMargin = Math.max(0.5, (Number(style.textGap) || 0.8) * dimScale);
+        const arrowClearance = (Number(style.arrowSize) || 2.5) * dimScale;
+        const lineLength = lineStart.distanceTo(lineEnd);
+        if (estimatedTextWidth + 2 * (fitMargin + arrowClearance) > lineLength) {
+            textPoint.copy(lineEnd).addScaledVector(dir, arrowClearance + fitMargin + estimatedTextWidth * 0.5);
+        }
+        return makeEntity(segs,text,textPoint,
             {type:diameter?'diameter':'radius',center:center.toArray(),radius:radius,location:location.toArray(),textRotation:Math.atan2(dir.y,dir.x)},style,arrowFaces);
     }
     function createOrdinate(point, location, axis, styleOverride) {

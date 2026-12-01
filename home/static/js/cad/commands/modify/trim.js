@@ -33,14 +33,17 @@
             setPickbox(context, true);
             context.setPrompt(cuttingEdges.length
                 ? 'TRIM — Selected objects are cutting edges. Click the portion of another object to remove. ENTER/SPACE twice to finish.'
-                : 'TRIM — Click the portion of an object to remove. Other objects act as cutting edges. ENTER/SPACE twice to finish.');
+                : 'TRIM — Click a segment to remove it, or click a portion near a cutting boundary to trim. ENTER/SPACE twice to finish.');
         },
 
         onClick(point, context) {
             finishKeyCount = 0;
             const selectedEdges = cuttingEdges.filter(object => context.getObjects().includes(object));
-            const clicked = context.getObjectAtPointer() ||
-                Utils.findObjectAtPoint(context, point, selectedEdges);
+            // Prefer geometry nearest to the actual CAD pick point.
+            // Raycast picking can otherwise return a nearby cutting boundary
+            // instead of the line segment the user intended to trim.
+            const clicked = Utils.findObjectAtPoint(context, point, selectedEdges) ||
+                context.getObjectAtPointer();
 
             if (!clicked || selectedEdges.includes(clicked)) {
                 context.setPrompt('TRIM — Click a target segment, not a cutting edge.');
@@ -51,15 +54,16 @@
                 ? selectedEdges
                 : context.getObjects().filter(object => object !== clicked);
 
-            if (!boundaries.length) {
-                context.setPrompt('TRIM — No cutting edges are available. Draw or select a boundary first.');
-                return;
-            }
-
+            // A cutting boundary is optional: if the clicked segment has no
+            // intersection, TRIM removes that segment directly.
             const before = context.captureObjects([clicked]);
             const changed = Utils.trimAt(context, clicked, point, boundaries);
             if (changed) {
-                context.recordModify([clicked], before);
+                if (changed && Array.isArray(changed.replacements)) {
+                    context.recordReplace([clicked], changed.replacements);
+                } else {
+                    context.recordModify([clicked], before);
+                }
                 context.notify('TRIM — Segment trimmed. Continue or press ENTER/SPACE twice to finish.');
             } else {
                 context.setPrompt('TRIM — No intersection found on this segment.');

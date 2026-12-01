@@ -675,6 +675,29 @@
             context.addEntity(object, false);
         });
 
+        // Regenerate saved dimensions only after they have been attached to the
+        // drawing. This applies the current dimension-engine rendering rules to
+        // existing objects without changing their saved measurement definitions.
+        if (global.CAD.Dimension &&
+            typeof global.CAD.Dimension.refreshEntity === 'function') {
+            restoredObjects.forEach(function (object) {
+                if (
+                    object &&
+                    object.userData &&
+                    object.userData.type === 'dimension' &&
+                    object.userData.dimensionData
+                ) {
+                    try {
+                        global.CAD.Dimension.refreshEntity(object, false);
+                    } catch (error) {
+                        // One malformed/legacy dimension must not abort recovery
+                        // of the rest of the drawing.
+                        console.warn('SAFAR EDGE: Could not refresh one saved dimension:', error);
+                    }
+                }
+            });
+        }
+
         global.CAD.Dimension.applyLayerStates();
 
         // Restore the saved viewport and its 2D / 3D navigation mode.
