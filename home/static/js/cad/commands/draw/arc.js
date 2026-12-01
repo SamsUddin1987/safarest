@@ -1,0 +1,238 @@
+/**
+ * SAFAR EDGE — ARC
+ * Methods: 3P (default), Center-Start-End (C), Start-End-Radius (R).
+ * Uses the analytic arcData schema shared with trimmed circle segments.
+ */
+(function (global) {
+  'use strict';
+  const CAD = global.CAD, THREE = global.THREE;
+  if (!CAD || !THREE) throw new Error('ARC: CAD Registry or Three.js unavailable.');
+  const TAU = Math.PI * 2, EPS = 1e-8, SEGMENTS = 96;
+  let arcMode = '3P';
+  let activeAxes = null;
+  let activeRadius = null;
+
+  function axesForFrame() {
+    const f = global.SafarEdge3D?.getDrawingFrame?.() || {};
+    const u = (f.u?.clone?.() || new THREE.Vector3(1,0,0)).normalize();
+    const v = (f.v?.clone?.() || new THREE.Vector3(0,1,0));
+    v.addScaledVector(u, -v.dot(u)).normalize();
+    return { u, v, name: f.name || global.SafarEdge3D?.getWorkPlane?.() || 'XY' };
+  }
+  const rec = p => ({x:p.x,y:p.y,z:p.z});
+  const norm = a => ((a % TAU) + TAU) % TAU;
+  function local(p,o,a) { const d=p.clone().sub(o); return {x:d.dot(a.u),y:d.dot(a.v)}; }
+  function world(x,y,o,a) { return o.clone().addScaledVector(a.u,x).addScaledVector(a.v,y); }
+  function makePoints(d,a) {
+    const n=Math.max(2,Math.ceil(d.sweep/(TAU/SEGMENTS))), out=[];
+    for(let i=0;i<=n;i++){const t=d.startAngle+d.direction*d.sweep*i/n;
+      out.push(d.center.clone().addScaledVector(a.u,Math.cos(t)*d.radius).addScaledVector(a.v,Math.sin(t)*d.radius));}
+    return out;
+  }
+  function threePoint(p1,pm,p2,a) {
+    const b=local(pm,p1,a), c=local(p2,p1,a), d=2*(b.x*c.y-c.x*b.y);
+    if(Math.abs(d)<EPS)return null;
+    const b2=b.x*b.x+b.y*b.y, c2=c.x*c.x+c.y*c.y;
+    const ux=(b2*c.y-c2*b.y)/d;
+    const uy=(c2*b.x-b2*c.x)/d;
+    const center=world(ux,uy,p1,a), radius=Math.hypot(ux,uy);
+    if(!(radius>EPS))return null;
+    const s=Math.atan2(-uy,-ux), m=Math.atan2(b.y-uy,b.x-ux), e=Math.atan2(c.y-uy,c.x-ux);
+    const ccw=norm(e-s), middle=norm(m-s), direction=middle<=ccw+1e-7?1:-1;
+    const sweep=direction===1?ccw:norm(s-e);
+    return sweep>EPS&&sweep<TAU-EPS?{center,radius,startAngle:s,sweep,direction}:null;
+  }
+  function centerStartEnd(center,start,end,a) {
+    // AutoCAD-style Center-Start-End: the centre-to-start distance fixes
+    // the radius; the end click supplies only the ending direction/angle.
+    // Project the end direction onto the start radius instead of requiring
+    // the user to click at exactly the same radial distance.
+    const s=local(start,center,a), e=local(end,center,a), rs=Math.hypot(s.x,s.y), re=Math.hypot(e.x,e.y);
+    if(!(rs>EPS)||!(re>EPS))return null;
+    const sa=Math.atan2(s.y,s.x), ea=Math.atan2(e.y,e.x), sweep=norm(ea-sa);
+    return sweep>EPS?{center:center.clone(),radius:rs,startAngle:sa,sweep,direction:1}:null;
+  }
+  function startEndRadius(start,end,radius,a) {
+    // AutoCAD-style Start-End-Radius. A positive radius creates the minor
+    // counter-clockwise arc. The center is calculated from the chord and radius.
+    const p=local(end,start,a), chord=Math.hypot(p.x,p.y), r=Math.abs(radius);
+    if(!(chord>EPS)||!(r>EPS)||r<chord/2-EPS)return null;
+    const mx=p.x/2, my=p.y/2;
+    const h=Math.sqrt(Math.max(0,r*r-chord*chord/4));
+    const nx=-p.y/chord, ny=p.x/chord;
+    const candidates=[
+      {x:mx+nx*h,y:my+ny*h},
+      {x:mx-nx*h,y:my-ny*h}
+    ];
+    const scored=candidates.map(c=>{
+      const sa=Math.atan2(-c.y,-c.x);
+      const ea=Math.atan2(p.y-c.y,p.x-c.x);
+      const sweep=norm(ea-sa);
+      return {center:world(c.x,c.y,start,a),radius:r,startAngle:sa,sweep,direction:1};
+    });
+    // One candidate gives the minor CCW sweep and the other the major sweep.
+    // Negative radius is accepted as an explicit request for the major arc.
+    scored.sort((x,y)=>x.sweep-y.sweep);
+    return radius<0?scored[1]:scored[0];
+  }
+  function requestRadiusValue(ctx, retry = null) {
+    ctx.setPendingCommand({
+      name: 'ARC radius',
+      onText(raw) {
+        const value = Number(String(raw || '').trim());
+        if (!Number.isFinite(value) || value === 0) {
+          ctx.writeHistory('ARC — Enter a non-zero radius. Use a negative value for the major arc.');
+          ctx.setPrompt('ARC — Specify radius of arc:');
+          return true;
+        }
+        activeRadius = value;
+        ctx.setPendingCommand(null);
+        if (retry) {
+          const d = startEndRadius(retry.start, retry.end, activeRadius, retry.axes);
+          if (!d) {
+            const chord = local(retry.start, retry.end, retry.axes);
+            const minRadius = Math.hypot(chord.x, chord.y) / 2;
+            ctx.writeHistory(`ARC — Radius is still too small. Minimum radius is ${minRadius.toFixed(4)}. Enter radius again:`);
+            requestRadiusValue(ctx, retry);
+            return true;
+          }
+          commit(d, retry.axes, ctx);
+          reset(ctx);
+          return true;
+        }
+        ctx.updateState({ isDrawing: false, toolStep: 0, basePoint: null, currentPoints: [] });
+        ctx.setPrompt('ARC — Specify start point of arc:');
+        return true;
+      },
+      onEnter() { ctx.setPendingCommand(null); reset(ctx); }
+    });
+    ctx.setPrompt('ARC — Specify radius of arc:');
+  }
+
+  function validateAndCommitRadius(ctx, start, end, axes) {
+    const d = startEndRadius(start, end, activeRadius, axes);
+    if (!d) {
+      const chord = local(start, end, axes), minRadius = Math.hypot(chord.x, chord.y) / 2;
+      ctx.writeHistory(`ARC — Radius is too small. Minimum radius for these endpoints is ${minRadius.toFixed(4)}. Enter a new radius:`);
+      requestRadiusValue(ctx, { start, end, axes });
+      ctx.updateState({ isDrawing: false, toolStep: 0, basePoint: null, currentPoints: [] });
+      return;
+    }
+    commit(d, axes, ctx);
+    reset(ctx);
+  }
+  function commit(d,a,ctx) {
+    const pts=makePoints(d,a), geometry=new THREE.BufferGeometry().setFromPoints(pts);
+    geometry.computeBoundingBox?.(); geometry.computeBoundingSphere?.();
+    const entity=new THREE.Line(geometry,new THREE.LineBasicMaterial({color:0xffffff,linewidth:2}));
+    entity.userData={type:'polyline',entityKind:'polyline',curveType:'arc',closed:false,isClosed:false,
+      workPlane:a.name,originalColor:0xffffff,points:pts.map(rec),
+      arcData:{center:rec(d.center),radius:d.radius,startAngle:d.startAngle,sweep:d.sweep,direction:d.direction,
+        axesU:rec(a.u),axesV:rec(a.v),workPlane:a.name,sourceType:'arc'}};
+    ctx.addEntity(entity); return entity;
+  }
+  function clear(ctx) { ctx.clearPreview(); }
+  function installInitialOptions(ctx) {
+    ctx.setPendingCommand({
+      name: 'ARC options',
+      onText(up) {
+        if (up === 'C' || up === 'CENTER') {
+          arcMode = 'CENTER'; activeAxes = axesForFrame();
+          ctx.setPendingCommand(null);
+          ctx.setPrompt('ARC — Specify center point of arc:');
+          return true;
+        }
+        if (up === 'R' || up === 'RADIUS') {
+          arcMode = 'RADIUS'; activeAxes = axesForFrame();
+          ctx.setPendingCommand(null);
+          requestRadiusValue(ctx);
+          return true;
+        }
+        return false;
+      },
+      onEnter() { ctx.setPendingCommand(null); ctx.finishCurrentTool(); }
+    });
+  }
+  function reset(ctx) {
+    clear(ctx); arcMode = '3P'; activeAxes = null; activeRadius = null;
+    ctx.updateState({isDrawing:false,toolStep:0,basePoint:null,currentPoints:[]});
+    ctx.setPrompt('ARC — Specify start point of arc or [Center/Radius]:');
+    installInitialOptions(ctx);
+  }
+  function preview(ctx,d,a) {
+    clear(ctx); if(!d)return;
+    ctx.setPreview(new THREE.Line(new THREE.BufferGeometry().setFromPoints(makePoints(d,a)),
+      new THREE.LineBasicMaterial({color:0x00ffff,linewidth:1.5})));
+  }
+  function prompt(mode,step,ctx) {
+    const p = mode === 'CENTER'
+      ? ['Specify center point of arc:', 'Specify start point of arc:', 'Specify end point of arc:']
+      : mode === 'RADIUS'
+        ? ['Specify start point of arc:', 'Specify end point of arc:']
+        : ['Specify start point of arc or [Center/Radius]:', 'Specify second point of arc:', 'Specify end point of arc:'];
+    ctx.setPrompt('ARC — ' + p[Math.min(step, p.length-1)]);
+  }
+  function onStart(ctx){reset(ctx);}
+  function onClick(point,ctx) {
+    if (!ctx.getState().isDrawing) ctx.setPendingCommand(null);
+    clear(ctx);
+    const s=ctx.getState(), mode=arcMode, a=activeAxes||axesForFrame(), pts=(s.currentPoints||[]).map(p=>p.clone());
+    pts.push(point.clone());
+    if(mode==='RADIUS' && pts.length===2) {
+      validateAndCommitRadius(ctx, pts[0], pts[1], a);
+      return;
+    }
+    if(pts.length<3) {
+      ctx.updateState({isDrawing:true,toolStep:pts.length,currentPoints:pts,basePoint:point});
+      prompt(mode,pts.length,ctx);
+      return;
+    }
+    const d=mode==='CENTER'?centerStartEnd(pts[0],pts[1],pts[2],a):threePoint(pts[0],pts[1],pts[2],a);
+    if(!d){
+      ctx.writeHistory(mode==='CENTER'?'ARC — Cannot create arc. Check the centre and start/end points.':'ARC — The three points are collinear or too close.');
+      reset(ctx); return;
+    }
+    commit(d,a,ctx); reset(ctx);
+  }
+  function onPreview(point,ctx) {
+    const s=ctx.getState(); if(!s.isDrawing)return;
+    const mode=arcMode, pts=s.currentPoints||[], a=activeAxes||axesForFrame();
+    if(mode==='3P'&&pts.length===1){
+      clear(ctx);
+      ctx.setPreview(new THREE.Line(new THREE.BufferGeometry().setFromPoints([pts[0],point]),new THREE.LineBasicMaterial({color:0x00ffff,linewidth:1.5})));
+      return;
+    }
+    if(mode==='3P'&&pts.length===2){preview(ctx,threePoint(pts[0],pts[1],point,a),a);return;}
+    if(mode==='CENTER'&&pts.length===2){preview(ctx,centerStartEnd(pts[0],pts[1],point,a),a);}
+  }
+  function onOption(input,ctx) {
+    const s=ctx.getState(), v=String(input||'').trim().toUpperCase();
+    if(!s.isDrawing && (s.toolStep||0)===0 && (v==='C'||v==='CENTER')) {
+      arcMode='CENTER'; activeAxes=axesForFrame();
+      ctx.updateState({currentPoints:[]});
+      ctx.setPrompt('ARC — Specify center point of arc:');
+      return true;
+    }
+    if(!s.isDrawing && (s.toolStep||0)===0 && (v==='R'||v==='RADIUS')) {
+      arcMode='RADIUS'; activeAxes=axesForFrame(); activeRadius=null;
+      ctx.updateState({currentPoints:[]});
+      requestRadiusValue(ctx);
+      return true;
+    }
+    return false;
+  }
+  function onEnter(ctx){
+    if(ctx.getState().isDrawing)ctx.writeHistory('ARC — Incomplete arc cancelled.');
+    clear(ctx); arcMode='3P'; activeAxes=null; activeRadius=null;
+    ctx.updateState({isDrawing:false,toolStep:0,basePoint:null,currentPoints:[]});
+    ctx.setPendingCommand(null);
+    ctx.finishCurrentTool();
+  }
+  function onFinish(ctx){
+    if(ctx.getState().isDrawing)clear(ctx);
+    ctx.setPendingCommand(null);
+  }
+  CAD.registerTool('arc',{onStart,onClick,onPreview,onOption,onEnter,onFinish});
+  CAD.registerCommand({name:'ARC',aliases:['A'],desc:'Draw an arc (3-point, center-start-end, or radius-start-end)',category:'draw',
+    execute(ctx){ctx.setTool('arc');ctx.setPrompt('ARC — Specify start point of arc or [Center/Radius]:');}});
+})(window);

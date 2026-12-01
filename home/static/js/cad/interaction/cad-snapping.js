@@ -111,6 +111,7 @@ function getSnapData(obj) {
         endpoints: [],
         mids: [],
         nodes: [],
+        centers: [],
         circle: null
     };
 
@@ -135,14 +136,43 @@ function getSnapData(obj) {
 
     // CIRCLE
     if (ud.type === 'circle') {
-
+        const centerLocal = ud.center && ud.center.isVector3
+            ? ud.center.clone()
+            : new THREE.Vector3(ud.center.x, ud.center.y, ud.center.z || 0);
+        const centerWorld = obj.localToWorld(centerLocal);
         d.circle = {
-            cx: ud.center.x,
-            cy: ud.center.y,
-            r: ud.radius
+            cx: centerWorld.x,
+            cy: centerWorld.y,
+            r: Number(ud.radius)
         };
-
+        d.centers.push({ x: centerWorld.x, y: centerWorld.y });
         return d;
+    }
+
+    // Trimmed circles/arcs are represented as sampled polylines. Their
+    // analytic centre is not one of those vertices, so expose it explicitly
+    // to CENTER OSNAP without treating the arc as a complete circle.
+    if (ud.arcData && ud.arcData.center) {
+        const centerData = ud.arcData.center;
+        const centerLocal = centerData.isVector3
+            ? centerData.clone()
+            : new THREE.Vector3(
+                Number(centerData.x),
+                Number(centerData.y),
+                Number(centerData.z || 0)
+            );
+        const centerWorld = obj.localToWorld(centerLocal);
+        if ([centerWorld.x, centerWorld.y, centerWorld.z].every(Number.isFinite)) {
+            // The analytic arc centre is a true CAD NODE for MOVE/COPY
+            // base-point snapping. Keep CENTER OSNAP too, but do not create
+            // or display an editable centre grip for this purpose.
+            d.nodes.push({
+                x: centerWorld.x,
+                y: centerWorld.y,
+                z: centerWorld.z
+            });
+            d.centers.push({ x: centerWorld.x, y: centerWorld.y });
+        }
     }
 
     // LINE / POLYLINE / RECTANGLE
@@ -164,12 +194,14 @@ function getSnapData(obj) {
         });
     }
 
-    return snapDataFromPoints(pts);
+    const sampled = snapDataFromPoints(pts);
+    sampled.centers = d.centers;
+    return sampled;
 }
 
 // Snap pieces for a plain list of points (also used for the polyline being drawn)
 function snapDataFromPoints(pts) {
-    const d = { segs: [], endpoints: [], mids: [], nodes: [], circle: null };
+    const d = { segs: [], endpoints: [], mids: [], nodes: [], centers: [], circle: null };
     pts.forEach((p, i) => {
         const prev = pts[i - 1];
         if (!prev || prev.x !== p.x || prev.y !== p.y) d.endpoints.push({ x: p.x, y: p.y });
@@ -196,6 +228,9 @@ function computeOsnap(items, cur, base, ap, modes) {
         if (modes.endpoint) it.endpoints.forEach(p => add('endpoint', p.x, p.y));
         if (modes.midpoint) it.mids.forEach(p => add('midpoint', p.x, p.y));
         if (modes.node) it.nodes.forEach(p => add('node', p.x, p.y));
+        if (modes.center && Array.isArray(it.centers)) {
+            it.centers.forEach(p => add('center', p.x, p.y));
+        }
 
         if (it.circle) {
             const c = it.circle;
@@ -327,25 +362,74 @@ function findMoveNodeSnap() {
     drawnObjects.forEach(object => {
         if (!object || !object.visible || !object.geometry) return;
         object.updateWorldMatrix(true, false);
-        const points = object.userData && object.userData.points;
-        if (Array.isArray(points)) {
-            points.forEach(value => {
-                if (!value) return;
-                const p = value.isVector3 ? value.clone() : new THREE.Vector3(value.x, value.y, value.z || 0);
-                consider(p);
-            });
+
+        // Original circles store their analytic centre in userData.center.
+        // Expose it as a NODE snap for both MOVE base-point selection and
+        // destination placement. This is a snap point only, not a visual
+        // selection/grip handle.
+        const circleCenter = object.userData &&
+            String(object.userData.type || '').toLowerCase() === 'circle' &&
+            object.userData.center;
+        if (circleCenter) {
+            const c = circleCenter.isVector3
+                ? circleCenter.clone()
+                : new THREE.Vector3(
+                    Number(circleCenter.x),
+                    Number(circleCenter.y),
+                    Number(circleCenter.z || 0)
+                );
+            if ([c.x, c.y, c.z].every(Number.isFinite)) {
+                consider(object.localToWorld(c), 'node');
+            }
         }
-        const center = object.userData && object.userData.center;
-        if (center) {
-            const c = center.isVector3 ? center.clone() : new THREE.Vector3(center.x, center.y, center.z || 0);
-            consider(object.localToWorld(c), 'center');
+
+        // Keep the analytic centre of trimmed arcs as a NODE snap point.
+        // This is separate from editable grips.
+        const arcCenter = object.userData && object.userData.arcData &&
+            object.userData.arcData.center;
+        if (arcCenter) {
+            const c = arcCenter.isVector3
+                ? arcCenter.clone()
+                : new THREE.Vector3(
+                    Number(arcCenter.x),
+                    Number(arcCenter.y),
+                    Number(arcCenter.z || 0)
+                );
+            if ([c.x, c.y, c.z].every(Number.isFinite)) {
+                consider(object.localToWorld(c), 'node');
+            }
         }
-        const attribute = object.geometry.getAttribute && object.geometry.getAttribute('position');
-        if (!attribute) return;
-        const stride = Math.max(1, Math.ceil(attribute.count / 12000));
-        for (let i = 0; i < attribute.count; i += stride) {
-            const p = new THREE.Vector3().fromBufferAttribute(attribute, i);
-            consider(object.localToWorld(p));
+
+        const attribute = object.geometry.getAttribute &&
+            object.geometry.getAttribute('position');
+        if (!attribute || attribute.count < 2) return;
+
+        const entityType = String(object.userData?.type || '').toLowerCase();
+        const isLinearEntity =
+            ['line', 'polyline', 'rect', 'rectangle'].includes(entityType);
+
+        // Only real line/polyline vertices are endpoint snaps. Do not expose
+        // tessellation vertices of circles/arcs as random NODE targets.
+        if (isLinearEntity) {
+            for (let i = 0; i < attribute.count; i += 1) {
+                const p = new THREE.Vector3().fromBufferAttribute(attribute, i);
+                consider(object.localToWorld(p), 'endpoint');
+            }
+        }
+
+        // MIDPOINT OSNAP is available on both the selected source geometry
+        // (base-point stage) and all destination geometry (placement stage).
+        // Every real segment gets one exact triangular midpoint candidate.
+        // Analytic arcs are excluded: their tessellation chords are not CAD
+        // line segments and must not produce dozens of false midpoint snaps.
+        const isAnalyticArc = !!(object.userData && object.userData.arcData);
+        if (osnapModes.midpoint && isLinearEntity && !isAnalyticArc) {
+            for (let i = 0; i < attribute.count - 1; i += 1) {
+                const a = new THREE.Vector3().fromBufferAttribute(attribute, i);
+                const b = new THREE.Vector3().fromBufferAttribute(attribute, i + 1);
+                const midpoint = a.add(b).multiplyScalar(0.5);
+                consider(object.localToWorld(midpoint), 'midpoint');
+            }
         }
     });
     return best;

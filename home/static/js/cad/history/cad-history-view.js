@@ -168,6 +168,10 @@ function zoomExtents() {
     }
     camera.updateProjectionMatrix();
     camera.updateMatrixWorld(true);
+    if (window.SafarEdgeProjectFiles &&
+        typeof window.SafarEdgeProjectFiles.persistViewportState === 'function') {
+        window.SafarEdgeProjectFiles.persistViewportState();
+    }
     notify('Zoom Extents.');
 }
 

@@ -41,6 +41,7 @@
         sourceObjects = [];
         basePoint = null;
         window.SafarEdgeCommandGripObjects = null;
+        if (typeof updateSelectionGrips === 'function') updateSelectionGrips();
     }
 
     function copySelectedObjects() {
@@ -103,15 +104,12 @@
                 return;
             }
 
-            // Refresh the same MOVE/COPY base-point grips.
-            // These are pick-only markers, not stretching grips.
+            // Publish the source objects before refreshing the overlay;
+            // otherwise the previous selection is used for the markers.
+            window.SafarEdgeCommandGripObjects = sourceObjects.slice();
             if (typeof updateSelectionGrips === 'function') {
                 updateSelectionGrips();
             }
-
-            // COPY displays the exact same pick-only base-point markers as
-            // MOVE, using its source objects rather than editable stretch grips.
-            window.SafarEdgeCommandGripObjects = sourceObjects.slice();
 
             if (options && options.basePoint) {
                 basePoint = options.basePoint.clone();

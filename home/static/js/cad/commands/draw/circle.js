@@ -68,6 +68,16 @@
             center: center.clone(),
             radius: radius,
             workPlane: frame.name || 'XY',
+            circleAxesU: {
+                x: getDrawingAxes().u.x,
+                y: getDrawingAxes().u.y,
+                z: getDrawingAxes().u.z
+            },
+            circleAxesV: {
+                x: getDrawingAxes().v.x,
+                y: getDrawingAxes().v.y,
+                z: getDrawingAxes().v.z
+            },
             originalColor: 0xffff00
         };
 

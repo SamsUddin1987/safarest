@@ -145,6 +145,13 @@ function translateCadObjects(objects, dx, dy, dz = 0) {
             obj.userData.center.y += dy;
             obj.userData.center.z = (obj.userData.center.z || 0) + dz;
         }
+        // Keep analytic arc metadata aligned with the translated geometry.
+        if (obj.userData && obj.userData.arcData && obj.userData.arcData.center) {
+            const arcCenter = obj.userData.arcData.center;
+            arcCenter.x += dx;
+            arcCenter.y += dy;
+            arcCenter.z = (arcCenter.z || 0) + dz;
+        }
         if (obj.userData && Array.isArray(obj.userData.points)) {
             obj.userData.points.forEach(point => {
                 point.x += dx; point.y += dy; point.z = (point.z || 0) + dz;

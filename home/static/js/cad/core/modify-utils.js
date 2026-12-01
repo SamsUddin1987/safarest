@@ -229,6 +229,16 @@
 
         for (let cycle = firstCycle; cycle <= lastCycle; cycle += 1) {
             const offset = closed ? cycle * total : 0;
+
+            // A closed path's final point duplicates its first point. When a
+            // retained interval crosses the path-distance seam, explicitly
+            // insert that first vertex; omitting it connects distant corners
+            // with a false diagonal and corrupts the remaining rectangle.
+            if (closed && offset > startDistance + 1e-8 &&
+                offset < endDistance - 1e-8) {
+                result.push(points[0].clone());
+            }
+
             for (let i = 1; i < points.length - 1; i += 1) {
                 const vertexDistance = cumulative[i] + offset;
                 if (vertexDistance > startDistance + 1e-8 &&
@@ -273,6 +283,12 @@
         }));
         delete entity.userData.center;
         delete entity.userData.radius;
+        entity.position.copy(source.position);
+        entity.rotation.copy(source.rotation);
+        entity.scale.copy(source.scale);
+        entity.name = source.name || '';
+        entity.visible = source.visible;
+        entity.renderOrder = source.renderOrder;
         return entity;
     }
 
@@ -288,6 +304,14 @@
             }
             if (remaining.length < 2) return false;
             return setGeometryPoints(target, remaining);
+        }
+
+        // A two-vertex open polyline is a single standalone segment. There
+        // is no valid one-vertex remainder, so remove the entity itself when
+        // that segment is clicked anywhere along its length.
+        if (points.length === 2) {
+            context.removeEntity(target);
+            return { replacements: [] };
         }
 
         // Open polyline: removing an end segment simply shortens the entity.
@@ -350,18 +374,86 @@
         });
     }
 
-    function buildArcPoints(center, radius, startAngle, sweep, direction) {
+
+    function normalizedAxis(value, fallback) {
+        const axis = value
+            ? new THREE.Vector3(Number(value.x), Number(value.y), Number(value.z || 0))
+            : fallback.clone();
+        if (axis.lengthSq() < 1e-16) return fallback.clone();
+        return axis.normalize();
+    }
+
+    function deriveCircleAxes(points, center, radius, storedU, storedV) {
+        const defaultU = new THREE.Vector3(1, 0, 0);
+        const defaultV = new THREE.Vector3(0, 1, 0);
+        if (storedU && storedV) {
+            return {
+                u: normalizedAxis(storedU, defaultU),
+                v: normalizedAxis(storedV, defaultV)
+            };
+        }
+
+        // CIRCLE creates point 0 at +U and point 16 at +V (64 segments).
+        // Deriving axes from the actual source geometry preserves its plane
+        // and avoids rebuilding a TOP/XY circle from assumed world X/Y axes.
+        if (Array.isArray(points) && points.length >= 17 && radius > 1e-12) {
+            const u = points[0].clone().sub(center).normalize();
+            const v = points[16].clone().sub(center).normalize();
+            if (u.lengthSq() > 0.9 && v.lengthSq() > 0.9 &&
+                Math.abs(u.dot(v)) < 1e-3) {
+                return { u, v };
+            }
+        }
+        return { u: defaultU, v: defaultV };
+    }
+
+    function axisRecord(axis) {
+        return { x: axis.x, y: axis.y, z: axis.z };
+    }
+
+
+    function circleSegmentIntersectionsInPlane(center, radius, a, b, axesU, axesV) {
+        const u = normalizedAxis(axesU, new THREE.Vector3(1, 0, 0));
+        const v = normalizedAxis(axesV, new THREE.Vector3(0, 1, 0));
+        const da = a.clone().sub(center);
+        const db = b.clone().sub(center);
+        const pa = new THREE.Vector3(da.dot(u), da.dot(v), 0);
+        const pb = new THREE.Vector3(db.dot(u), db.dot(v), 0);
+        const origin = new THREE.Vector3(0, 0, 0);
+        return circleSegmentIntersections(origin, radius, pa, pb).map(point =>
+            center.clone()
+                .addScaledVector(u, point.x)
+                .addScaledVector(v, point.y)
+        );
+    }
+
+    function buildArcPoints(center, radius, startAngle, sweep, direction, axesU, axesV) {
+        // arcData.center is serialized as a plain {x,y,z} object on CAD
+        // entities. Convert it here because trim reconstruction also calls
+        // this helper with metadata read from userData (not a Vector3).
+        const centerVector = center && center.isVector3
+            ? center.clone()
+            : new THREE.Vector3(
+                Number(center && center.x),
+                Number(center && center.y),
+                Number(center && center.z || 0)
+            );
+        if (![centerVector.x, centerVector.y, centerVector.z].every(Number.isFinite)) {
+            throw new TypeError('Invalid arc centre supplied to buildArcPoints');
+        }
         const count = Math.max(1, Math.ceil(
             Math.abs(sweep) / (TWO_PI / ARC_SEGMENTS_PER_TURN)
         ));
+        const u = normalizedAxis(axesU, new THREE.Vector3(1, 0, 0));
+        const v = normalizedAxis(axesV, new THREE.Vector3(0, 1, 0));
         const points = [];
         for (let i = 0; i <= count; i += 1) {
             const angle = startAngle + direction * sweep * (i / count);
-            points.push(new THREE.Vector3(
-                center.x + Math.cos(angle) * radius,
-                center.y + Math.sin(angle) * radius,
-                center.z || 0
-            ));
+            points.push(
+                centerVector.clone()
+                    .addScaledVector(u, Math.cos(angle) * radius)
+                    .addScaledVector(v, Math.sin(angle) * radius)
+            );
         }
         return points;
     }
@@ -388,6 +480,8 @@
             startAngle: arcData.startAngle,
             sweep: arcData.sweep,
             direction: arcData.direction,
+            axesU: arcData.axesU || { x: 1, y: 0, z: 0 },
+            axesV: arcData.axesV || { x: 0, y: 1, z: 0 },
             workPlane: arcData.workPlane || 'XY',
             sourceType: 'circle'
         };
@@ -408,7 +502,9 @@
             arcData.radius,
             startAngle,
             sweep,
-            arcData.direction
+            arcData.direction,
+            arcData.axesU,
+            arcData.axesV
         );
         const geometry = new THREE.BufferGeometry().setFromPoints(points);
         geometry.computeBoundingSphere();
@@ -465,6 +561,8 @@
             startAngle: Number(data.arcData.startAngle),
             sweep: Number(data.arcData.sweep),
             direction: data.arcData.direction === -1 ? -1 : 1,
+            axesU: data.arcData.axesU || data.circleAxesU || null,
+            axesV: data.arcData.axesV || data.circleAxesV || null,
             workPlane: data.arcData.workPlane || data.workPlane || 'XY'
         } : {
             center: {
@@ -476,8 +574,22 @@
             startAngle: 0,
             sweep: TWO_PI,
             direction: 1,
+            axesU: data.circleAxesU || null,
+            axesV: data.circleAxesV || null,
             workPlane: data.workPlane || 'XY'
         };
+
+        const derivedAxes = deriveCircleAxes(
+            points,
+            new THREE.Vector3(
+                arcData.center.x, arcData.center.y, arcData.center.z || 0
+            ),
+            arcData.radius,
+            arcData.axesU,
+            arcData.axesV
+        );
+        arcData.axesU = axisRecord(derivedAxes.u);
+        arcData.axesV = axisRecord(derivedAxes.v);
 
         if (!Number.isFinite(arcData.radius) || arcData.radius <= 0 ||
             !Number.isFinite(arcData.startAngle) ||
@@ -497,6 +609,10 @@
             }
         }
         if (!nearest || metrics.total <= 1e-10) return false;
+        // Use the cursor's closest projection on the actual displayed path
+        // to select the interval. Raw cursor-angle conversion can jump to a
+        // different interval when the cursor is offset from the arc or the
+        // arc crosses the angular 0/2π seam.
         const clickProgress = Math.max(0, Math.min(
             arcData.sweep,
             (nearest.along / metrics.total) * arcData.sweep
@@ -505,13 +621,30 @@
         const hits = [];
         boundarySegments.forEach(segment => {
             if (segment.object === target) return;
-            circleSegmentIntersections(
-                arcData.center, arcData.radius, segment.a, segment.b
+            circleSegmentIntersectionsInPlane(
+                new THREE.Vector3(
+                    arcData.center.x,
+                    arcData.center.y,
+                    arcData.center.z || 0
+                ),
+                arcData.radius,
+                segment.a,
+                segment.b,
+                arcData.axesU,
+                arcData.axesV
             ).forEach(point => {
-                const angle = Math.atan2(
-                    point.y - arcData.center.y,
-                    point.x - arcData.center.x
+                const delta = point.clone().sub(new THREE.Vector3(
+                    arcData.center.x,
+                    arcData.center.y,
+                    arcData.center.z || 0
+                ));
+                const axisU = normalizedAxis(
+                    arcData.axesU, new THREE.Vector3(1, 0, 0)
                 );
+                const axisV = normalizedAxis(
+                    arcData.axesV, new THREE.Vector3(0, 1, 0)
+                );
+                const angle = Math.atan2(delta.dot(axisV), delta.dot(axisU));
                 const progress = normalizeAngle(
                     arcData.direction * (angle - arcData.startAngle)
                 );
@@ -706,168 +839,147 @@
 
         hits.sort((a, b) => a.pathDistance - b.pathDistance);
 
-        // AutoCAD TRIM acts on the exact segment picked by the user. An
-        // intersection elsewhere on the same rectangle/polyline must not
-        // influence trimming of this segment. Filter to the picked segment.
-        const pickedSegmentStart = cumulative[nearestProjection.index];
-        const pickedSegmentEnd = cumulative[nearestProjection.index + 1];
-        const pickedSegmentHits = hits.filter(hit =>
-            hit.pathDistance >= pickedSegmentStart - 1e-8 &&
-            hit.pathDistance <= pickedSegmentEnd + 1e-8
-        );
 
-        if (!pickedSegmentHits.length) {
-            // No cutting boundary intersects the clicked segment: remove that
-            // segment itself, regardless of intersections on other sides.
+
+        // Segment-local TRIM:
+        // The user picks ONE constituent segment of a LINE/POLYLINE/RECT.
+        // Its two endpoints (including polyline junctions) are always trim
+        // boundaries. Only intersections lying on this picked segment are
+        // added as further boundaries. Never use intersections on neighbouring
+        // segments to decide which portion of this segment to remove.
+        const pickedIndex = nearestProjection.index;
+        const segmentStart = cumulative[pickedIndex];
+        const segmentEnd = cumulative[pickedIndex + 1];
+        const segmentLength = segmentEnd - segmentStart;
+        if (segmentLength <= 1e-12) return false;
+
+        const localHits = hits
+            .filter(hit =>
+                hit.pathDistance >= segmentStart - dedupeTolerance &&
+                hit.pathDistance <= segmentEnd + dedupeTolerance
+            )
+            .map(hit => ({
+                distance: Math.max(
+                    segmentStart,
+                    Math.min(segmentEnd, hit.pathDistance)
+                ),
+                point: hit.point.clone()
+            }))
+            .sort((a, b) => a.distance - b.distance);
+
+        // Merge duplicate hits at the same point (often reported by both
+        // segments of a cutting polyline or at a shared vertex).
+        const localEvents = [{ distance: segmentStart, endpoint: true }];
+        localHits.forEach(hit => {
+            const previous = localEvents[localEvents.length - 1];
+            if (Math.abs(hit.distance - previous.distance) > dedupeTolerance) {
+                localEvents.push(hit);
+            }
+        });
+        if (Math.abs(localEvents[localEvents.length - 1].distance - segmentEnd) >
+            dedupeTolerance) {
+            localEvents.push({ distance: segmentEnd, endpoint: true });
+        } else {
+            localEvents[localEvents.length - 1].distance = segmentEnd;
+            localEvents[localEvents.length - 1].endpoint = true;
+        }
+
+        // If the picked segment has no interior crossing, its endpoints/
+        // adjacent-segment junctions form the only interval. Clicking that
+        // segment removes only that segment; all neighbouring segments remain.
+        const hasInteriorCrossing = localEvents.some(event =>
+            !event.endpoint &&
+            event.distance > segmentStart + dedupeTolerance &&
+            event.distance < segmentEnd - dedupeTolerance
+        );
+        if (!hasInteriorCrossing) {
             return removeClickedSegment(
-                context, target, points, nearestProjection.index, isClosed
+                context, target, points, pickedIndex, isClosed
             );
         }
 
+        const clickDistance = Math.max(
+            segmentStart,
+            Math.min(segmentEnd, nearestProjection.pathDistance)
+        );
+
+        // Pick exactly one interval between adjacent boundaries on this
+        // segment. If the click lands numerically on a boundary, choose the
+        // shorter neighbouring interval to avoid deleting both.
+        let eventIndex = -1;
+        for (let i = 0; i < localEvents.length - 1; i += 1) {
+            const left = localEvents[i].distance;
+            const right = localEvents[i + 1].distance;
+            if (clickDistance >= left - dedupeTolerance &&
+                clickDistance <= right + dedupeTolerance) {
+                eventIndex = i;
+                break;
+            }
+        }
+        if (eventIndex < 0) return false;
+
+        let cutStart = localEvents[eventIndex].distance;
+        let cutEnd = localEvents[eventIndex + 1].distance;
+        if (eventIndex > 0 &&
+            Math.abs(clickDistance - cutStart) <= dedupeTolerance) {
+            const previousLength =
+                cutStart - localEvents[eventIndex - 1].distance;
+            const nextLength = cutEnd - cutStart;
+            if (previousLength < nextLength) {
+                cutEnd = cutStart;
+                cutStart = localEvents[eventIndex - 1].distance;
+            }
+        }
+        if (cutEnd - cutStart <= dedupeTolerance) return false;
+
         if (isClosed) {
-            // AutoCAD-style TRIM removes only the perimeter portion containing
-            // the pick point. With two or more intersections, trim between the
-            // adjacent intersections. With a single intersection on a polygon
-            // (RECTANGLE/closed polyline), trim from that intersection to the
-            // adjacent vertex on the side where the user clicked.
-            const clickDistance = nearestProjection.pathDistance;
-            let keepStart;
-            let keepEnd;
-
-            if (pickedSegmentHits.length >= 2) {
-                let previous = null;
-                let next = null;
-
-                for (const hit of pickedSegmentHits) {
-                    if (hit.pathDistance <= clickDistance + 1e-8) previous = hit;
-                    if (hit.pathDistance > clickDistance + 1e-8) {
-                        next = hit;
-                        break;
-                    }
-                }
-                if (!previous) previous = pickedSegmentHits[pickedSegmentHits.length - 1];
-                if (!next) next = pickedSegmentHits[0];
-
-                // Keep the complementary path: start at the intersection
-                // after the clicked interval and finish at the one before it.
-                keepStart = next.pathDistance;
-                keepEnd = previous.pathDistance;
-                if (keepEnd <= keepStart + 1e-8) keepEnd += total;
-            } else if (
-                pickedSegmentHits.length === 1 &&
-                target.userData &&
-                target.userData.type !== 'circle'
-            ) {
-                const hitDistance = pickedSegmentHits[0].pathDistance;
-                const segmentStart = cumulative[nearestProjection.index];
-                const segmentEnd = cumulative[nearestProjection.index + 1];
-
-                // If the pick is before the crossing, remove vertex -> crossing.
-                // If it is after the crossing, remove crossing -> next vertex.
-                // The remaining closed path is kept as one open polyline.
-                let cutStart;
-                let cutEnd;
-                if (clickDistance < hitDistance - 1e-8) {
-                    cutStart = segmentStart;
-                    cutEnd = hitDistance;
-                } else if (clickDistance > hitDistance + 1e-8) {
-                    cutStart = hitDistance;
-                    cutEnd = segmentEnd;
-                } else {
-                    const distanceToStart = Math.abs(hitDistance - segmentStart);
-                    const distanceToEnd = Math.abs(segmentEnd - hitDistance);
-                    if (distanceToStart <= distanceToEnd) {
-                        cutStart = segmentStart;
-                        cutEnd = hitDistance;
-                    } else {
-                        cutStart = hitDistance;
-                        cutEnd = segmentEnd;
-                    }
-                }
-
-                keepStart = cutEnd;
-                keepEnd = cutStart + total;
-            } else {
-                // A single hit on a sampled circle has no meaningful user
-                // vertex adjacent to it; do not guess and remove an arbitrary arc.
-                return false;
-            }
-
-            const remaining = [pointAtPathDistance(
-                points, cumulative, keepStart, total, true
-            )];
-
-            // Rectangle/circle geometry is an ordered closed path whose final
-            // vertex duplicates its first. Include every original corner/sample
-            // between the two cut points, unwrapping once across the seam.
-            const uniqueVertexCount = points.length - 1;
-            const vertexEvents = [];
-            for (let cycle = 0; cycle <= 1; cycle += 1) {
-                const seamDistance = cycle * total;
-                if (seamDistance > keepStart + 1e-8 &&
-                    seamDistance < keepEnd - 1e-8) {
-                    vertexEvents.push({ distance: seamDistance, point: points[0] });
-                }
-                for (let i = 1; i < uniqueVertexCount; i += 1) {
-                    const distance = cumulative[i] + cycle * total;
-                    if (distance > keepStart + 1e-8 &&
-                        distance < keepEnd - 1e-8) {
-                        vertexEvents.push({ distance, point: points[i] });
-                    }
-                }
-            }
-
-            vertexEvents.sort((a, b) => a.distance - b.distance);
-            vertexEvents.forEach(event => remaining.push(event.point.clone()));
-            remaining.push(pointAtPathDistance(
-                points, cumulative, keepEnd, total, true
-            ));
-
-            const cleanRemaining = [];
-            remaining.forEach(point => {
-                if (!cleanRemaining.length ||
-                    cleanRemaining[cleanRemaining.length - 1].distanceTo(point) > 1e-7) {
-                    cleanRemaining.push(point);
-                }
-            });
-
-            if (cleanRemaining.length < 2) return false;
-            return setGeometryPoints(target, cleanRemaining);
+            // Remove the selected interval from this one edge. The rest of
+            // the closed perimeter, including every neighbouring edge, stays
+            // connected as one open polyline.
+            const remaining = extractPathInterval(
+                points,
+                cumulative,
+                cutEnd,
+                cutStart + total,
+                total,
+                true
+            );
+            if (remaining.length < 2) return false;
+            return setGeometryPoints(target, remaining);
         }
 
-        // Open LINE/POLYLINE: retain the established endpoint-trimming
-        // behaviour, but select the closest intersection on the clicked
-        // segment. This avoids changing the behaviour of ordinary line trims.
-        const clickedSegmentIndex = nearestProjection.index;
-        const segmentStart = cumulative[clickedSegmentIndex];
-        const segmentEnd = cumulative[clickedSegmentIndex + 1];
-        const segmentHits = pickedSegmentHits.filter(hit =>
-            hit.pathDistance >= segmentStart - 1e-8 &&
-            hit.pathDistance <= segmentEnd + 1e-8
-        );
-        if (!segmentHits.length) return false;
+        // Open polyline: keep the prefix and suffix as separate entities when
+        // removing an interval from an interior segment. The other source
+        // segments are included unchanged in their respective runs.
+        const leftRun = cutStart > dedupeTolerance
+            ? extractPathInterval(
+                points, cumulative, 0, cutStart, total, false
+            )
+            : [];
+        const rightRun = cutEnd < total - dedupeTolerance
+            ? extractPathInterval(
+                points, cumulative, cutEnd, total, total, false
+            )
+            : [];
+        const keptRuns = [leftRun, rightRun].filter(run => run.length >= 2);
 
-        const nearestHit = segmentHits.reduce((best, hit) => {
-            const distance = hit.point.distanceTo(clickPoint);
-            return !best || distance < best.distance
-                ? { ...hit, distance }
-                : best;
-        }, null);
+        if (!keptRuns.length) {
+            context.removeEntity(target);
+            return { replacements: [] };
+        }
+        if (keptRuns.length === 1) {
+            return setGeometryPoints(target, keptRuns[0]);
+        }
 
-        const a = points[clickedSegmentIndex];
-        const b = points[clickedSegmentIndex + 1];
-        // TRIM removes the side of the cutting boundary where the user
-        // clicked. Determine the side from the cursor's projected path
-        // position relative to the actual intersection, not from the segment
-        // midpoint or the relative distances to its endpoints.
-        const clickIsBeforeBoundary =
-            nearestProjection.pathDistance < nearestHit.pathDistance;
+        const replacements = keptRuns
+            .map(run => makeTrimPolylineLike(target, run))
+            .filter(Boolean);
+        if (replacements.length !== keptRuns.length) return false;
 
-        const remainingPoints = clickIsBeforeBoundary
-            ? [nearestHit.point, ...points.slice(clickedSegmentIndex + 1)]
-            : [...points.slice(0, clickedSegmentIndex + 1), nearestHit.point];
+        context.removeEntity(target);
+        replacements.forEach(entity => context.addEntity(entity, false));
+        return { replacements };
 
-        return setGeometryPoints(target, remainingPoints);
     }
 
     function setExtendedGeometry(target, points) {
@@ -976,7 +1088,56 @@
                 });
         });
 
-        if (!candidates.length) return false;
+        if (!candidates.length) {
+            // No external cutting edge: EXTEND may close a trimmed circle by
+            // continuing the analytic arc through its remaining gap until
+            // its two ends meet. This is a true circle restoration, not a
+            // straight chord between sampled points.
+            if (sweep >= full - 1e-6 || arc.sourceType !== 'circle') {
+                return false;
+            }
+
+            // Match draw/circle.js exactly: 64 equal segments, starting at
+            // angle zero in the original drawing-plane U/V basis. Starting
+            // at the trimmed arc's endpoint would rotate the inscribed
+            // 64-gon and create a visible chord-to-chord gap against a
+            // geometrically identical original circle.
+            const sampleCount = 64;
+            const axes = deriveCircleAxes(
+                points, center, radius, arc.axesU, arc.axesV
+            );
+            const closedPoints = [];
+            for (let i = 0; i <= sampleCount; i += 1) {
+                const angle = (i / sampleCount) * full;
+                closedPoints.push(
+                    center.clone()
+                        .addScaledVector(axes.u, Math.cos(angle) * radius)
+                        .addScaledVector(axes.v, Math.sin(angle) * radius)
+                );
+            }
+
+            const changed = setExtendedGeometry(target, closedPoints);
+            if (!changed) return false;
+
+            // Restore the native circle entity contract so circle grips,
+            // selection, save/load and downstream circle tools recognise it.
+            target.userData.type = 'circle';
+            target.userData.entityKind = 'circle';
+            target.userData.center = {
+                x: center.x, y: center.y, z: center.z
+            };
+            target.userData.radius = radius;
+            const circleAxes = deriveCircleAxes(
+                closedPoints, center, radius, arc.axesU, arc.axesV
+            );
+            target.userData.circleAxesU = axisRecord(circleAxes.u);
+            target.userData.circleAxesV = axisRecord(circleAxes.v);
+            target.userData.closed = true;
+            target.userData.isClosed = true;
+            delete target.userData.arcData;
+            delete target.userData.curveType;
+            return true;
+        }
         candidates.sort((a, b) => a.travel - b.travel);
         const hit = candidates[0];
         const sampleCount = Math.max(1, Math.ceil(hit.travel / (full / 64)));
@@ -1076,17 +1237,87 @@
         dx /= tangentLength;
         dy /= tangentLength;
 
-        const boundarySegments = segments(validBoundaries);
-        if (!boundarySegments.length) return false;
+        // Use analytic circle intersections for CIRCLE boundaries. Their
+        // rendered geometry is tessellated into short chords; intersecting
+        // those chords can stop EXTEND at the near-side approximation instead
+        // of the exact far-side circle intersection.
+        const circleBoundaries = validBoundaries.filter(object =>
+            object.userData && object.userData.type === 'circle' &&
+            object.userData.center && Number.isFinite(Number(object.userData.radius))
+        );
+        const nonCircleBoundaries = validBoundaries.filter(object =>
+            !circleBoundaries.includes(object)
+        );
+        const boundarySegments = segments(nonCircleBoundaries);
+
+        // AutoCAD-style self-boundary support:
+        // include all segments of this same open shape EXCEPT the one
+        // directly attached to the endpoint being extended. The opposite
+        // terminal segment is a valid boundary (essential for U-shaped
+        // trimmed rectangles); excluding both terminal segments prevents
+        // those shapes from ever closing.
+        const ownSegments = segments([target]);
+        ownSegments.forEach((segment, index) => {
+            const isSourceSegment = extendStart
+                ? index === 0
+                : index === ownSegments.length - 1;
+            if (isSourceSegment) return;
+            boundarySegments.push({
+                ...segment,
+                selfBoundary: true,
+                segmentIndex: index
+            });
+        });
+
+        if (!boundarySegments.length && !circleBoundaries.length) return false;
 
         const cross2 = (ax, ay, bx, by) => ax * by - ay * bx;
         const hits = [];
+
+        // Exact ray/circle intersections. Both positive roots are retained:
+        // in explicit boundary-pick mode the user may request the far side of
+        // a circle, while quick mode still takes the first boundary ahead.
+        circleBoundaries.forEach(circle => {
+            const centerData = circle.userData.center;
+            const center = centerData.isVector3
+                ? centerData
+                : new THREE.Vector3(
+                    Number(centerData.x),
+                    Number(centerData.y),
+                    Number(centerData.z || 0)
+                );
+            const radius = Number(circle.userData.radius);
+            if (![center.x, center.y, center.z, radius].every(Number.isFinite) || radius <= 0) {
+                return;
+            }
+
+            const mx = endpoint.x - center.x;
+            const my = endpoint.y - center.y;
+            const b = mx * dx + my * dy;
+            const c = mx * mx + my * my - radius * radius;
+            const discriminant = b * b - c;
+            if (discriminant < -1e-9) return;
+
+            const root = Math.sqrt(Math.max(0, discriminant));
+            const distances = [-b - root, -b + root];
+            distances.forEach(rayDistance => {
+                if (rayDistance <= 1e-7) return;
+                const hit = new THREE.Vector3(
+                    endpoint.x + dx * rayDistance,
+                    endpoint.y + dy * rayDistance,
+                    endpoint.z
+                );
+                if (!hits.some(existing => existing.point.distanceTo(hit) <= 1e-7)) {
+                    hits.push({ point: hit, distance: rayDistance, boundary: circle, analytic: true });
+                }
+            });
+        });
 
         // Cast a ray from the actual terminal endpoint, outward along its
         // terminal tangent. For the start endpoint, p0-p1 is outward; for the
         // end endpoint, pn-p(n-1) is outward.
         boundarySegments.forEach(segment => {
-            if (segment.object === target) return;
+            if (segment.object === target && !segment.selfBoundary) return;
             const sx = segment.b.x - segment.a.x;
             const sy = segment.b.y - segment.a.y;
             const qx = segment.a.x - endpoint.x;
@@ -1111,8 +1342,15 @@
         if (!hits.length) return false;
         hits.sort((a, b) => a.distance - b.distance);
 
+        // Explicit boundary-pick EXTEND honours preferFarthest so a ray
+        // passing through a circle can reach its opposite intersection.
+        // Quick mode (preferFarthest=false) continues to use the first hit.
+        const selectedHit = options.preferFarthest
+            ? hits[hits.length - 1]
+            : hits[0];
+
         const updated = points.map(point => point.clone());
-        updated[endpointIndex] = hits[0].point;
+        updated[endpointIndex] = selectedHit.point;
         return setExtendedGeometry(target, updated);
     }
 

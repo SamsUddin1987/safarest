@@ -1550,6 +1550,10 @@
             else if (view === 'iso' || view === 'home') setCameraPose(new THREE.Vector3(1, -1, 0.85), zUp);
         }
         updateViewButtonStates();
+        if (global.SafarEdgeProjectFiles &&
+            typeof global.SafarEdgeProjectFiles.persistViewportState === 'function') {
+            global.SafarEdgeProjectFiles.persistViewportState();
+        }
     }
 
     function fitModel(extraBounds) {
@@ -1762,6 +1766,10 @@
         } else if (el) {
             el.style.cursor = drag && drag.previousCursor ? drag.previousCursor : '';
         }
+        if (global.SafarEdgeProjectFiles &&
+            typeof global.SafarEdgeProjectFiles.persistViewportState === 'function') {
+            global.SafarEdgeProjectFiles.persistViewportState();
+        }
     }
 
     function pick3DObject(event) {
@@ -1796,6 +1804,10 @@
         const cam = camera();
         cam.zoom = clamp(cam.zoom * Math.exp(-event.deltaY * 0.0005), 0.0001, 100);
         cam.updateProjectionMatrix();
+        if (global.SafarEdgeProjectFiles &&
+            typeof global.SafarEdgeProjectFiles.persistViewportState === 'function') {
+            global.SafarEdgeProjectFiles.persistViewportState();
+        }
     }
 
     function bindNavigation() {
@@ -3033,29 +3045,20 @@
         setViewVisible(true);
         addLighting();
         const cam = camera();
-        if (cam) cam.up.set(0, 0, 1);
+        // Do not reset camera.up here: the saved camera orientation is restored
+        // from the project viewport state and must remain exact.
         createEnvironmentControls();
         createQuickLayerSelector();
         rebuildSolidEdgesAfterRestore();
         applySolidDisplay();
 
-        // Restored drawings can finish loading after the viewport is first laid
-        // out. Fit only the camera, preserve its direction, and never move CAD entities.
-        const fitToken = ++restoreFitToken;
+        // Do not call fitModel() here. Project restore already restores the
+        // exact camera position, orientation and zoom. Fitting at this stage
+        // overwrote the user's ISO / standard / pan / zoom view after refresh.
         global.requestAnimationFrame(() => global.requestAnimationFrame(() => {
-            global.setTimeout(() => {
-                if (fitToken !== restoreFitToken) return;
-                const currentRenderer = renderer();
-                if (!currentRenderer || !currentRenderer.domElement) return;
-                const rect = currentRenderer.domElement.getBoundingClientRect();
-                if (rect.width < 40 || rect.height < 40) return;
-                const bounds = getVisibleModelBounds();
-                if (!bounds || bounds.isEmpty()) return;
-                fitModel();
-                rebuildSolidEdgesAfterRestore();
-                applySolidDisplay();
-                refreshDimensionPanel();
-            }, 250);
+            rebuildSolidEdgesAfterRestore();
+            applySolidDisplay();
+            refreshDimensionPanel();
         }));
     }
 

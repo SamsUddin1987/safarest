@@ -371,6 +371,54 @@
         return normalizeSpreadsheetSheets(global.luckysheet.getAllSheets());
     }
 
+    function viewportStorageKey() {
+        return 'safaredge.viewport.' + (currentProjectId || 'unsaved-workspace');
+    }
+
+    // Store viewport navigation synchronously. Unlike drawing AutoSave, this
+    // must survive Ctrl+Shift+R even when no drawing entity was edited.
+    function persistViewportState() {
+        try {
+            const camera = getContext().getCamera();
+            if (!camera) return false;
+            const data = {
+                camera: getCameraData(),
+                navigation3D: global.SafarEdge3D &&
+                    typeof global.SafarEdge3D.getNavigationState === 'function'
+                    ? global.SafarEdge3D.getNavigationState() : null,
+                savedAt: Date.now()
+            };
+            global.localStorage.setItem(viewportStorageKey(), JSON.stringify(data));
+            return true;
+        } catch (error) {
+            console.warn('SAFAR EDGE: viewport state could not be saved:', error);
+            return false;
+        }
+    }
+
+    function restoreViewportState() {
+        try {
+            const raw = global.localStorage.getItem(viewportStorageKey());
+            if (!raw) return false;
+            const data = JSON.parse(raw);
+            if (!data || !data.camera) return false;
+            restoreCamera(data.camera);
+            if (global.SafarEdge3D &&
+                typeof global.SafarEdge3D.restoreNavigationState === 'function') {
+                global.SafarEdge3D.restoreNavigationState(data.navigation3D || null);
+            }
+            const camera = getContext().getCamera();
+            if (camera) {
+                camera.updateProjectionMatrix();
+                camera.updateMatrixWorld(true);
+            }
+            return true;
+        } catch (error) {
+            console.warn('SAFAR EDGE: viewport state could not be restored:', error);
+            return false;
+        }
+    }
+
     function getCameraData() {
         const camera = getContext().getCamera();
 
@@ -379,7 +427,11 @@
         return {
             position: camera.position.toArray(),
             rotation: camera.rotation.toArray(),
-            zoom: camera.zoom
+            quaternion: camera.quaternion ? camera.quaternion.toArray() : null,
+            up: camera.up ? camera.up.toArray() : null,
+            zoom: camera.zoom,
+            near: camera.near,
+            far: camera.far
         };
     }
 
@@ -515,6 +567,14 @@
         if (Array.isArray(cameraData.rotation)) {
             camera.rotation.fromArray(cameraData.rotation);
         }
+        if (Array.isArray(cameraData.quaternion) && camera.quaternion) {
+            camera.quaternion.fromArray(cameraData.quaternion);
+        }
+        if (Array.isArray(cameraData.up) && camera.up) {
+            camera.up.fromArray(cameraData.up);
+        }
+        if (Number.isFinite(Number(cameraData.near))) camera.near = Number(cameraData.near);
+        if (Number.isFinite(Number(cameraData.far))) camera.far = Number(cameraData.far);
 
         if (Number.isFinite(Number(cameraData.zoom))) {
             camera.zoom = Number(cameraData.zoom);
@@ -1494,6 +1554,10 @@
             try { loadProjectData(snapshot.data); }
             finally { isRestoringProject = false; }
 
+            // The latest viewport may be newer than the last drawing AutoSave.
+            // Restore this independent camera snapshot after geometry recovery.
+            restoreViewportState();
+
             // Keep an unsaved drawing unnamed so its first Save still opens
             // Save As; named existing projects retain their original filename.
             if (snapshotName !== 'Unsaved project' && (!currentFileName || currentFileName !== snapshotName)) {
@@ -1545,6 +1609,7 @@
         getAutoSaveIntervalSeconds,
         setAutoSaveIntervalSeconds,
         autoSaveNow: autoSaveProject,
+        persistViewportState,
 
         getCurrentFileName: function () {
             return currentFileName;

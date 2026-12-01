@@ -24,6 +24,7 @@
         objects = [];
         basePoint = null;
         window.SafarEdgeCommandGripObjects = null;
+        if (typeof updateSelectionGrips === 'function') updateSelectionGrips();
     }
 
     CAD.registerTool('move', {
@@ -37,6 +38,7 @@
             // Use the selected source list for the shared MOVE/COPY base-point
             // overlay. Stretch grips are not used by either command.
             window.SafarEdgeCommandGripObjects = objects.slice();
+            if (typeof updateSelectionGrips === 'function') updateSelectionGrips();
 
             context.setPrompt(
                 `MOVE — ${objects.length} object(s). Pick base node/point (OSNAP works in all views):`

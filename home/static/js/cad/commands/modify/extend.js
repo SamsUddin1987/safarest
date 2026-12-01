@@ -52,7 +52,10 @@
     function isExtendBoundary(object) {
         return !!(
             object && object.userData &&
-            ['line', 'polyline', 'rect', 'circle'].includes(object.userData.type)
+            (
+                ['line', 'polyline', 'rect', 'circle'].includes(object.userData.type) ||
+                !!(object.userData.arcData && object.userData.curveType === 'arc')
+            )
         );
     }
 
@@ -224,7 +227,7 @@
                 // A second ENTER with no boundary selected explicitly chooses
                 // quick mode. Quick mode uses the first valid boundary only.
                 phase = PHASE.QUICK;
-                context.setPrompt('EXTEND — Automatic mode. Click an open line/polyline/arc nearer the endpoint to extend to the first boundary ahead. Press ENTER to finish.');
+                context.setPrompt('EXTEND — Automatic mode. Click an open line/polyline nearer the endpoint to extend to the next boundary. A circle is crossed to its far-side intersection. Press ENTER to finish.');
                 return;
             }
 

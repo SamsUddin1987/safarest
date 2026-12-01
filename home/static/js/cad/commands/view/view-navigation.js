@@ -10,6 +10,13 @@
     const MAX_ZOOM = 100;
     let lastCaptureAt = 0;
 
+    function persistViewport() {
+        const manager = global.SafarEdgeProjectFiles;
+        if (manager && typeof manager.persistViewportState === 'function') {
+            manager.persistViewportState();
+        }
+    }
+
     function getCamera() {
         return typeof camera !== 'undefined' ? camera : null;
     }
@@ -96,6 +103,7 @@
 
         cam.updateProjectionMatrix();
         cam.updateMatrixWorld(true);
+        persistViewport();
 
         return true;
     }
@@ -160,6 +168,7 @@
 
         cam.updateProjectionMatrix();
         cam.updateMatrixWorld(true);
+        persistViewport();
 
         return true;
     }
@@ -180,6 +189,7 @@
 
         cam.updateProjectionMatrix();
         cam.updateMatrixWorld(true);
+        persistViewport();
 
         return true;
     }
@@ -206,6 +216,7 @@
 
         cam.updateProjectionMatrix();
         cam.updateMatrixWorld(true);
+        persistViewport();
 
         if (typeof notify === 'function') {
             notify('Zoom Window.');
@@ -239,6 +250,7 @@
 
         cam.updateProjectionMatrix();
         cam.updateMatrixWorld(true);
+        persistViewport();
 
         return Number.isFinite(currentWorldHeight);
     }

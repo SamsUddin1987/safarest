@@ -421,9 +421,27 @@ function onCanvasClick(event) {
     // Obtain final drawing coordinate, including OSNAP.
     let pt = getDrawPoint();
 
-    // MOVE and COPY use the normal CAD point/OSNAP workflow. Selection
-    // stretch grips are hidden as soon as either command starts and are never
-    // intercepted as command base points.
+    // MOVE/COPY base-point markers are pickable command points. Resolve a
+    // direct marker hit before normal OSNAP so the exact analytic arc centre
+    // (or endpoint) is passed to the command instead of the nearby cursor
+    // projection on the sampled polyline.
+    if ((currentTool === 'move' || currentTool === 'copy') &&
+        Array.isArray(selectionGripMeshes) && selectionGripMeshes.length) {
+        raycaster.setFromCamera(mouse, camera);
+        const basePointHits = raycaster.intersectObjects(selectionGripMeshes, true);
+        for (const hit of basePointHits) {
+            let grip = hit.object;
+            while (grip && !(grip.userData && grip.userData.isCadSelectionGrip)) {
+                grip = grip.parent;
+            }
+            const descriptor = grip?.userData?.cadGrip;
+            if (descriptor && descriptor.kind === 'move-copy-base-point' &&
+                descriptor.point && descriptor.object) {
+                pt = descriptor.point.clone();
+                break;
+            }
+        }
+    }
 
     if (window.CAD_DEBUG_SNAP) {
 
@@ -681,6 +699,10 @@ function onMouseUp(event) {
         setTimeout(() => {
             suppressNextClick = false;
         }, 0);
+        if (window.SafarEdgeProjectFiles &&
+            typeof window.SafarEdgeProjectFiles.persistViewportState === 'function') {
+            window.SafarEdgeProjectFiles.persistViewportState();
+        }
 
         return;
     }
@@ -723,6 +745,10 @@ function onMouseUp(event) {
     if (event.button === 1 && isPanning) {
         isPanning = false;
         setCadCursorMode(currentTool);
+        if (window.SafarEdgeProjectFiles &&
+            typeof window.SafarEdgeProjectFiles.persistViewportState === 'function') {
+            window.SafarEdgeProjectFiles.persistViewportState();
+        }
         return;
     }
     if (!boxSel.down) return;

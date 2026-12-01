@@ -110,6 +110,7 @@ const TOOL_TO_CMD = {
     polyline: 'PLINE',
     rect: 'RECTANG',
     circle: 'CIRCLE',
+    arc: 'ARC',
     text: 'TEXT',
     erase: 'ERASE',
     move: 'MOVE',
@@ -231,6 +232,20 @@ function ensureSelectionGripGroup() {
     return selectionGripGroup;
 }
 
+function cadArcAxis(record, fallback) {
+    const axis = record
+        ? new THREE.Vector3(Number(record.x), Number(record.y), Number(record.z || 0))
+        : fallback.clone();
+    return axis.lengthSq() > 1e-12 ? axis.normalize() : fallback.clone();
+}
+function cadArcPoint(center, radius, angle, arc) {
+    const u = cadArcAxis(arc.axesU, new THREE.Vector3(1, 0, 0));
+    const v = cadArcAxis(arc.axesV, new THREE.Vector3(0, 1, 0));
+    return center.clone()
+        .addScaledVector(u, Math.cos(angle) * radius)
+        .addScaledVector(v, Math.sin(angle) * radius);
+}
+
 function getSelectionGripDescriptors(object) {
     if (!object) return [];
     object.updateMatrixWorld(true);
@@ -299,6 +314,35 @@ function getSelectionGripDescriptors(object) {
         }
 
         return grips;
+    }
+
+    // ARC-backed entities are stored as sampled points for rendering
+    // compatibility, but those samples are not independent CAD vertices.
+    // Show only the two real arc endpoints instead of 64 misleading grips.
+    if (data.arcData && data.arcData.center &&
+        Number.isFinite(Number(data.arcData.radius))) {
+        const arc = data.arcData;
+        const center = new THREE.Vector3(
+            Number(arc.center.x),
+            Number(arc.center.y),
+            Number(arc.center.z || 0)
+        );
+        const radius = Number(arc.radius);
+        const direction = arc.direction === -1 ? -1 : 1;
+        const startAngle = Number(arc.startAngle);
+        const endAngle = startAngle + direction * Number(arc.sweep || 0);
+        if (radius > 0 && Number.isFinite(startAngle) && Number.isFinite(endAngle)) {
+            const start = cadArcPoint(center, radius, startAngle, arc);
+            const end = cadArcPoint(center, radius, endAngle, arc);
+            const middleAngle = startAngle + direction * Number(arc.sweep || 0) / 2;
+            const middle = cadArcPoint(center, radius, middleAngle, arc);
+            return [
+                { object, kind: 'arc-center', point: object.localToWorld(center.clone()) },
+                { object, kind: 'arc-endpoint', arcEnd: 'start', point: object.localToWorld(start) },
+                { object, kind: 'arc-radius', point: object.localToWorld(middle), middleAngle },
+                { object, kind: 'arc-endpoint', arcEnd: 'end', point: object.localToWorld(end) }
+            ];
+        }
     }
 
     // Every stored polyline/rectangle vertex gets an editable grip.
@@ -371,6 +415,79 @@ function getMoveCopyPointDescriptors(object) {
         points.push(point.clone());
     };
 
+    // Original circles are also stored as sampled line geometry, but those
+    // samples are only a rendering approximation. During MOVE/COPY expose the
+    // normal CAD circle points (centre + four quadrant points), never every
+    // tessellation vertex. This prevents the circle appearing as dozens of
+    // separate segment grips when the command starts.
+    if (String(data.type || '').toLowerCase() === 'circle' && data.center) {
+        const centerData = data.center;
+        const center = centerData.isVector3
+            ? centerData.clone()
+            : new THREE.Vector3(
+                Number(centerData.x),
+                Number(centerData.y),
+                Number(centerData.z || 0)
+            );
+        const radius = Number(data.radius);
+        if ([center.x, center.y, center.z, radius].every(Number.isFinite) && radius > 0) {
+            pushUnique(object.localToWorld(center.clone()));
+            [
+                [1, 0], [0, 1], [-1, 0], [0, -1]
+            ].forEach(([dx, dy]) => {
+                const quadrant = new THREE.Vector3(
+                    center.x + dx * radius,
+                    center.y + dy * radius,
+                    center.z
+                );
+                pushUnique(object.localToWorld(quadrant));
+            });
+            return points.map((point, index) => ({
+                object,
+                kind: 'move-copy-base-point',
+                index,
+                point
+            }));
+        }
+    }
+
+    // A trimmed circle is stored as a sampled polyline plus analytic arcData.
+    // Its samples are rendering tessellation, not individual CAD base nodes.
+    // Offer the true centre and the two analytic endpoints instead.
+    if (data.arcData && data.arcData.center) {
+        const arc = data.arcData;
+        const centerData = arc.center;
+        const center = centerData.isVector3
+            ? centerData.clone()
+            : new THREE.Vector3(
+                Number(centerData.x),
+                Number(centerData.y),
+                Number(centerData.z || 0)
+            );
+        const radius = Number(arc.radius);
+        const startAngle = Number(arc.startAngle);
+        const sweep = Number(arc.sweep);
+        const direction = arc.direction === -1 ? -1 : 1;
+        if ([center.x, center.y, center.z, radius, startAngle, sweep].every(Number.isFinite) && radius > 0) {
+            pushUnique(object.localToWorld(center.clone()));
+            const axisU = cadArcAxis(arc.axesU, new THREE.Vector3(1, 0, 0));
+            const axisV = cadArcAxis(arc.axesV, new THREE.Vector3(0, 1, 0));
+            const endAngles = [startAngle, startAngle + direction * sweep];
+            endAngles.forEach(angle => {
+                const endpoint = center.clone()
+                    .addScaledVector(axisU, Math.cos(angle) * radius)
+                    .addScaledVector(axisV, Math.sin(angle) * radius);
+                pushUnique(object.localToWorld(endpoint));
+            });
+            return points.map((point, index) => ({
+                object,
+                kind: 'move-copy-base-point',
+                index,
+                point
+            }));
+        }
+    }
+
     // Prefer actual mesh vertices for 3D solids. Geometry vertices are local;
     // convert them to world coordinates so the base point is exact in ISO too.
     const attribute = object.geometry && object.geometry.getAttribute
@@ -423,20 +540,22 @@ function updateSelectionGrips() {
     const group = ensureSelectionGripGroup();
     if (!group) return;
 
-    // Stretching grips are visible ONLY in SELECT mode.
-    group.visible = currentTool === 'select';
+    const isMoveCopy = currentTool === 'move' || currentTool === 'copy';
+    group.visible = currentTool === 'select' || isMoveCopy;
 
-    // Never display stretching grips during MOVE or COPY.
-    if (currentTool !== 'select') {
-        selectionGripMeshes.forEach(grip => {
-            grip.visible = false;
-        });
+    if (!group.visible) {
+        selectionGripMeshes.forEach(grip => { grip.visible = false; });
         return;
     }
 
     const desired = [];
-    selectedObjects.forEach(object => {
-        const descriptors = getSelectionGripDescriptors(object);
+    const gripObjects = isMoveCopy && Array.isArray(window.SafarEdgeCommandGripObjects)
+        ? window.SafarEdgeCommandGripObjects
+        : selectedObjects;
+    gripObjects.forEach(object => {
+        const descriptors = isMoveCopy
+            ? getMoveCopyPointDescriptors(object)
+            : getSelectionGripDescriptors(object);
         descriptors.forEach(descriptor => desired.push(descriptor));
     });
 
@@ -588,6 +707,168 @@ function applySelectionGripPoint(drag, worldPoint) {
                 previous.dispose();
             }
         });
+        updateSelectionGrips();
+        return;
+    }
+
+    if (drag.descriptor.kind === 'arc-center') {
+        const originalArc = drag.originalUserData && drag.originalUserData.arcData;
+        if (!originalArc || !originalArc.center) return;
+
+        const originalCenter = new THREE.Vector3(
+            Number(originalArc.center.x),
+            Number(originalArc.center.y),
+            Number(originalArc.center.z || 0)
+        );
+        const delta = worldPoint.clone().sub(drag.startPoint);
+        const nextCenter = originalCenter.add(delta);
+        const radius = Number(originalArc.radius);
+        const startAngle = Number(originalArc.startAngle);
+        const sweep = Number(originalArc.sweep);
+        const direction = originalArc.direction === -1 ? -1 : 1;
+        if (!(radius > 0) || !Number.isFinite(startAngle) ||
+            !Number.isFinite(sweep) || sweep <= 1e-8) return;
+
+        const count = Math.max(2, Math.ceil(sweep / (Math.PI * 2 / 64)));
+        const arcPoints = [];
+        for (let i = 0; i <= count; i++) {
+            const angle = startAngle + direction * sweep * (i / count);
+            arcPoints.push(new THREE.Vector3(
+                nextCenter.x + Math.cos(angle) * radius,
+                nextCenter.y + Math.sin(angle) * radius,
+                nextCenter.z
+            ));
+        }
+
+        object.geometry.dispose();
+        object.geometry = new THREE.BufferGeometry().setFromPoints(arcPoints);
+        object.geometry.computeBoundingBox();
+        object.geometry.computeBoundingSphere();
+        object.userData.arcData = {
+            ...originalArc,
+            center: {
+                x: nextCenter.x,
+                y: nextCenter.y,
+                z: nextCenter.z
+            }
+        };
+        object.userData.points = arcPoints.map(point => ({
+            x: point.x, y: point.y, z: point.z
+        }));
+        object.userData.curveType = 'arc';
+        object.updateMatrixWorld(true);
+        updateSelectionGrips();
+        return;
+    }
+
+    if (drag.descriptor.kind === 'arc-radius') {
+        const originalArc = drag.originalUserData && drag.originalUserData.arcData;
+        if (!originalArc || !originalArc.center) return;
+
+        const center = new THREE.Vector3(
+            Number(originalArc.center.x),
+            Number(originalArc.center.y),
+            Number(originalArc.center.z || 0)
+        );
+        const oldRadius = Number(originalArc.radius);
+        const startAngle = Number(originalArc.startAngle);
+        const sweep = Number(originalArc.sweep);
+        const direction = originalArc.direction === -1 ? -1 : 1;
+        if (!(oldRadius > 0) || !Number.isFinite(startAngle) ||
+            !Number.isFinite(sweep) || sweep <= 1e-8) return;
+
+        // The middle perimeter grip behaves like a circle radius grip:
+        // it changes the radius while preserving the arc centre and angles.
+        const axisU = cadArcAxis(originalArc.axesU, new THREE.Vector3(1, 0, 0));
+        const axisV = cadArcAxis(originalArc.axesV, new THREE.Vector3(0, 1, 0));
+        const radial = localPoint.clone().sub(center);
+        const nextRadius = Math.max(1e-6, Math.hypot(radial.dot(axisU), radial.dot(axisV)));
+        const count = Math.max(2, Math.ceil(sweep / (Math.PI * 2 / 64)));
+        const arcPoints = [];
+        for (let i = 0; i <= count; i++) {
+            const angle = startAngle + direction * sweep * (i / count);
+            arcPoints.push(center.clone()
+                .addScaledVector(axisU, Math.cos(angle) * nextRadius)
+                .addScaledVector(axisV, Math.sin(angle) * nextRadius));
+        }
+
+        object.geometry.dispose();
+        object.geometry = new THREE.BufferGeometry().setFromPoints(arcPoints);
+        object.geometry.computeBoundingBox();
+        object.geometry.computeBoundingSphere();
+        object.userData.arcData = {
+            ...originalArc,
+            radius: nextRadius
+        };
+        object.userData.points = arcPoints.map(point => ({
+            x: point.x, y: point.y, z: point.z
+        }));
+        object.userData.curveType = 'arc';
+        object.updateMatrixWorld(true);
+        updateSelectionGrips();
+        return;
+    }
+
+    if (drag.descriptor.kind === 'arc-endpoint') {
+        const originalArc = drag.originalUserData && drag.originalUserData.arcData;
+        if (!originalArc || !originalArc.center) return;
+
+        const center = new THREE.Vector3(
+            Number(originalArc.center.x),
+            Number(originalArc.center.y),
+            Number(originalArc.center.z || 0)
+        );
+        const radius = Number(originalArc.radius);
+        const direction = originalArc.direction === -1 ? -1 : 1;
+        const oldStart = Number(originalArc.startAngle);
+        const oldSweep = Number(originalArc.sweep);
+        const oldEnd = oldStart + direction * oldSweep;
+        if (!(radius > 0) || !Number.isFinite(oldStart) ||
+            !Number.isFinite(oldSweep) || oldSweep <= 1e-8) return;
+
+        const axisU = cadArcAxis(originalArc.axesU, new THREE.Vector3(1, 0, 0));
+        const axisV = cadArcAxis(originalArc.axesV, new THREE.Vector3(0, 1, 0));
+        const radial = localPoint.clone().sub(center);
+        const nextAngle = Math.atan2(radial.dot(axisV), radial.dot(axisU));
+        const normalize = angle => ((angle % (Math.PI * 2)) + Math.PI * 2) %
+            (Math.PI * 2);
+        let nextStart = oldStart;
+        let nextSweep = oldSweep;
+
+        if (drag.descriptor.arcEnd === 'start') {
+            nextStart = nextAngle;
+            nextSweep = normalize(direction * (oldEnd - nextStart));
+        } else {
+            nextSweep = normalize(direction * (nextAngle - oldStart));
+        }
+
+        // Keep a valid open arc; do not allow a zero-length or full-circle
+        // result through a single endpoint grip.
+        if (nextSweep < 1e-5 || nextSweep > Math.PI * 2 - 1e-5) return;
+
+        const count = Math.max(2, Math.ceil(nextSweep / (Math.PI * 2 / 64)));
+        const arcPoints = [];
+        for (let i = 0; i <= count; i++) {
+            const angle = nextStart + direction * nextSweep * (i / count);
+            arcPoints.push(center.clone()
+                .addScaledVector(axisU, Math.cos(angle) * radius)
+                .addScaledVector(axisV, Math.sin(angle) * radius));
+        }
+
+        object.geometry.dispose();
+        object.geometry = new THREE.BufferGeometry().setFromPoints(arcPoints);
+        object.geometry.computeBoundingBox();
+        object.geometry.computeBoundingSphere();
+        object.userData.arcData = {
+            ...originalArc,
+            startAngle: nextStart,
+            sweep: nextSweep
+        };
+        object.userData.points = arcPoints.map(point => ({
+            x: point.x, y: point.y, z: point.z
+        }));
+        object.userData.curveType = 'arc';
+        object.updateMatrixWorld(true);
         updateSelectionGrips();
         return;
     }
@@ -1029,6 +1310,36 @@ function createCADCommandContext() {
                 };
                 if (data.center) transformPoint(data.center);
                 if (Array.isArray(data.points)) data.points.forEach(transformPoint);
+
+                // Keep analytic circle/arc metadata aligned with the actual
+                // transformed vertices. Geometry is transformed above; the
+                // centre and plane basis must receive the same matrix.
+                const transformDirection = axis => {
+                    if (!axis) return null;
+                    const origin = new THREE.Vector3(0, 0, 0).applyMatrix4(matrix);
+                    const endpoint = new THREE.Vector3(
+                        Number(axis.x), Number(axis.y), Number(axis.z || 0)
+                    ).applyMatrix4(matrix);
+                    const direction = endpoint.sub(origin);
+                    const scale = direction.length();
+                    if (scale > 1e-12) direction.normalize();
+                    axis.x = direction.x;
+                    axis.y = direction.y;
+                    axis.z = direction.z;
+                    return scale;
+                };
+                let circleScale = null;
+                if (data.circleAxesU && data.circleAxesV) {
+                    const su = transformDirection(data.circleAxesU);
+                    const sv = transformDirection(data.circleAxesV);
+                    if (su && sv) circleScale = (su + sv) / 2;
+                }
+                if (data.arcData) {
+                    if (data.arcData.center) transformPoint(data.arcData.center);
+                    const su = transformDirection(data.arcData.axesU);
+                    const sv = transformDirection(data.arcData.axesV);
+                    if (su && sv) data.arcData.radius *= (su + sv) / 2;
+                }
                 if (data.dimensionData) {
                     ['p1','p2','location','vertex','ray1','ray2','arcPoint','center','point'].forEach(k => transformArray(data.dimensionData[k]));
                     const sx = new THREE.Vector3(1, 0, 0).applyMatrix4(matrix).length();
@@ -1036,9 +1347,13 @@ function createCADCommandContext() {
                     if (data.dimensionData.radius !== undefined) data.dimensionData.radius *= (sx + sy) / 2;
                 }
                 if ((data.type === 'circle' || data.type === 'dimension') && data.radius !== undefined) {
-                    const sx = new THREE.Vector3(1, 0, 0).applyMatrix4(matrix).length();
-                    const sy = new THREE.Vector3(0, 1, 0).applyMatrix4(matrix).length();
-                    data.radius *= (sx + sy) / 2;
+                    if (data.type === 'circle' && circleScale !== null) {
+                        data.radius *= circleScale;
+                    } else {
+                        const sx = new THREE.Vector3(1, 0, 0).applyMatrix4(matrix).length();
+                        const sy = new THREE.Vector3(0, 1, 0).applyMatrix4(matrix).length();
+                        data.radius *= (sx + sy) / 2;
+                    }
                 }
             });
         },
