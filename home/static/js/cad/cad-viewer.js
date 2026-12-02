@@ -509,13 +509,25 @@ function onCanvasClick(event) {
     // Obtain the exact drawing coordinate, including OSNAP
     const pt = getDrawPoint();
 
+    // Resolve a raycast hit on a dimension child (text/arrow/extension) to
+    // its owning top-level CAD entity. MOVE/COPY must operate on the complete
+    // dimension, not an individual child object.
+    function resolveTopLevelCadEntity(hitObject) {
+        let current = hitObject;
+        while (current) {
+            if (drawnObjects.includes(current)) return current;
+            current = current.parent;
+        }
+        return hitObject;
+    }
+
     // Multi-Selection Logic in Select Mode
     if (currentTool === 'select') {
         raycaster.setFromCamera(mouse, camera);
         const intersects = raycaster.intersectObjects(drawnObjects, true);
 
         if (intersects.length > 0) {
-            const clickedObj = intersects[0].object;
+            const clickedObj = resolveTopLevelCadEntity(intersects[0].object);
 
             if (event.shiftKey) {
                 // Shift + Click to toggle individual items

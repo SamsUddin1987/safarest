@@ -256,40 +256,57 @@
         const existingPdfPathCount = existingObjects.filter(o => o && o.userData &&
             o.userData.importedPDF && o.userData.type === 'polyline').length;
         const repairingExistingPdf = repairingText && existingPdfPathCount > 0;
-        const batchSize = 100;
-        for (let offset = 0; offset < entities.length; offset += batchSize) {
-            const batchEnd = Math.min(offset + batchSize, entities.length);
-            for (let i = offset; i < batchEnd; i++) {
-                const item = entities[i];
-                if (item.kind === 'polyline' && Array.isArray(item.points) && item.points.length >= 2) {
-                    if (repairingExistingPdf) { pathCount++; processed++; continue; }
-                    const points = item.points.map(p => new THREE.Vector3(Number(p.x), Number(p.y), 0));
-                    const geometry = new THREE.BufferGeometry().setFromPoints(points);
-                    geometry.computeBoundingBox(); geometry.computeBoundingSphere();
-                    const line = new THREE.Line(geometry, new THREE.LineBasicMaterial({ color: 0xffffff }));
-                    line.userData = {
-                        type: 'polyline', entityKind: 'polyline', points: points,
-                        closed: !!item.closed, isClosed: !!item.closed, workPlane: 'XY',
-                        layer: targetLayer, layerName: targetLayer, originalColor: 0xffffff,
-                        colorMode: 'ByLayer', importedPDF: true, pdfSource: true,
-                        pdfSelectionBounds: geometry.boundingBox ? {
-                            minX: geometry.boundingBox.min.x, minY: geometry.boundingBox.min.y,
-                            maxX: geometry.boundingBox.max.x, maxY: geometry.boundingBox.max.y,
-                            minZ: geometry.boundingBox.min.z, maxZ: geometry.boundingBox.max.z
-                        } : null
-                    };
-                    context.addEntity(line);
-                    if (global.CAD.Dimension && typeof global.CAD.Dimension.applyLayerState === 'function')
-                        global.CAD.Dimension.applyLayerState(line);
-                    pathCount++;
-                } else if (item.kind === 'text' && item.text) {
-                    const existingSprite = existingTextMatches && existingTextMatches.get(item);
-                    if (makePdfText(item, context, targetLayer, existingSprite)) textCount++;
+        // Keep original CAD objects independent/editable, but suspend V8 GPU
+        // cell rebuilds while importing. The renderer will build its spatial
+        // batches once after all entities have been added. This avoids an
+        // expensive sequence of intermediate GPU rebuilds on large PDFs.
+        const gpuRenderer = global.SafarEdgePdfGpuRenderer;
+        const canBatchGpu = !!(gpuRenderer &&
+            typeof gpuRenderer.beginImport === 'function' &&
+            typeof gpuRenderer.endImport === 'function');
+        if (canBatchGpu) gpuRenderer.beginImport();
+        try {
+            // A larger per-frame batch reduces total import time while yielding
+            // to the browser between batches so progress/UI remain responsive.
+            const batchSize = 500;
+            for (let offset = 0; offset < entities.length; offset += batchSize) {
+                const batchEnd = Math.min(offset + batchSize, entities.length);
+                for (let i = offset; i < batchEnd; i++) {
+                    const item = entities[i];
+                    if (item.kind === 'polyline' && Array.isArray(item.points) && item.points.length >= 2) {
+                        if (repairingExistingPdf) { pathCount++; processed++; continue; }
+                        const points = item.points.map(p => new THREE.Vector3(Number(p.x), Number(p.y), 0));
+                        const geometry = new THREE.BufferGeometry().setFromPoints(points);
+                        geometry.computeBoundingBox(); geometry.computeBoundingSphere();
+                        const line = new THREE.Line(geometry, new THREE.LineBasicMaterial({ color: 0xffffff }));
+                        line.userData = {
+                            type: 'polyline', entityKind: 'polyline', points: points,
+                            closed: !!item.closed, isClosed: !!item.closed, workPlane: 'XY',
+                            layer: targetLayer, layerName: targetLayer, originalColor: 0xffffff,
+                            colorMode: 'ByLayer', importedPDF: true, pdfSource: true,
+                            pdfSelectionBounds: geometry.boundingBox ? {
+                                minX: geometry.boundingBox.min.x, minY: geometry.boundingBox.min.y,
+                                maxX: geometry.boundingBox.max.x, maxY: geometry.boundingBox.max.y,
+                                minZ: geometry.boundingBox.min.z, maxZ: geometry.boundingBox.max.z
+                            } : null
+                        };
+                        context.addEntity(line);
+                        if (global.CAD.Dimension && typeof global.CAD.Dimension.applyLayerState === 'function')
+                            global.CAD.Dimension.applyLayerState(line);
+                        pathCount++;
+                    } else if (item.kind === 'text' && item.text) {
+                        const existingSprite = existingTextMatches && existingTextMatches.get(item);
+                        if (makePdfText(item, context, targetLayer, existingSprite)) textCount++;
+                    }
+                    processed++;
                 }
-                processed++;
+                setStatus('Importing PDF to layer "' + targetLayer + '"… ' + processed + ' / ' + entities.length + ' objects');
+                if (batchEnd < entities.length) await nextFrame();
             }
-            setStatus('Importing PDF to layer "' + targetLayer + '"… ' + processed + ' / ' + entities.length + ' objects');
-            if (batchEnd < entities.length) await nextFrame();
+        } finally {
+            // Always release the renderer's import transaction, including when
+            // text creation or entity insertion throws midway through import.
+            if (canBatchGpu) gpuRenderer.endImport();
         }
         if (!pathCount && !textCount) throw new Error('No supported vector geometry or text was found on this page.');
         if (typeof global.zoomExtents === 'function') global.zoomExtents();
@@ -316,10 +333,43 @@
         const body = new FormData(); body.append('file', file); body.append('page', String(page)); body.append('scale', String(scale));
         try {
             const response = await fetch(endpoint, { method: 'POST', headers: { 'X-CSRFToken': getCookie('csrftoken') }, body });
-            const data = await response.json();
-            if (!response.ok) throw new Error(data.error || 'PDF import failed.');
+            if (!response.ok) {
+                let errorData = {};
+                try { errorData = await response.json(); } catch (_) {}
+                throw new Error(errorData.error || ('PDF import failed (HTTP ' + response.status + ').'));
+            }
+            if (!response.body || !response.body.getReader) throw new Error('This browser does not support streamed PDF import responses.');
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = '', data = null, received = 0, completed = false;
+            const entities = [];
+            while (true) {
+                const part = await reader.read();
+                if (part.done) break;
+                buffer += decoder.decode(part.value, { stream: true });
+                let newline;
+                while ((newline = buffer.indexOf('\n')) >= 0) {
+                    const line = buffer.slice(0, newline).trim();
+                    buffer = buffer.slice(newline + 1);
+                    if (!line) continue;
+                    const record = JSON.parse(line);
+                    if (record.type === 'meta') data = record.data;
+                    else if (record.type === 'entities') {
+                        entities.push(...record.data);
+                        received += record.data.length;
+                        setStatus('Receiving PDF geometry… ' + received.toLocaleString() + ' objects');
+                    } else if (record.type === 'complete') {
+                        completed = true;
+                        if (record.count !== received) throw new Error('PDF stream ended with an entity-count mismatch.');
+                    } else if (record.type === 'error') throw new Error(record.error || 'PDF extraction failed.');
+                }
+            }
+            buffer += decoder.decode();
+            if (buffer.trim()) throw new Error('PDF stream ended with an incomplete data record.');
+            if (!data || !completed) throw new Error('PDF import stream was incomplete. Please retry.');
+            data.entities = entities;
             const result = await renderPdfEntities(data);
-            console.info('SAFAR EDGE PDF import:', result, data);
+            console.info('SAFAR EDGE PDF import:', result, { receivedEntities: received, transfer: 'NDJSON chunks' });
         } catch (error) {
             console.error('SAFAR EDGE PDF import error:', error);
             setStatus(error.message || 'Unable to import PDF.', true);

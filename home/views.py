@@ -1,6 +1,6 @@
 import json
 from django.shortcuts import render
-from django.http import HttpResponse, JsonResponse
+from django.http import HttpResponse, JsonResponse, StreamingHttpResponse
 import os
 import tempfile
 import subprocess
@@ -289,9 +289,34 @@ def cad_import_pdf(request):
         payload = extract_pdf_page(uploaded.read(), page_number, scale)
         if not payload["entities"]:
             return JsonResponse({"error": "No vector paths or selectable text were found on this PDF page. It may be a scanned image; use it as a tracing reference."}, status=422)
-        if len(payload["entities"]) > 50000:
-            return JsonResponse({"error": "This page contains too many objects (over 50,000). Simplify the PDF before importing."}, status=413)
-        return JsonResponse(payload)
+        # Stage 1A: transfer the extraction as newline-delimited JSON records.
+        # The extraction function still materializes its entity list; Stage 1B
+        # will remove that server-side materialization. This stage avoids one
+        # monolithic JSON response and lets the client receive bounded chunks.
+        max_pdf_entities = 5_000_000
+        entities = payload.pop("entities")
+        if len(entities) > max_pdf_entities:
+            return JsonResponse({
+                "error": (
+                    f"This PDF page contains {len(entities):,} entities; "
+                    f"the current SAFAR EDGE design limit is {max_pdf_entities:,}."
+                )
+            }, status=413)
+        if not entities:
+            return JsonResponse({"error": "No vector paths or selectable text were found on this PDF page."}, status=422)
+
+        def stream_records():
+            yield json.dumps({"type": "meta", "data": payload}, separators=(",", ":")) + "\n"
+            chunk_size = 1000
+            for offset in range(0, len(entities), chunk_size):
+                yield json.dumps({"type": "entities", "data": entities[offset:offset + chunk_size]}, separators=(",", ":")) + "\n"
+            yield json.dumps({"type": "complete", "count": len(entities)}, separators=(",", ":")) + "\n"
+
+        response = StreamingHttpResponse(stream_records(), content_type="application/x-ndjson; charset=utf-8")
+        response["Cache-Control"] = "no-store"
+        response["X-Accel-Buffering"] = "no"
+        response["X-PDF-Entity-Count"] = str(len(entities))
+        return response
     except ValueError as exc:
         return JsonResponse({"error": str(exc)}, status=400)
     except Exception as exc:

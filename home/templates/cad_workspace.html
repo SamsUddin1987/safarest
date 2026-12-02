@@ -550,7 +550,6 @@
 
                         <button class="cad-menu-item" onclick="window.runCADCommand('MOVE')">Move (M)</button>
                         <button class="cad-menu-item" onclick="window.runCADCommand('COPY')">Copy (CO)</button>
-                        <button class="cad-menu-item" onclick="window.runCADCommand('ALIGN')">Align (AL)</button>
                         <button class="cad-menu-item" onclick="window.runCADCommand('ROTATE')">Rotate (RO)</button>
                         <button class="cad-menu-item" onclick="window.runCADCommand('SCALE')">Scale (SC)</button>
                         <button class="cad-menu-item" onclick="window.runCADCommand('MIRROR')">Mirror (MI)</button>
@@ -783,7 +782,7 @@
 
 <!-- CORE -->
 <script src="{% static 'js/cad/core/cad-registry.js' %}?v=20261123-5"></script>
-<script src="{% static 'js/cad/core/cad-core.js' %}?v=20261202-align-undo-1"></script>
+<script src="{% static 'js/cad/core/cad-core.js' %}?v=20261202-v8-gpu-spatial-5"></script>
 <script src="{% static 'js/cad/core/geometry/geometry-types.js' %}?v=20261129-day3-1"></script>
 <script src="{% static 'js/cad/core/geometry/geometry-manager.js' %}?v=20261129-day3-1"></script>
 <script src="{% static 'js/cad/core/geometry/geometry-validator.js' %}?v=20261129-day8-validation-1"></script>
@@ -810,7 +809,6 @@
 <script src="{% static 'js/cad/commands/modify/erase.js' %}?v=20261123-5"></script>
 <script src="{% static 'js/cad/commands/modify/move.js' %}?v=20261127-iso-move-2"></script>
 <script src="{% static 'js/cad/commands/modify/copy.js' %}?v=20261202-v82-pdf-text-copy-texture-1"></script>
-<script src="{% static 'js/cad/commands/modify/align.js' %}?v=20261202-align-1"></script>
 <script src="{% static 'js/cad/commands/modify/rotate.js' %}?v=20261123-5"></script>
 <script src="{% static 'js/cad/commands/modify/scale.js' %}?v=20261123-5"></script>
 <script src="{% static 'js/cad/commands/modify/mirror.js' %}?v=20261123-5"></script>
@@ -848,7 +846,7 @@
 <script src="{% static 'js/cad/commands/view/limits.js' %}?v=20261124-1"></script>
 
 <!-- COMMAND LINE -->
-<script src="{% static 'js/cad/command-line/cad-command-line.js' %}?v=20261202-align-1"></script>
+<script src="{% static 'js/cad/command-line/cad-command-line.js' %}?v=20261124-1"></script>
 
 <!-- EXISTING TOOLS AND ENTITIES -->
 <script src="{% static 'js/cad/cad-tools.js' %}?v=20261202-pdf-rollover-optimization-v4"></script>
@@ -861,7 +859,7 @@
 <!-- KEYBOARD AND IMPORT -->
 <script src="{% static 'js/cad/interaction/cad-keyboard.js' %}?v=20261123-5"></script>
 <script src="{% static 'js/cad/io/cad-import.js' %}?v=20261123-5"></script>
-<script src="{% static 'js/cad/io/cad-pdf-import.js' %}?v=20261202-v82-pdf-text-position-fonts-fix2"></script>
+<script src="{% static 'js/cad/io/cad-pdf-import.js' %}?v=20261202-stage1-ndjson-1"></script>
 
 <!-- NATIVE PROJECT FILE SYSTEM -->
 <script src="{% static 'js/cad/io/cad-project-files.js' %}?v=20261126-workspace-1"></script>

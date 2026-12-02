@@ -9,8 +9,7 @@
  * 1. Select object(s), or select one object by clicking.
  * 2. Enter offset distance.
  * 3. Click the required side.
- * 4. Erase source objects? [Yes/No] <No>
- *
+ * The source object is always retained; the offset is inserted immediately.
  * Each OFFSET is recorded as one Undo/Redo transaction.
  */
 (function (global) {
@@ -27,8 +26,7 @@
     const PHASE = {
         SELECT: 'select',
         DISTANCE: 'distance',
-        SIDE: 'side',
-        ERASE: 'erase'
+        SIDE: 'side'
     };
 
     const EPS = 1e-8;
@@ -326,7 +324,7 @@
         return copy;
     }
 
-    function finishOffset(eraseOriginals, context) {
+    function finishOffset(context) {
         if (!pendingObjects.length) {
             context.setPrompt('OFFSET — No valid offset geometry was created.');
             reset();
@@ -334,38 +332,14 @@
             return;
         }
 
-        if (eraseOriginals) {
-            sourceObjects.forEach(object => {
-                if (object.material && object.material.color) {
-                    object.material.color.setHex(
-                        object.userData.originalColor || 0xffffff
-                    );
-                }
-
-                context.removeEntity(object);
-            });
-        }
-
         pendingObjects.forEach(object => {
             context.addEntity(object, false);
         });
 
-        context.recordReplace(
-            eraseOriginals ? sourceObjects : [],
-            pendingObjects
-        );
-
+        context.recordReplace([], pendingObjects);
         changedCount = pendingObjects.length;
-
         context.clearSelection();
-
-        context.notify(
-            `OFFSET — ${changedCount} offset object(s) created. ` +
-            (eraseOriginals
-                ? 'Original objects deleted.'
-                : 'Original objects retained.')
-        );
-
+        context.notify(`OFFSET — ${changedCount} offset object(s) created. Original objects retained.`);
         reset();
         context.finishCurrentTool();
     }
@@ -393,8 +367,7 @@
         onStart(context) {
             reset();
 
-            // Allow numeric distance and Yes/No input
-            // to reach this tool's onOption() handler.
+            // Allow numeric distance input to reach this tool's onOption() handler.
             context.updateState({ isDrawing: true });
 
             sourceObjects = context.getSelectedObjects()
@@ -438,10 +411,7 @@
                     return;
                 }
 
-                phase = PHASE.ERASE;
-                context.setPrompt(
-                    'OFFSET — Erase source objects? [Yes/No] <No>:'
-                );
+                finishOffset(context);
             }
         },
 
@@ -468,32 +438,11 @@
                 return true;
             }
 
-            if (phase === PHASE.ERASE) {
-                if (['Y', 'YES'].includes(input)) {
-                    finishOffset(true, context);
-                    return true;
-                }
-
-                if (['N', 'NO', ''].includes(input)) {
-                    finishOffset(false, context);
-                    return true;
-                }
-
-                context.setPrompt(
-                    'OFFSET — Erase source objects? [Yes/No] <No>:'
-                );
-                return true;
-            }
 
             return false;
         },
 
         onEnter(context) {
-            if (phase === PHASE.ERASE) {
-                finishOffset(false, context);
-                return;
-            }
-
             if (phase === PHASE.SELECT) {
                 context.finishCurrentTool();
                 return;

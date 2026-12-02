@@ -235,6 +235,18 @@
         }
     }
 
+    // Model-space display multiplier. Text and arrows are deliberately
+    // converted independently: changing textHeight never changes arrowSize.
+    // Both remain model-space geometry, so normal CAD zoom affects both.
+    const DIMENSION_TEXT_DISPLAY_FACTOR = 10;
+    const DIMENSION_ARROW_DISPLAY_FACTOR = 10;
+    function visualTextHeight(style) {
+        return Math.max(0.1, Number(style && style.textHeight) || 20) * DIMENSION_TEXT_DISPLAY_FACTOR;
+    }
+    function visualArrowSize(style) {
+        return Math.max(0.1, Number(style && style.arrowSize) || 10) * DIMENSION_ARROW_DISPLAY_FACTOR;
+    }
+
     function makeTextSprite(text, position, style, color) {
         const canvas = document.createElement('canvas');
         const fontPx = 64;
@@ -252,10 +264,22 @@
         const sprite = new THREE.Sprite(new THREE.SpriteMaterial({
             map: texture, transparent: true, depthTest: false, depthWrite: false
         }));
-        const h = Math.max(0.1, (Number(style.textHeight) || 2.5) * (Number(style.dimensionScale)||1));
-        sprite.scale.set(Math.max(h*1.2, h * (text.length || 1) * 0.62), h*1.35, 1);
+        // Sprite size is driven by the independently converted text height.
+        // It remains in model space and therefore zooms with CAD geometry.
+        const h = Math.max(0.1,
+            (Number(style.textHeight) || 20) * (Number(style.dimensionScale) || 1)
+        );
+        const baseWidth = Math.max(h*1.2, h * (text.length || 1) * 0.62);
+        const baseHeight = h*1.35;
+        sprite.scale.set(baseWidth, baseHeight, 1);
+        sprite.userData.dimensionTextBaseScale = { x: baseWidth, y: baseHeight };
+        // Keep the sprite in drawing/model units. Do not impose a minimum
+        // screen-pixel size: the orthographic camera must scale text together
+        // with the drawing during zoom in/out. Object3D.clone() then preserves
+        // the complete text geometry/material/scale without a render callback.
         sprite.position.copy(position);
         sprite.renderOrder = 9000;
+        sprite.frustumCulled = false;
         sprite.userData.isDimensionText = true;
         return sprite;
     }
@@ -276,8 +300,17 @@
     }
 
     function makeEntity(segments, text, textPoint, meta, styleOverride, arrowFaces) {
-        const style = Object.assign(currentStyle(), styleOverride || {});
-        if (!style.textOrientation) style.textOrientation = 'Along dimension line';
+        const authoredStyle = Object.assign(currentStyle(), styleOverride || {});
+        if (!authoredStyle.textOrientation) authoredStyle.textOrientation = 'Along dimension line';
+        // Preserve authored values in styleSnapshot, but construct visible
+        // glyphs using the internal display reference. Preserve authored values
+        // in styleSnapshot while scaling text and arrows consistently.
+        const style = Object.assign({}, authoredStyle, {
+            // Independent conversions preserve the user's two separate
+            // controls while making ordinary values (20 / 10) readable.
+            textHeight: visualTextHeight(authoredStyle),
+            arrowSize: visualArrowSize(authoredStyle)
+        });
         const layer = style.layer || 'DIMENSION';
         const dimColor = resolveColor(style.dimensionColor, layer);
         const extColor = resolveColor(style.extensionColor, layer);
@@ -364,7 +397,7 @@
         entity.userData = {
             type: 'dimension', dimensionType: meta.type, dimensionData: clone(meta),
             dimensionText: text, textOverride: style.textOverride || '', styleName: settings.currentStyle,
-            styleSnapshot: clone(style), layer: layer, originalColor: new THREE.Color(dimColor).getHex(),
+            styleSnapshot: clone(authoredStyle), layer: layer, originalColor: new THREE.Color(dimColor).getHex(),
             properties: { dimensionColor: style.dimensionColor, extensionColor: style.extensionColor,
                 textColor: style.textColor, lineweight: style.lineweight, linetype: style.linetype }
         };
@@ -432,6 +465,9 @@
             u=new THREE.Vector3(Math.sign(delta.x)||1,0,0); measured=Math.abs(delta.x);
         } else {
             const x=location.x; q1=new THREE.Vector3(x,p1.y,p1.z); q2=new THREE.Vector3(x,p2.y,p2.z);
+            // Keep the extension-line normal tied to the cursor side. Text
+            // placement is handled independently below so it cannot alter
+            // extension geometry.
             n=new THREE.Vector3(Math.sign(x-(p1.x+p2.x)/2)||1,0,0);
             u=new THREE.Vector3(0,Math.sign(delta.y)||1,0); measured=Math.abs(delta.y);
         }
@@ -442,21 +478,21 @@
         const e3=p2.clone().addScaledVector(n,extOff), e4=q2.clone().addScaledVector(n,over);
         const text=style.textOverride || formatLinear(measured,style);
         const midpoint=q1.clone().add(q2).multiplyScalar(0.5);
-        const textHeight = Math.max(0.1, Number(style.textHeight) || 2.5) * dimScale;
+        const textHeight = visualTextHeight(style) * dimScale;
         const estimatedTextWidth = Math.max(textHeight * 1.2, textHeight * (text.length || 1) * 0.62);
         const fitMargin = Math.max(0.5, (Number(style.textGap) || 0.8) * dimScale);
-        const arrowClearance = (Number(style.arrowSize) || 2.5) * dimScale;
+        const arrowClearance = visualArrowSize(style) * dimScale;
         // If the text cannot fit between the arrowheads with readable margins,
         // place it just outside the second arrow instead of squeezing it.
         const textFits = estimatedTextWidth + 2 * (fitMargin + arrowClearance) <= length;
         const gapHalf=style.textPlacement==='Centered' && textFits
-            ? ((text.length * Number(style.textHeight) * 0.30) + Number(style.textGap||0))*dimScale
+            ? ((text.length * visualTextHeight(style) * 0.30) + Number(style.textGap||0))*dimScale
             : 0;
         const leftGap=midpoint.clone().addScaledVector(u,-gapHalf);
         const rightGap=midpoint.clone().addScaledVector(u,gapHalf);
         const segs=[[e1,e2],[e3,e4],[q1,leftGap],[rightGap,q2]];
         const arrowFaces = [];
-        const as=(Number(style.arrowSize)||2.5)*dimScale;
+        const as=visualArrowSize(style)*dimScale;
         arrowSegments(segs, q1, u, as, style.arrowType, arrowFaces);
         arrowSegments(segs, q2, u.clone().negate(), as, style.arrowType, arrowFaces);
         const textPoint = midpoint.clone();
@@ -466,15 +502,23 @@
         // the text sideways and prevents the line-gap calculation from cutting
         // the line through the actual centre of the text.
         if (perpendicularText) {
-            const perpendicularTextExtent = Math.max(0.1, Number(style.textHeight) || 2.5) *
-                1.35 * dimScale;
+            const perpendicularTextExtent = visualTextHeight(style) * 1.35 * dimScale;
             const perpendicularTextFits = perpendicularTextExtent +
                 2 * (fitMargin + arrowClearance) <= length;
             if (!perpendicularTextFits) {
                 textPoint.copy(q2).addScaledVector(u, arrowClearance + fitMargin + perpendicularTextExtent * 0.5);
             }
         } else if (style.textPlacement === 'Above') {
-            textPoint.addScaledVector(n, Number(style.textHeight) * 0.7 * dimScale);
+            // CAD-style fixed placement: horizontal dimensions put text above
+            // the line (+Y); vertical dimensions put text to its left (-X).
+            // For aligned dimensions, retain the selected perpendicular side.
+            let textPlacementNormal = n;
+            if (!aligned) {
+                textPlacementNormal = Math.abs(delta.x) >= Math.abs(delta.y)
+                    ? new THREE.Vector3(0, 1, 0)
+                    : new THREE.Vector3(-1, 0, 0);
+            }
+            textPoint.addScaledVector(textPlacementNormal, visualTextHeight(style) * 0.7 * dimScale);
         } else if (!textFits) {
             textPoint.copy(q2).addScaledVector(u, arrowClearance + fitMargin + estimatedTextWidth * 0.5);
         }
@@ -513,10 +557,10 @@
         addSegment(segments,vertex,end1); addSegment(segments,vertex,end2);
         const t1=new THREE.Vector3(vertex.x+Math.cos(a1)*radius,vertex.y+Math.sin(a1)*radius,vertex.z);
         const t2=new THREE.Vector3(vertex.x+Math.cos(a1+sweep)*radius,vertex.y+Math.sin(a1+sweep)*radius,vertex.z);
-        arrowSegments(segments,t1,new THREE.Vector3(-Math.sin(a1),Math.cos(a1),0),style.arrowSize*(Number(style.dimensionScale)||1),style.arrowType,arrowFaces);
-        arrowSegments(segments,t2,new THREE.Vector3(Math.sin(a1+sweep),-Math.cos(a1+sweep),0),style.arrowSize*(Number(style.dimensionScale)||1),style.arrowType,arrowFaces);
+        arrowSegments(segments,t1,new THREE.Vector3(-Math.sin(a1),Math.cos(a1),0),visualArrowSize(style)*(Number(style.dimensionScale)||1),style.arrowType,arrowFaces);
+        arrowSegments(segments,t2,new THREE.Vector3(Math.sin(a1+sweep),-Math.cos(a1+sweep),0),visualArrowSize(style)*(Number(style.dimensionScale)||1),style.arrowType,arrowFaces);
         const angle=Math.min(sweep,Math.PI*2-sweep);
-        const textPoint=new THREE.Vector3(vertex.x+Math.cos(a1+sweep/2)*(radius+style.textHeight*(Number(style.dimensionScale)||1)),vertex.y+Math.sin(a1+sweep/2)*(radius+style.textHeight*(Number(style.dimensionScale)||1)),vertex.z);
+        const textPoint=new THREE.Vector3(vertex.x+Math.cos(a1+sweep/2)*(radius+visualTextHeight(style)*(Number(style.dimensionScale)||1)),vertex.y+Math.sin(a1+sweep/2)*(radius+visualTextHeight(style)*(Number(style.dimensionScale)||1)),vertex.z);
         return makeEntity(segments,style.textOverride || formatAngle(angle,style),textPoint,
             {type:'angular',vertex:vertex.toArray(),ray1:ray1.toArray(),ray2:ray2.toArray(),arcPoint:arcPoint.toArray(),radians:angle,textRotation:a1+sweep/2+Math.PI/2},style,arrowFaces);
     }
@@ -532,10 +576,10 @@
         const segs=diameter?[[opposite,edge]]:[[center,edge]];
         const arrowFaces = [];
         if(diameter){
-            arrowSegments(segs,edge,dir.clone().negate(),style.arrowSize*(Number(style.dimensionScale)||1),style.arrowType,arrowFaces);
-            arrowSegments(segs,opposite,dir,style.arrowSize*(Number(style.dimensionScale)||1),style.arrowType,arrowFaces);
+            arrowSegments(segs,edge,dir.clone().negate(),visualArrowSize(style)*(Number(style.dimensionScale)||1),style.arrowType,arrowFaces);
+            arrowSegments(segs,opposite,dir,visualArrowSize(style)*(Number(style.dimensionScale)||1),style.arrowType,arrowFaces);
         }else{
-            arrowSegments(segs,edge,dir.clone().negate(),style.arrowSize*(Number(style.dimensionScale)||1),style.arrowType,arrowFaces);
+            arrowSegments(segs,edge,dir.clone().negate(),visualArrowSize(style)*(Number(style.dimensionScale)||1),style.arrowType,arrowFaces);
         }
         const value=diameter?radius*2:radius;
         const prefix=diameter?'Ø':'R';
@@ -548,7 +592,7 @@
         const textPoint = lineStart.clone().add(lineEnd).multiplyScalar(0.5);
         const dimScale = Number(style.dimensionScale) || 1;
         // Resolve text height before using it to calculate the radial label offset.
-        const textHeight = Math.max(0.1, Number(style.textHeight) || 2.5) * dimScale;
+        const textHeight = visualTextHeight(style) * dimScale;
         // For radial dimensions, Along-dimension text sits just above the
         // radius/diameter line while remaining centred along its length.
         // The positive 2D normal is the readable 'above' side of the line.
@@ -558,7 +602,7 @@
         }
         const estimatedTextWidth = Math.max(textHeight * 1.2, textHeight * (text.length || 1) * 0.62);
         const fitMargin = Math.max(0.5, (Number(style.textGap) || 0.8) * dimScale);
-        const arrowClearance = (Number(style.arrowSize) || 2.5) * dimScale;
+        const arrowClearance = visualArrowSize(style) * dimScale;
         const lineLength = lineStart.distanceTo(lineEnd);
         if (estimatedTextWidth + 2 * (fitMargin + arrowClearance) > lineLength) {
             textPoint.copy(lineEnd).addScaledVector(dir, arrowClearance + fitMargin + estimatedTextWidth * 0.5);
@@ -574,7 +618,7 @@
         const segs=[[point,elbow],[elbow,end]];
         const val=axis==='Y'?point.y:point.x;
         const text=style.textOverride || `${axis}=${formatLinear(val,style)}`;
-        const textPoint=end.clone().add(new THREE.Vector3(0,style.textHeight*(Number(style.dimensionScale)||1),0));
+        const textPoint=end.clone().add(new THREE.Vector3(0,visualTextHeight(style)*(Number(style.dimensionScale)||1),0));
         return makeEntity(segs,text,textPoint,{type:'ordinate',point:point.toArray(),location:location.toArray(),axis:axis,textRotation:Math.atan2(end.y-elbow.y,end.x-elbow.x)},style);
     }
     function createCenterMark(center, radius) {
@@ -693,9 +737,26 @@
         const controls={};
         function controlFor(key,kind,value){let el;if(kind==='select')el=ui.select(value,specs[activeTab].find(x=>x[0]===key)[3]());else if(kind==='number')el=ui.input(value,'number');else if(kind==='color'){el=ui.input(value&&value.startsWith('#')?value:getLayer(style.layer).color,'color');}else el=ui.input(value);return el;}
         function current(){return settings.styles[activeName]||currentStyle();}
-        function saveVisibleToStyle(){const st=Object.assign({},settings.styles[activeName]||currentStyle());Object.keys(controls).forEach(k=>{const el=controls[k];let v=el && el.mode ? (el.mode.value==='Custom'?el.color.value:el.mode.value) : el.value;if(k==='precision'||k==='angularPrecision')v=Number(v);if(['arrowSize','centerMarkSize','textGap','textHeight','dimensionScale','scale','extensionOffset','extensionOvershoot'].includes(k))v=Number(v);if(k==='lineweight')v=v==='Default'?0:(v==='ByLayer'?'ByLayer':Number(v));if(k==='textOutside'||k==='arrowsOutside')v=v==='true';st[k]=v;});settings.styles[activeName]=st;}
+        function saveVisibleToStyle(){const st=Object.assign({},settings.styles[activeName]||currentStyle());Object.keys(controls).forEach(k=>{const el=controls[k];let v=el && el.mode ? (el.mode.value==='Custom'?el.color.value:el.mode.value) : el.value;if(k==='precision'||k==='angularPrecision')v=Number(v);if(['arrowSize','centerMarkSize','textGap','textHeight','dimensionScale','scale','extensionOffset','extensionOvershoot'].includes(k)){v=Number(v);if(!Number.isFinite(v)||v<0)v=Number(st[k])||0;}if(k==='lineweight')v=v==='Default'?0:(v==='ByLayer'?'ByLayer':Number(v));if(k==='textOutside'||k==='arrowsOutside')v=v==='true';st[k]=v;});settings.styles[activeName]=st;}
         function renderTabs(){tabs.innerHTML='';tabNames.forEach(t=>{const b=document.createElement('button');b.type='button';b.className='safar-tab'+(t===activeTab?' active':'');b.textContent=t;b.onclick=()=>{saveVisibleToStyle();activeTab=t;renderTabs();renderFields();};tabs.append(b);});}
-        function renderFields(){panel.querySelectorAll('.safar-fields').forEach(x=>x.remove());const grid=document.createElement('div');grid.className='safar-grid safar-fields';const st=current();Object.keys(controls).forEach(k=>delete controls[k]);specs[activeTab].forEach(([key,label,kind])=>{let value=st[key];if(value===undefined){value=key==='centerMarkSize'?2.5:key==='fitMode'?'Best fit':key==='textOrientation'?'Along dimension line':key==='textOutside'||key==='arrowsOutside'?'true':'';}let el;if(kind==='select')el=ui.select(value,specs[activeTab].find(x=>x[0]===key)[3]());else if(kind==='number')el=ui.input(value,'number');else if(kind==='color'){const wrap=document.createElement('div');wrap.style.cssText='display:grid;grid-template-columns:110px 1fr;gap:7px';const mode=ui.select(String(value).startsWith('#')?'Custom':(value||'ByLayer'),['ByLayer','ByBlock','Custom']);const color=ui.input(String(value).startsWith('#')?value:getLayer(st.layer).color,'color');color.disabled=mode.value!=='Custom';mode.onchange=()=>{color.disabled=mode.value!=='Custom';};wrap.append(mode,color);el={mode,color};}else el=ui.input(value);controls[key]=el;ui.field(grid,label,el);});panel.insertBefore(grid,preview);}
+        function renderFields(){panel.querySelectorAll('.safar-fields').forEach(x=>x.remove());const grid=document.createElement('div');grid.className='safar-grid safar-fields';const st=current();Object.keys(controls).forEach(k=>delete controls[k]);specs[activeTab].forEach(([key,label,kind])=>{let value=st[key];if(value===undefined){value=key==='centerMarkSize'?2.5:key==='fitMode'?'Best fit':key==='textOrientation'?'Along dimension line':key==='textOutside'||key==='arrowsOutside'?'true':'';}let el;if(kind==='select')el=ui.select(value,specs[activeTab].find(x=>x[0]===key)[3]());else if(kind==='number')el=ui.input(value,'number');else if(kind==='color'){const wrap=document.createElement('div');wrap.style.cssText='display:grid;grid-template-columns:110px 1fr;gap:7px';const mode=ui.select(String(value).startsWith('#')?'Custom':(value||'ByLayer'),['ByLayer','ByBlock','Custom']);const color=ui.input(String(value).startsWith('#')?value:getLayer(st.layer).color,'color');color.disabled=mode.value!=='Custom';mode.onchange=()=>{color.disabled=mode.value!=='Custom';};wrap.append(mode,color);el={mode,color};}else el=ui.input(value);controls[key]=el;
+          if (kind === 'number') {
+            el.step = 'any';
+            el.min = '0';
+            el.addEventListener('input', () => {
+              const n = Number(el.value);
+              if (Number.isFinite(n) && n > 0) {
+                settings.styles[activeName] = Object.assign({}, settings.styles[activeName] || current(), { [key]: n });
+                styleStatus.textContent = key === 'textHeight'
+                  ? `Text height: ${n} (display factor ×${DIMENSION_TEXT_DISPLAY_FACTOR})`
+                  : key === 'arrowSize'
+                    ? `Arrow size: ${n} (display factor ×${DIMENSION_ARROW_DISPLAY_FACTOR}); independent of text height.`
+                    : `${label}: ${n}`;
+              }
+            });
+          }
+          ui.field(grid,label,el);
+        });panel.insertBefore(grid,preview);}
         function renderStyleList(){styleList.innerHTML='';Object.keys(settings.styles).sort().forEach(n=>{const b=document.createElement('button');b.type='button';b.className='safar-style-item'+(n===activeName?' active':'');b.textContent=n+(n===settings.currentStyle?'  ✓':'');b.onclick=()=>{saveVisibleToStyle();activeName=n;renderStyleList();renderFields();};styleList.append(b);});}
         ui.button('New style',false,()=>{saveVisibleToStyle();const n=global.prompt('New dimension style name:','CUSTOM');if(!n)return;if(settings.styles[n]){styleStatus.textContent='That style name already exists.';return;}settings.styles[n]=Object.assign({},current(),{name:n});activeName=n;renderStyleList();renderFields();});
         ui.button('Rename',false,()=>{if(activeName==='ISO-25'){styleStatus.textContent='The standard ISO-25 style is protected.';return;}const n=global.prompt('Rename style:',activeName);if(!n||settings.styles[n])return;saveVisibleToStyle();settings.styles[n]=Object.assign({},settings.styles[activeName],{name:n});delete settings.styles[activeName];if(settings.currentStyle===activeName)settings.currentStyle=n;activeName=n;renderStyleList();renderFields();});
@@ -861,7 +922,7 @@
         const pos=new THREE.Vector3();
         entity.geometry.computeBoundingBox();
         const b=entity.geometry.boundingBox;
-        if(b)pos.set((b.min.x+b.max.x)/2,(b.min.y+b.max.y)/2+Number(style.textHeight)*0.7,0);
+        if(b)pos.set((b.min.x+b.max.x)/2,(b.min.y+b.max.y)/2+visualTextHeight(style)*0.7,0);
         const overrideSprite = makeTextSprite(String(text),pos,style,color);
         overrideSprite.material.rotation = getDimensionTextRotation(style, entity.userData.dimensionData || {});
         entity.add(overrideSprite);
