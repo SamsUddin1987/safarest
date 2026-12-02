@@ -75,4 +75,5 @@ urlpatterns = [
         views.cad_convert_dwg,
         name="cad_convert_dwg"
     ),
+    path("cad/import-pdf/", views.cad_import_pdf, name="cad_import_pdf"),
 ]

@@ -18,9 +18,20 @@
         copy.traverse(child => {
             if (child.geometry) child.geometry = child.geometry.clone();
             if (child.material) {
+                const cloneMaterial = material => {
+                    const cloned = material.clone();
+                    // PDF text Sprites use CanvasTexture. Give each copied
+                    // text object its own texture so editing/disposal of the
+                    // copy cannot alter the source text's glyph image.
+                    if (material.map && child.isSprite) {
+                        cloned.map = material.map.clone();
+                        cloned.map.needsUpdate = true;
+                    }
+                    return cloned;
+                };
                 child.material = Array.isArray(child.material)
-                    ? child.material.map(material => material.clone())
-                    : child.material.clone();
+                    ? child.material.map(cloneMaterial)
+                    : cloneMaterial(child.material);
             }
         });
         copy.userData = JSON.parse(JSON.stringify(source.userData || {}));

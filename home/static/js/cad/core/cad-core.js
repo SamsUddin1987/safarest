@@ -161,10 +161,8 @@ function initCADViewer() {
         renderer.toneMapping = THREE.ACESFilmicToneMapping;
         renderer.toneMappingExposure = 1.0;
     }
-    if (renderer.shadowMap) {
-        renderer.shadowMap.enabled = true;
-        if (THREE.PCFSoftShadowMap !== undefined) renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    }
+    // This is a 2D CAD viewport: shadow maps add GPU work but provide no useful drafting information.
+    if (renderer.shadowMap) renderer.shadowMap.enabled = false;
     container.appendChild(renderer.domElement);
 
     // 1.4 Raycaster & Interaction Plane
@@ -201,6 +199,24 @@ function initCADViewer() {
     });
     window.addEventListener('mouseup', onMouseUp);
     domEl.addEventListener('click', onCanvasClick);
+    domEl.addEventListener('dblclick', function (event) {
+        if (!camera || !raycaster || !mouse) return;
+        const rect = domEl.getBoundingClientRect();
+        mouse.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+        mouse.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+        raycaster.setFromCamera(mouse, camera);
+        const hits = raycaster.intersectObjects(drawnObjects, true);
+        if (!hits.length) return;
+        let entity = hits[0].object;
+        while (entity && !drawnObjects.includes(entity)) entity = entity.parent;
+        if (entity && entity.userData && entity.userData.type === 'text' &&
+            window.SafarEdgePdfImport &&
+            typeof window.SafarEdgePdfImport.editText === 'function') {
+            event.preventDefault();
+            event.stopPropagation();
+            window.SafarEdgePdfImport.editText(entity);
+        }
+    });
     domEl.addEventListener('wheel', onMouseWheel, { passive: false });
     window.addEventListener('keydown', onKeyDown);
 
@@ -208,9 +224,36 @@ function initCADViewer() {
     setCommandPrompt('Command: Ready. Select objects or pick a tool.');
 }
 
-function animate() {
+let cadLastRenderTime = 0;
+let cadLastRenderEntityCount = -1;
+let cadAdaptiveRenderInterval = 1000 / 60;
+function animate(timestamp) {
     requestAnimationFrame(animate);
-    // Keep grip markers a constant screen size while zooming/panning.
+    if (!renderer || !scene || !camera) return;
+
+    // Large vector-PDF imports can contain 10k+ separate editable entities.
+    // Retain every entity, but cap redundant full-scene redraws on dense sheets.
+    const entityCount = Array.isArray(drawnObjects) ? drawnObjects.length : 0;
+    const pdfGpuStats = window.SafarEdgePdfGpuRenderer &&
+        typeof window.SafarEdgePdfGpuRenderer.getStats === 'function'
+        ? window.SafarEdgePdfGpuRenderer.getStats() : null;
+    // PDF source entities remain independent CAD objects, but are drawn by a
+    // small number of GPU batches. Throttle against actual render complexity,
+    // not the number of retained editable source entities.
+    const effectiveRenderCount = pdfGpuStats && pdfGpuStats.active
+        ? Math.max(0, entityCount - pdfGpuStats.entityCount) + pdfGpuStats.batchCount
+        : entityCount;
+    if (effectiveRenderCount !== cadLastRenderEntityCount) {
+        cadLastRenderEntityCount = effectiveRenderCount;
+        cadAdaptiveRenderInterval = effectiveRenderCount > 8000 ? 1000 / 20 :
+            effectiveRenderCount > 3000 ? 1000 / 30 :
+            effectiveRenderCount > 800 ? 1000 / 45 : 1000 / 60;
+    }
+    const now = Number.isFinite(timestamp) ? timestamp : performance.now();
+    if (now - cadLastRenderTime < cadAdaptiveRenderInterval) return;
+    cadLastRenderTime = now;
+
+    // Grip screen-size maintenance is needed only when a frame is actually rendered.
     updateSelectionGrips();
     renderer.render(scene, camera);
 }
@@ -1358,6 +1401,13 @@ function createCADCommandContext() {
             });
         },
         captureObjects(objects) {
+            const captureMaterialRotations = material => {
+                const materials = Array.isArray(material) ? material : [material];
+                return materials.filter(Boolean).map(item => ({
+                    material: item,
+                    rotation: Number.isFinite(item.rotation) ? item.rotation : null
+                }));
+            };
             return (objects || []).map(object => {
                 const children = [];
                 if (object.traverse) object.traverse(child => {
@@ -1367,7 +1417,8 @@ function createCADCommandContext() {
                         geometry: child.geometry ? child.geometry.clone() : null,
                         position: child.position.clone(),
                         quaternion: child.quaternion.clone(),
-                        scale: child.scale.clone()
+                        scale: child.scale.clone(),
+                        materialRotations: captureMaterialRotations(child.material)
                     });
                 });
                 return {
@@ -1376,12 +1427,18 @@ function createCADCommandContext() {
                     position: object.position.clone(),
                     quaternion: object.quaternion.clone(),
                     scale: object.scale.clone(),
+                    materialRotations: captureMaterialRotations(object.material),
                     userData: JSON.parse(JSON.stringify(object.userData || {})),
                     children
                 };
             });
         },
         restoreObjects(snapshots) {
+            const restoreMaterialRotations = entries => (entries || []).forEach(entry => {
+                if (entry.material && entry.rotation !== null && Number.isFinite(entry.rotation)) {
+                    entry.material.rotation = entry.rotation;
+                }
+            });
             (snapshots || []).forEach(snapshot => {
                 const object = snapshot.object;
                 if (object.geometry) object.geometry.dispose();
@@ -1389,6 +1446,7 @@ function createCADCommandContext() {
                 object.position.copy(snapshot.position);
                 object.quaternion.copy(snapshot.quaternion);
                 object.scale.copy(snapshot.scale);
+                restoreMaterialRotations(snapshot.materialRotations);
                 object.userData = JSON.parse(JSON.stringify(snapshot.userData || {}));
                 (snapshot.children || []).forEach(childSnapshot => {
                     const child = childSnapshot.child;
@@ -1397,12 +1455,27 @@ function createCADCommandContext() {
                     child.position.copy(childSnapshot.position);
                     child.quaternion.copy(childSnapshot.quaternion);
                     child.scale.copy(childSnapshot.scale);
+                    restoreMaterialRotations(childSnapshot.materialRotations);
                 });
             });
+            // SAFAR EDGE V8: notify the PDF GPU renderer after undo/redo
+            // restores original CAD entities. The command context is frozen,
+            // so lifecycle hooks belong here rather than monkey-patching it.
+            if (window.SafarEdgePdfGpuRenderer &&
+                typeof window.SafarEdgePdfGpuRenderer.markDirty === 'function') {
+                window.SafarEdgePdfGpuRenderer.markDirty(
+                    (snapshots || []).map(snapshot => snapshot.object)
+                );
+            }
         },
         recordModify(objects, before) {
             undoStack.push({ type: 'modify', before, after: this.captureObjects(objects) });
             redoStack = [];
+            // SAFAR EDGE V8: refresh spatial GPU batches after committed edits.
+            if (window.SafarEdgePdfGpuRenderer &&
+                typeof window.SafarEdgePdfGpuRenderer.markDirty === 'function') {
+                window.SafarEdgePdfGpuRenderer.markDirty(objects);
+            }
             if (window.SafarEdgeProjectFiles) window.SafarEdgeProjectFiles.markDirty();
             if (window.SafarEdgeMeasurements) window.SafarEdgeMeasurements.scheduleSync();
         },

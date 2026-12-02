@@ -17,6 +17,7 @@ from .utils.pdf_unlock import handle_unlock_request
 from .utils.pdf_lock import handle_lock_request
 from .utils.pdf_shade import handle_shade_request, save_shade_sample
 from .utils.pdf_to_word import handle_pdf_to_word_request
+from .utils.cad_pdf_import import extract_pdf_page
 
 # =========================
 # GENERAL PAGES
@@ -268,3 +269,30 @@ def cad_convert_dwg(request):
         )
 
         return response
+
+# ==========================================
+# VECTOR PDF TO EDITABLE SAFAR EDGE ENTITIES
+# ==========================================
+def cad_import_pdf(request):
+    if request.method != "POST" or "file" not in request.FILES:
+        return JsonResponse({"error": "Please select a PDF file."}, status=400)
+    uploaded = request.FILES["file"]
+    if Path(uploaded.name).suffix.lower() != ".pdf":
+        return JsonResponse({"error": "Only PDF files can be imported."}, status=400)
+    if uploaded.size > 50 * 1024 * 1024:
+        return JsonResponse({"error": "PDF is larger than the 50 MB import limit."}, status=413)
+    try:
+        page_number = int(request.POST.get("page", "1"))
+        scale = float(request.POST.get("scale", "1"))
+        if not (0.000001 <= scale <= 1000000) or not (scale == scale):
+            raise ValueError("Scale must be a positive finite number.")
+        payload = extract_pdf_page(uploaded.read(), page_number, scale)
+        if not payload["entities"]:
+            return JsonResponse({"error": "No vector paths or selectable text were found on this PDF page. It may be a scanned image; use it as a tracing reference."}, status=422)
+        if len(payload["entities"]) > 50000:
+            return JsonResponse({"error": "This page contains too many objects (over 50,000). Simplify the PDF before importing."}, status=413)
+        return JsonResponse(payload)
+    except ValueError as exc:
+        return JsonResponse({"error": str(exc)}, status=400)
+    except Exception as exc:
+        return JsonResponse({"error": "Unable to read PDF: " + str(exc)[:300]}, status=400)

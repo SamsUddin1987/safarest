@@ -434,7 +434,7 @@
                                     onclick="document.getElementById('cad-file-input').click()">
                                     DXF / DWG
                                 </button>
-                                <button class="cad-menu-item" disabled>PDF</button>
+                                <button class="cad-menu-item" onclick="document.getElementById('cad-pdf-input').click()">PDF (Vector to CAD)</button>
                                 <button class="cad-menu-item" disabled>Image</button>
                             </div>
                         </div>
@@ -550,6 +550,7 @@
 
                         <button class="cad-menu-item" onclick="window.runCADCommand('MOVE')">Move (M)</button>
                         <button class="cad-menu-item" onclick="window.runCADCommand('COPY')">Copy (CO)</button>
+                        <button class="cad-menu-item" onclick="window.runCADCommand('ALIGN')">Align (AL)</button>
                         <button class="cad-menu-item" onclick="window.runCADCommand('ROTATE')">Rotate (RO)</button>
                         <button class="cad-menu-item" onclick="window.runCADCommand('SCALE')">Scale (SC)</button>
                         <button class="cad-menu-item" onclick="window.runCADCommand('MIRROR')">Mirror (MI)</button>
@@ -735,7 +736,8 @@
             
             <!-- CAD FILE OPEN -->
             <div class="cad-file-tools"
-                data-convert-url="{% url 'cad_convert_dwg' %}">
+                data-convert-url="{% url 'cad_convert_dwg' %}"
+                data-pdf-import-url="{% url 'cad_import_pdf' %}">
 
                 <label for="cad-file-input">Open Drawing:</label>
 
@@ -744,6 +746,7 @@
                     id="cad-file-input"
                     accept=".dxf,.dwg"
                 >
+                <input type="file" id="cad-pdf-input" accept=".pdf" hidden>
 
                 <span id="cad-file-status">
                     DXF / DWG
@@ -780,7 +783,7 @@
 
 <!-- CORE -->
 <script src="{% static 'js/cad/core/cad-registry.js' %}?v=20261123-5"></script>
-<script src="{% static 'js/cad/core/cad-core.js' %}?v=20261201-arc-axis-grips-v36"></script>
+<script src="{% static 'js/cad/core/cad-core.js' %}?v=20261202-align-undo-1"></script>
 <script src="{% static 'js/cad/core/geometry/geometry-types.js' %}?v=20261129-day3-1"></script>
 <script src="{% static 'js/cad/core/geometry/geometry-manager.js' %}?v=20261129-day3-1"></script>
 <script src="{% static 'js/cad/core/geometry/geometry-validator.js' %}?v=20261129-day8-validation-1"></script>
@@ -806,7 +809,8 @@
 <script src="{% static 'js/cad/core/modify-utils.js' %}?v=20261201-arc-methods-v36"></script>
 <script src="{% static 'js/cad/commands/modify/erase.js' %}?v=20261123-5"></script>
 <script src="{% static 'js/cad/commands/modify/move.js' %}?v=20261127-iso-move-2"></script>
-<script src="{% static 'js/cad/commands/modify/copy.js' %}?v=20261128-copy-3d-basepoints-1"></script>
+<script src="{% static 'js/cad/commands/modify/copy.js' %}?v=20261202-v82-pdf-text-copy-texture-1"></script>
+<script src="{% static 'js/cad/commands/modify/align.js' %}?v=20261202-align-1"></script>
 <script src="{% static 'js/cad/commands/modify/rotate.js' %}?v=20261123-5"></script>
 <script src="{% static 'js/cad/commands/modify/scale.js' %}?v=20261123-5"></script>
 <script src="{% static 'js/cad/commands/modify/mirror.js' %}?v=20261123-5"></script>
@@ -831,35 +835,40 @@
 
 <!-- INTERACTION -->
 <script src="{% static 'js/cad/interaction/cad-input.js' %}?v=20261127-draftplane-1"></script>
-<script src="{% static 'js/cad/interaction/cad-interaction.js' %}?v=20261201-viewport-pan-v42"></script>
+<script src="{% static 'js/cad/interaction/cad-interaction.js' %}?v=20261202-pdf-bounds-selection-v6"></script>
 <script src="{% static 'js/cad/interaction/cad-snapping.js' %}?v=20261201-move-copy-circle-center-node-v30"></script>
 
 <!-- HISTORY -->
-<script src="{% static 'js/cad/history/cad-history-view.js' %}?v=20261201-viewport-zoom-v42"></script>
+<script src="{% static 'js/cad/history/cad-history-view.js' %}?v=20261125-measure-1"></script>
 
 <!-- VIEW NAVIGATION -->
-<script src="{% static 'js/cad/commands/view/view-navigation.js' %}?v=20261201-viewport-navigation-v42"></script>
+<script src="{% static 'js/cad/commands/view/view-navigation.js' %}?v=20261124-1"></script>
 <script src="{% static 'js/cad/commands/view/zoom.js' %}?v=20261127-zoom3d-1"></script>
 <script src="{% static 'js/cad/commands/view/pan.js' %}?v=20261124-1"></script>
 <script src="{% static 'js/cad/commands/view/limits.js' %}?v=20261124-1"></script>
 
 <!-- COMMAND LINE -->
-<script src="{% static 'js/cad/command-line/cad-command-line.js' %}?v=20261124-1"></script>
+<script src="{% static 'js/cad/command-line/cad-command-line.js' %}?v=20261202-align-1"></script>
 
 <!-- EXISTING TOOLS AND ENTITIES -->
-<script src="{% static 'js/cad/cad-tools.js' %}?v=20261128-hide-selection-stretch-grips-move-copy-1"></script>
+<script src="{% static 'js/cad/cad-tools.js' %}?v=20261202-pdf-rollover-optimization-v4"></script>
 <script src="{% static 'js/cad/entities/cad-entities.js' %}?v=20261123-5"></script>
+
+<!-- V8 PDF PERFORMANCE + FONT COMPATIBILITY -->
+<script src="{% static 'js/cad/io/cad-pdf-gpu-renderer.js' %}?v=20261202-v8-gpu-spatial-5"></script>
+<script src="{% static 'js/cad/io/cad-text-style.js' %}?v=20261202-v8-font-style-1"></script>
 
 <!-- KEYBOARD AND IMPORT -->
 <script src="{% static 'js/cad/interaction/cad-keyboard.js' %}?v=20261123-5"></script>
 <script src="{% static 'js/cad/io/cad-import.js' %}?v=20261123-5"></script>
+<script src="{% static 'js/cad/io/cad-pdf-import.js' %}?v=20261202-v82-pdf-text-position-fonts-fix2"></script>
 
 <!-- NATIVE PROJECT FILE SYSTEM -->
-<script src="{% static 'js/cad/io/cad-project-files.js' %}?v=20261201-viewport-persist-v42"></script>
+<script src="{% static 'js/cad/io/cad-project-files.js' %}?v=20261126-workspace-1"></script>
 <!-- CAD CLOSED-POLYLINE MEASUREMENT TAKEOFF -->
 <script src="{% static 'js/cad/io/cad-measurement-takeoff.js' %}?v=20261127-measurement-audit-1"></script>
 <script src="{% static 'js/cad/interaction/cad-split-view.js' %}?v=20261126-split-2"></script>
-<script src="{% static 'js/cad/interaction/cad-3d-modeling.js' %}?v=20261201-viewport-restore-v42"></script>
+<script src="{% static 'js/cad/interaction/cad-3d-modeling.js' %}?v=20261129-day4-geometry-metadata-1"></script>
 
 <script>
 // ============================================

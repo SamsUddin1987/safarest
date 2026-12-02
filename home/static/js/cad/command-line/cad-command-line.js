@@ -83,6 +83,7 @@ const CAD_COMMAND_CATEGORIES = {
     ERASE: 'modify',
     MOVE: 'modify',
     COPY: 'modify',
+    ALIGN: 'modify',
     ROTATE: 'modify',
     SCALE: 'modify',
     MIRROR: 'modify',

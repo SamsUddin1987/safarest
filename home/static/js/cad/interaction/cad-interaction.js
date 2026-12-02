@@ -132,6 +132,7 @@ function getCadIntersectionsAtPointer(objects = null) {
 window.CADPicking = window.CADPicking || {};
 window.CADPicking.getIntersections = getCadIntersectionsAtPointer;
 
+let lastCadRolloverCheck = 0;
 function updateCadRolloverHighlight() {
     // PAN and active drags should not produce object rollover. All other
     // commands (including EXTEND/TRIM/MOVE/COPY and drawing tools) do.
@@ -143,7 +144,15 @@ function updateCadRolloverHighlight() {
     const pickable = drawnObjects.filter(object =>
         !(object.userData && object.userData.layerLocked)
     );
-    const hits = getCadIntersectionsAtPointer(pickable);
+    // Rollover is a visual aid, not a selection operation. Use one centre
+    // ray and throttle it; the full 9-point CAD pick aperture remains active
+    // for actual selection/commands. This avoids repeated 9-ray scans over
+    // thousands of imported PDF entities during free cursor movement.
+    const now = performance.now();
+    if (now - lastCadRolloverCheck < 40) return;
+    lastCadRolloverCheck = now;
+    raycaster.setFromCamera(mouse, camera);
+    const hits = raycaster.intersectObjects(pickable, true);
     let nextHover = null;
 
     for (const hit of hits) {
@@ -777,116 +786,206 @@ function cancelBoxSelect() {
 }
 
 function applyBoxSelection(r, crossing, removeMode) {
-    // Ordinary window/crossing selection adds to the current selection.
-    // Holding Shift while completing the box removes every hit entity.
-    drawnObjects.forEach(obj => {
-        if (obj.userData && obj.userData.layerLocked) return;
-        const g = getScreenGeometry(obj);
-        const hit = crossing ? crossesRect(g, r) : insideRect(g, r);
-        if (!hit) return;
+    // Evaluate geometry without allocating a Vector3/screen-point object for
+    // every vertex. Imported PDF schedules can contain thousands of vertices.
+    const hits = [];
+    const canvasRect = renderer.domElement.getBoundingClientRect();
+    for (let i = 0; i < drawnObjects.length; i++) {
+        const obj = drawnObjects[i];
+        if (!obj || (obj.userData && obj.userData.layerLocked)) continue;
+        if (cadEntityMatchesSelectionRect(obj, r, crossing, canvasRect)) hits.push(obj);
+    }
 
-        if (removeMode) {
-            removeSelectedObject(obj);
-        } else {
-            addSelectedObject(obj);
+    // Batch selection changes. Calling addSelectedObject/removeSelectedObject
+    // for every hit refreshes the properties side panel each time and makes a
+    // large PDF window selection needlessly expensive (often thousands of
+    // full panel rebuilds). Refresh the panel only once after the batch.
+    let changed = false;
+    if (removeMode) {
+        const hitSet = new Set(hits);
+        if (hitSet.size) {
+            const kept = [];
+            for (let i = 0; i < selectedObjects.length; i++) {
+                const obj = selectedObjects[i];
+                if (hitSet.has(obj)) {
+                    setCadObjectSelectedState(obj, false);
+                    changed = true;
+                } else {
+                    kept.push(obj);
+                }
+            }
+            if (changed) selectedObjects = kept;
         }
-    });
+    } else {
+        const alreadySelected = new Set(selectedObjects);
+        for (let i = 0; i < hits.length; i++) {
+            const obj = hits[i];
+            if (alreadySelected.has(obj)) continue;
+            alreadySelected.add(obj);
+            selectedObjects.push(obj);
+            setCadObjectSelectedState(obj, true);
+            changed = true;
+        }
+    }
 
+    if (changed && window.SafarEdgeRefreshSidePanel) {
+        window.SafarEdgeRefreshSidePanel();
+    }
     if (typeof updateSelectionGrips === 'function') updateSelectionGrips();
     setCommandPrompt(`${crossing ? 'Crossing' : 'Window'}: ${selectedObjects.length} object(s) selected. ${removeMode ? 'Shift removal' : 'Click to add; Shift+click to remove'}.`);
 }
 
-// Convert an entity to screen-pixel points (relative to the canvas).
-// CAD entities are normally Mesh/Line/Sprite objects, but imported or
-// compound entities may be Groups whose geometry lives on child objects.
-// Traverse the complete entity so one Group cannot abort the whole selection.
-function getScreenGeometry(obj) {
-    const rect = renderer.domElement.getBoundingClientRect();
-    const toScreen = v => {
-        const p = v.clone().project(camera);
-        return {
-            x: ((p.x + 1) / 2) * rect.width,
-            y: ((1 - p.y) / 2) * rect.height
-        };
-    };
+// Reusable scratch objects: this routine is called once per entity during a
+// window/crossing selection. Reusing them avoids thousands of short-lived
+// THREE.Vector3 and point-object allocations for large imported PDFs.
+const cadSelectionProjectVector = new THREE.Vector3();
+const cadSelectionSpriteBox = new THREE.Box3();
 
-    obj.updateMatrixWorld(true);
-    const pts = [];
-    let filled = false;
+function cadEntityMatchesSelectionRect(obj, r, crossing, rect) {
+    if (!obj || !camera) return false;
+    if (typeof obj.updateMatrixWorld === 'function') obj.updateMatrixWorld(true);
+
+    // Fast path for imported PDF polylines: their local-space bounds are
+    // computed once during import. Project only the four 2D corners first.
+    // A disjoint bound cannot intersect a crossing window; a fully enclosed
+    // bound guarantees every vertex is inside a left-to-right window.
+    const pdfBounds = obj.userData && obj.userData.importedPDF && obj.userData.pdfSelectionBounds;
+    if (pdfBounds && obj.geometry && obj.geometry.attributes && obj.geometry.attributes.position) {
+        const b = pdfBounds;
+        const corners = [
+            [b.minX, b.minY, b.minZ], [b.maxX, b.minY, b.minZ],
+            [b.maxX, b.maxY, b.maxZ], [b.minX, b.maxY, b.maxZ]
+        ];
+        let bMinX = Infinity, bMinY = Infinity, bMaxX = -Infinity, bMaxY = -Infinity;
+        for (let ci = 0; ci < 4; ci++) {
+            const c = corners[ci];
+            const v = cadSelectionProjectVector.set(c[0], c[1], c[2])
+                .applyMatrix4(obj.matrixWorld).project(camera);
+            const sx = ((v.x + 1) / 2) * rect.width;
+            const sy = ((1 - v.y) / 2) * rect.height;
+            if (sx < bMinX) bMinX = sx;
+            if (sx > bMaxX) bMaxX = sx;
+            if (sy < bMinY) bMinY = sy;
+            if (sy > bMaxY) bMaxY = sy;
+        }
+        const disjoint = bMaxX < r.minX || bMinX > r.maxX ||
+                         bMaxY < r.minY || bMinY > r.maxY;
+        if (disjoint) return false;
+        if (!crossing && bMinX >= r.minX && bMaxX <= r.maxX &&
+            bMinY >= r.minY && bMaxY <= r.maxY) return true;
+    }
+
+    let pointCount = 0;
+    let allInside = true;
+    let hasSprite = false;
+    let minX = Infinity, minY = Infinity;
+    let maxX = -Infinity, maxY = -Infinity;
+    let previousX = 0, previousY = 0;
+    let hasPrevious = false;
+    let crossed = false;
+
+    const projectWorldPoint = (x, y, z) => {
+        const v = cadSelectionProjectVector.set(x, y, z).project(camera);
+        const sx = ((v.x + 1) / 2) * rect.width;
+        const sy = ((1 - v.y) / 2) * rect.height;
+        pointCount++;
+        if (sx < minX) minX = sx;
+        if (sx > maxX) maxX = sx;
+        if (sy < minY) minY = sy;
+        if (sy > maxY) maxY = sy;
+
+        const inside = sx >= r.minX && sx <= r.maxX &&
+                       sy >= r.minY && sy <= r.maxY;
+        if (!inside) allInside = false;
+
+        if (crossing && !hasSprite) {
+            if (inside || (hasPrevious && cadSegmentIntersectsRect(previousX, previousY, sx, sy, r))) crossed = true;
+        }
+        previousX = sx;
+        previousY = sy;
+        hasPrevious = true;
+    };
 
     const visit = node => {
         if (!node || node.visible === false) return;
 
-        // Text sprites are selected by their world-space bounding rectangle.
         if (node.isSprite) {
-            const box = new THREE.Box3().setFromObject(node);
-            if (!box.isEmpty()) {
-                const min = box.min, max = box.max;
-                [
-                    [min.x, min.y, min.z], [max.x, min.y, min.z],
-                    [max.x, max.y, max.z], [min.x, max.y, max.z]
-                ].forEach(([x, y, z]) => pts.push(toScreen(new THREE.Vector3(x, y, z))));
-                filled = true;
+            hasSprite = true;
+            cadSelectionSpriteBox.setFromObject(node);
+            if (!cadSelectionSpriteBox.isEmpty()) {
+                const min = cadSelectionSpriteBox.min;
+                const max = cadSelectionSpriteBox.max;
+                projectWorldPoint(min.x, min.y, min.z);
+                projectWorldPoint(max.x, min.y, min.z);
+                projectWorldPoint(max.x, max.y, max.z);
+                projectWorldPoint(min.x, max.y, max.z);
             }
             return;
         }
 
         const geometry = node.geometry;
         const position = geometry && geometry.attributes && geometry.attributes.position;
-        if (position && position.count) {
-            for (let i = 0; i < position.count; i++) {
-                const worldPoint = new THREE.Vector3()
-                    .fromBufferAttribute(position, i)
-                    .applyMatrix4(node.matrixWorld);
-                pts.push(toScreen(worldPoint));
+        if (!position || !position.count) return;
+
+        const matrix = node.matrixWorld;
+        for (let i = 0; i < position.count; i++) {
+            const v = cadSelectionProjectVector
+                .fromBufferAttribute(position, i)
+                .applyMatrix4(matrix)
+                .project(camera);
+            const sx = ((v.x + 1) / 2) * rect.width;
+            const sy = ((1 - v.y) / 2) * rect.height;
+            pointCount++;
+            if (sx < minX) minX = sx;
+            if (sx > maxX) maxX = sx;
+            if (sy < minY) minY = sy;
+            if (sy > maxY) maxY = sy;
+
+            const inside = sx >= r.minX && sx <= r.maxX &&
+                           sy >= r.minY && sy <= r.maxY;
+            if (!inside) allInside = false;
+            if (crossing && !hasSprite && !crossed) {
+                if (inside || (hasPrevious && cadSegmentIntersectsRect(previousX, previousY, sx, sy, r))) crossed = true;
             }
+            previousX = sx;
+            previousY = sy;
+            hasPrevious = true;
+            if (!crossing && !allInside) return;
+            if (crossing && crossed && !hasSprite) return;
         }
     };
 
     if (typeof obj.traverse === 'function') obj.traverse(visit);
     else visit(obj);
 
-    return { pts, filled };
-}
+    if (!pointCount) return false;
+    if (!crossing) return allInside;
 
-function pointInRect(p, r) {
-    return p.x >= r.minX && p.x <= r.maxX && p.y >= r.minY && p.y <= r.maxY;
-}
-
-// WINDOW: every vertex must be inside the box
-function insideRect(g, r) {
-    return g.pts.length > 0 && g.pts.every(p => pointInRect(p, r));
-}
-
-// CROSSING: any vertex inside, or any segment passes through the box
-function crossesRect(g, r) {
-    if (g.filled) {  // text bounding box: simple overlap test
-        const xs = g.pts.map(p => p.x), ys = g.pts.map(p => p.y);
-        return !(Math.max(...xs) < r.minX || Math.min(...xs) > r.maxX ||
-                 Math.max(...ys) < r.minY || Math.min(...ys) > r.maxY);
+    // Text sprites are filled rectangles, so overlap is based on their screen
+    // bounding box (rather than only their four corners/edges).
+    if (hasSprite) {
+        return !(maxX < r.minX || minX > r.maxX ||
+                 maxY < r.minY || minY > r.maxY);
     }
-    if (g.pts.some(p => pointInRect(p, r))) return true;
-    for (let i = 0; i < g.pts.length - 1; i++) {
-        if (segIntersectsRect(g.pts[i], g.pts[i + 1], r)) return true;
-    }
-    return false;
+    return crossed;
 }
 
 // Liang–Barsky segment vs rectangle
-function segIntersectsRect(a, b, r) {
+function cadSegmentIntersectsRect(ax, ay, bx, by, r) {
     let t0 = 0, t1 = 1;
-    const dx = b.x - a.x, dy = b.y - a.y;
-    const p = [-dx, dx, -dy, dy];
-    const q = [a.x - r.minX, r.maxX - a.x, a.y - r.minY, r.maxY - a.y];
-    for (let i = 0; i < 4; i++) {
-        if (p[i] === 0) {
-            if (q[i] < 0) return false;
-        } else {
-            const t = q[i] / p[i];
-            if (p[i] < 0) { if (t > t1) return false; if (t > t0) t0 = t; }
-            else          { if (t < t0) return false; if (t < t1) t1 = t; }
-        }
-    }
+    const dx = bx - ax, dy = by - ay;
+    let p = -dx, q = ax - r.minX;
+    if (p === 0) { if (q < 0) return false; }
+    else { const t = q / p; if (p < 0) { if (t > t1) return false; if (t > t0) t0 = t; } else { if (t < t0) return false; if (t < t1) t1 = t; } }
+    p = dx; q = r.maxX - ax;
+    if (p === 0) { if (q < 0) return false; }
+    else { const t = q / p; if (p < 0) { if (t > t1) return false; if (t > t0) t0 = t; } else { if (t < t0) return false; if (t < t1) t1 = t; } }
+    p = -dy; q = ay - r.minY;
+    if (p === 0) { if (q < 0) return false; }
+    else { const t = q / p; if (p < 0) { if (t > t1) return false; if (t > t0) t0 = t; } else { if (t < t0) return false; if (t < t1) t1 = t; } }
+    p = dy; q = r.maxY - ay;
+    if (p === 0) { if (q < 0) return false; }
+    else { const t = q / p; if (p < 0) { if (t > t1) return false; if (t > t0) t0 = t; } else { if (t < t0) return false; if (t < t1) t1 = t; } }
     return true;
 }
 

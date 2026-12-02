@@ -643,9 +643,17 @@
             object.userData = object.userData || {};
             object.userData.layer = layerName;
             object.userData.layerName = layerName;
+            // Update the live material/visibility/linetype immediately.
+            // Updating only userData leaves the old rendered colour until reload.
+            if (CAD.Dimension && typeof CAD.Dimension.applyLayerState === 'function') {
+                CAD.Dimension.applyLayerState(object);
+            }
         });
         ctx.recordModify(selected, before);
         if (global.SafarEdgeProjectFiles) global.SafarEdgeProjectFiles.markDirty();
+        if (CAD.Dimension && typeof CAD.Dimension.applyLayerStates === 'function') {
+            CAD.Dimension.applyLayerStates();
+        }
         refreshObjectLayerOptions();
         ctx.setPrompt(`LAYER — Assigned ${selected.length} selected object(s) to layer "${layerName}".`);
         return true;
@@ -1550,10 +1558,6 @@
             else if (view === 'iso' || view === 'home') setCameraPose(new THREE.Vector3(1, -1, 0.85), zUp);
         }
         updateViewButtonStates();
-        if (global.SafarEdgeProjectFiles &&
-            typeof global.SafarEdgeProjectFiles.persistViewportState === 'function') {
-            global.SafarEdgeProjectFiles.persistViewportState();
-        }
     }
 
     function fitModel(extraBounds) {
@@ -1766,10 +1770,6 @@
         } else if (el) {
             el.style.cursor = drag && drag.previousCursor ? drag.previousCursor : '';
         }
-        if (global.SafarEdgeProjectFiles &&
-            typeof global.SafarEdgeProjectFiles.persistViewportState === 'function') {
-            global.SafarEdgeProjectFiles.persistViewportState();
-        }
     }
 
     function pick3DObject(event) {
@@ -1804,10 +1804,6 @@
         const cam = camera();
         cam.zoom = clamp(cam.zoom * Math.exp(-event.deltaY * 0.0005), 0.0001, 100);
         cam.updateProjectionMatrix();
-        if (global.SafarEdgeProjectFiles &&
-            typeof global.SafarEdgeProjectFiles.persistViewportState === 'function') {
-            global.SafarEdgeProjectFiles.persistViewportState();
-        }
     }
 
     function bindNavigation() {
@@ -3045,20 +3041,29 @@
         setViewVisible(true);
         addLighting();
         const cam = camera();
-        // Do not reset camera.up here: the saved camera orientation is restored
-        // from the project viewport state and must remain exact.
+        if (cam) cam.up.set(0, 0, 1);
         createEnvironmentControls();
         createQuickLayerSelector();
         rebuildSolidEdgesAfterRestore();
         applySolidDisplay();
 
-        // Do not call fitModel() here. Project restore already restores the
-        // exact camera position, orientation and zoom. Fitting at this stage
-        // overwrote the user's ISO / standard / pan / zoom view after refresh.
+        // Restored drawings can finish loading after the viewport is first laid
+        // out. Fit only the camera, preserve its direction, and never move CAD entities.
+        const fitToken = ++restoreFitToken;
         global.requestAnimationFrame(() => global.requestAnimationFrame(() => {
-            rebuildSolidEdgesAfterRestore();
-            applySolidDisplay();
-            refreshDimensionPanel();
+            global.setTimeout(() => {
+                if (fitToken !== restoreFitToken) return;
+                const currentRenderer = renderer();
+                if (!currentRenderer || !currentRenderer.domElement) return;
+                const rect = currentRenderer.domElement.getBoundingClientRect();
+                if (rect.width < 40 || rect.height < 40) return;
+                const bounds = getVisibleModelBounds();
+                if (!bounds || bounds.isEmpty()) return;
+                fitModel();
+                rebuildSolidEdgesAfterRestore();
+                applySolidDisplay();
+                refreshDimensionPanel();
+            }, 250);
         }));
     }
 
