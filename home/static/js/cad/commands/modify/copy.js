@@ -105,22 +105,121 @@
     }
 
     function pasteCadObjects() {
-        if (cadClipboard.length === 0) {
-            notify('PASTE: Clipboard is empty. Use Ctrl+C first.');
-            return;
+        if (!Array.isArray(cadClipboard) || cadClipboard.length === 0) {
+            notify('PASTE: Clipboard is empty. Use Ctrl+C or CUT first.');
+            return false;
         }
 
+        // Always paste from immutable clipboard snapshots. Never derive paste
+        // sources from the current selection, which may have changed since COPY/CUT.
+        const pasteSources = cadClipboard.map(cloneCadObject);
+        const insertionBase = cadClipboardBasePoint
+            ? cadClipboardBasePoint.clone()
+            : new THREE.Vector3();
+
         setTool('copy', {
-            sources: cadClipboard.map(cloneCadObject),
-            basePoint: cadClipboardBasePoint
-                ? cadClipboardBasePoint.clone()
-                : new THREE.Vector3()
+            sources: pasteSources,
+            basePoint: insertionBase
         });
+        return true;
+    }
+
+    function cutSelectedObjects() {
+        const context = CAD.createContext();
+        const liveObjects = context.getObjects();
+        const liveSet = new Set(liveObjects);
+        const selectedSnapshot = context.getSelectedObjects();
+
+        // Resolve any selected child mesh/sprite back to its owning top-level
+        // CAD entity. Keep only exact live entities; ignore stale references.
+        const exactSelection = [];
+        selectedSnapshot.forEach(item => {
+            let entity = item;
+            while (entity && !liveSet.has(entity)) entity = entity.parent;
+            if (entity && liveSet.has(entity) && !exactSelection.includes(entity)) {
+                exactSelection.push(entity);
+            }
+        });
+
+        if (!exactSelection.length) {
+            notify('CUT: Select one or more objects first.');
+            return false;
+        }
+
+        // Build the complete clipboard snapshot before removing anything. If
+        // cloning/bounds calculation fails, the drawing remains untouched.
+        let snapshots;
+        let bounds;
+        try {
+            snapshots = exactSelection.map(cloneCadObject);
+            bounds = exactSelection.map(object => {
+                const b = getWorldBounds(object);
+                if (!b || ![b.minX, b.minY, b.maxX, b.maxY].every(Number.isFinite)) {
+                    throw new Error('Selected entity has invalid bounds.');
+                }
+                return b;
+            });
+        } catch (error) {
+            console.error('SAFAR EDGE CUT: clipboard snapshot failed.', error);
+            notify('CUT cancelled: Could not safely capture the selected objects.');
+            return false;
+        }
+
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxX = -Infinity;
+        let maxY = -Infinity;
+        bounds.forEach(b => {
+            minX = Math.min(minX, b.minX);
+            minY = Math.min(minY, b.minY);
+            maxX = Math.max(maxX, b.maxX);
+            maxY = Math.max(maxY, b.maxY);
+        });
+        const clipboardBase = new THREE.Vector3(
+            (minX + maxX) / 2,
+            (minY + maxY) / 2,
+            0
+        );
+
+        // Restore selection colours before removal, then remove precisely the
+        // captured live references in one batch. Undo restores these same refs.
+        exactSelection.forEach(object => {
+            if (object.material && object.material.color) {
+                object.material.color.setHex(object.userData?.originalColor || 0xffffff);
+            }
+        });
+
+        const removedCount = context.removeEntities(exactSelection);
+        if (removedCount !== exactSelection.length) {
+            notify('CUT could not remove the complete selection; clipboard was not changed.');
+            return false;
+        }
+
+        cadClipboard = snapshots;
+        cadClipboardBasePoint = clipboardBase;
+        undoStack.push({ type: 'delete', objs: exactSelection.slice() });
+        redoStack = [];
+        hoverObject = null;
+        window.SafarEdgeCommandGripObjects = null;
+        if (typeof updateSelectionGrips === 'function') updateSelectionGrips();
+
+        notify(`Cut ${exactSelection.length} object(s). Paste to place them; Ctrl+Z to undo CUT.`);
+        return true;
     }
 
     global.cloneCadObject = cloneCadObject;
     global.copySelectedObjects = copySelectedObjects;
+    global.cutSelectedObjects = cutSelectedObjects;
     global.pasteCadObjects = pasteCadObjects;
+    global.SafarEdgeClipboard = {
+        getState() {
+            return {
+                count: Array.isArray(cadClipboard) ? cadClipboard.length : 0,
+                hasBasePoint: !!cadClipboardBasePoint,
+                entityTypes: (cadClipboard || []).map(object => object?.userData?.type || object?.type || 'unknown')
+            };
+        }
+    };
 
     CAD.registerTool('copy', {
         onStart(context, options) {

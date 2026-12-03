@@ -21,7 +21,7 @@ function findAt(p,ctx){
 }
 CAD.registerTool('dimcenter',{
  onStart(ctx){quick=false;setPickCursor(false);const selected=ctx.getSelectedObjects();const obj=selected.find(o=>centerInfo(o));if(obj){create(ctx,obj);ctx.finishCurrentTool();return;}ctx.setPrompt('DIMCENTER — Select a circle/arc, or press ENTER/SPACE once to activate square-pick selection.');},
- onClick(p,ctx){const obj=findAt(p,ctx);if(!obj){ctx.setPrompt('DIMCENTER — No circle/arc found at the pickbox. Click near its circumference.');return;}if(create(ctx,obj)){ctx.setPrompt('DIMCENTER — Centre mark created.');ctx.finishCurrentTool();}},
+ onClick(p,ctx){const obj=findAt(p,ctx);if(!obj){ctx.setPrompt('DIMCENTER — No circle/arc found at the pickbox. Click near its circumference.');return;}if(create(ctx,obj)){if(quick){ctx.setPrompt('DIMCENTER — Centre mark created. Select another circle/arc or press ESC to exit.');}else{ctx.setPrompt('DIMCENTER — Centre mark created.');ctx.finishCurrentTool();}}},
  onEnter(ctx){if(quick)return;quick=true;setPickCursor(true);ctx.setPrompt('DIMCENTER — QUICK PICK: click near the circumference of a circle or arc. Extra ENTER/SPACE presses are ignored.');},
  onDoubleEnter(ctx){if(quick)return;quick=true;setPickCursor(true);ctx.setPrompt('DIMCENTER — QUICK PICK: click near the circumference of a circle or arc.');},
  onFinish(ctx){quick=false;setPickCursor(false);}

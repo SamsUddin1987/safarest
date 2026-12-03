@@ -32,7 +32,11 @@ function onKeyDown(event) {
         if (typingElsewhere) return;
         if (typingInCmd && cmdInputEl.value) return;   // normal text editing in the command line
         const k = event.key.toLowerCase();
-        if (k === 'c') {
+        if (k === 'x') {
+            if (typeof cutSelectedObjects === 'function') cutSelectedObjects();
+            event.preventDefault();
+        }
+        else if (k === 'c') {
             copySelectedObjects();
             event.preventDefault();
         }

@@ -115,8 +115,13 @@
                 }
                 if(mode==='quickPlace'){
                     const entity=addLinear(ctx,pickedSegment.a,pickedSegment.b,point(p));
-                    ctx.setPrompt(entity?`${commandName} — Dimension placed: ${entity.userData.dimensionText}`:`${commandName} — Could not create dimension for this segment.`);
-                    if(entity)ctx.finishCurrentTool();return;
+                    // Quick dimension is a persistent repeat-pick mode. Keep the
+                    // square pickbox active so the user can dimension more edges.
+                    pickedSegment=null;
+                    mode='quickPick';
+                    ctx.clearPreview();
+                    ctx.setPrompt(entity?`${commandName} — Dimension placed: ${entity.userData.dimensionText}. Select another segment or press ESC to exit.`:`${commandName} — Could not create dimension. Select another segment or press ESC to exit.`);
+                    return;
                 }
                 pts.push(point(p));
                 if(pts.length===1)ctx.setPrompt(`${commandName} — Specify second extension line origin:`);
@@ -156,8 +161,12 @@
                     mode='quickPlace';ctx.setPrompt(`${commandName} — Move the cursor to position the ${diameter?'diameter':'radius'} dimension, then click to place it.`);return;
                 }
                 if(mode==='quickPlace'){
-                    const e=create(ctx,point(p));ctx.setPrompt(e?`${commandName} — ${diameter?'Diameter':'Radius'} dimension placed.`:`${commandName} — Could not create dimension.`);
-                    if(e)ctx.finishCurrentTool();return;
+                    const e=create(ctx,point(p));
+                    info=null;
+                    mode='quickPick';
+                    ctx.clearPreview();
+                    ctx.setPrompt(e?`${commandName} — ${diameter?'Diameter':'Radius'} dimension placed. Select another circle/arc or press ESC to exit.`:`${commandName} — Could not create dimension. Select another circle/arc or press ESC to exit.`);
+                    return;
                 }
                 if(!info){info=getPickedCircle(p,ctx);if(!info){ctx.setPrompt(`${commandName} — Select a circle or arc.`);return;}ctx.setPrompt(`${commandName} — Specify dimension line location:`);return;}
                 const e=create(ctx,point(p));ctx.setPrompt(e?`${commandName} — Dimension created.`:`${commandName} — Could not create dimension.`);ctx.finishCurrentTool();

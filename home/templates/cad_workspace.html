@@ -469,7 +469,7 @@
 
                         <hr>
 
-                        <button class="cad-menu-item" disabled>Cut</button>
+                        <button class="cad-menu-item" onclick="window.cutSelectedObjects()">Cut</button>
                         <button class="cad-menu-item" onclick="window.copySelectedObjects()">Copy</button>
                         <button class="cad-menu-item" onclick="window.pasteCadObjects()">Paste</button>
 
@@ -809,7 +809,7 @@
 <script src="{% static 'js/cad/core/modify-utils.js' %}?v=20261201-arc-methods-v36"></script>
 <script src="{% static 'js/cad/commands/modify/erase.js' %}?v=20261123-5"></script>
 <script src="{% static 'js/cad/commands/modify/move.js' %}?v=20261127-iso-move-2"></script>
-<script src="{% static 'js/cad/commands/modify/copy.js' %}?v=20261203-dimension-preview-callback-1"></script>
+<script src="{% static 'js/cad/commands/modify/copy.js' %}?v=20261203-cut-clipboard-snapshot-1"></script>
 <script src="{% static 'js/cad/commands/modify/rotate.js' %}?v=20261123-5"></script>
 <script src="{% static 'js/cad/commands/modify/scale.js' %}?v=20261123-5"></script>
 <script src="{% static 'js/cad/commands/modify/mirror.js' %}?v=20261123-5"></script>
@@ -859,7 +859,7 @@
 <script src="{% static 'js/cad/io/cad-text-style.js' %}?v=20261202-v8-font-style-1"></script>
 
 <!-- KEYBOARD AND IMPORT -->
-<script src="{% static 'js/cad/interaction/cad-keyboard.js' %}?v=20261203-single-enter-quickdim-1"></script>
+<script src="{% static 'js/cad/interaction/cad-keyboard.js' %}?v=20261203-cut-clipboard-shortcut-1"></script>
 <script src="{% static 'js/cad/io/cad-import.js' %}?v=20261123-5"></script>
 <script src="{% static 'js/cad/io/cad-pdf-import.js' %}?v=20261203-native-lines-connected-polylines-1"></script>
 

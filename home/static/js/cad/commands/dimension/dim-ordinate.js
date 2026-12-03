@@ -17,7 +17,10 @@ CAD.registerTool('dimordinate',{
   }
   if(mode==='quickPlace'){
    const e=buildOrdinate(p1,p,false);if(e)ctx.addEntity(e);
-   ctx.setPrompt(e?'DIMORDINATE — Ordinate dimension placed.':'DIMORDINATE — Could not create ordinate dimension.');if(e)ctx.finishCurrentTool();return;
+   // Return to feature-point picking without leaving quick mode or changing cursor.
+   p1=null;mode='quickPick';ctx.clearPreview();
+   ctx.setPrompt(e?'DIMORDINATE — Ordinate dimension placed. Select another feature point or press ESC to exit.':'DIMORDINATE — Could not create ordinate dimension. Select another feature point or press ESC to exit.');
+   return;
   }
   if(!p1){p1=p.clone();ctx.updateState({isDrawing:true});ctx.setPrompt('DIMORDINATE — Specify leader endpoint (X/Y option):');return;}
   const e=buildOrdinate(p1,p,false);if(e)ctx.addEntity(e);ctx.finishCurrentTool();

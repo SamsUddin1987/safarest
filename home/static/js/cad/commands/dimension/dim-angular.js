@@ -39,8 +39,11 @@ CAD.registerTool('dimangular',{
   }
   if(mode==='quickPlace'){
    const entity=commitAngular(ctx,quickGeometry,p);
-   ctx.setPrompt(entity?'DIMANGULAR — Angular dimension placed.':'DIMANGULAR — Could not create angular dimension.');
-   if(entity)ctx.finishCurrentTool();return;
+   // Keep quick angular dimension active for repeated two-line picks.
+   firstLine=null;secondLine=null;quickGeometry=null;mode='quickLines';
+   ctx.clearPreview();
+   ctx.setPrompt(entity?'DIMANGULAR — Angular dimension placed. Select another pair of lines or press ESC to exit.':'DIMANGULAR — Could not create angular dimension. Select another pair of lines or press ESC to exit.');
+   return;
   }
   if(mode==='choose'){
    const picked=H.getPickedSegment(p,ctx,{allowCurves:false});

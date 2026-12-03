@@ -4,10 +4,8 @@ const RE_NUM = /^[-+]?(?:\d+\.?\d*|\.\d+)$/;
 const RE_CART = /^([-+]?(?:\d+\.?\d*|\.\d+)),([-+]?(?:\d+\.?\d*|\.\d+))$/;
 const RE_POLAR = /^([-+]?(?:\d+\.?\d*|\.\d+))<([-+]?(?:\d+\.?\d*|\.\d+))$/;
 
-// Shared double-ENTER detector for dimension tools. Both the command-line
-// input and drawing-canvas keyboard handlers call commandEnter().
-let lastDimensionEnterAt = 0;
-let lastDimensionEnterTool = null;
+// ENTER / SPACE handling is command-state based, not timing based.
+// Dimension tools enter quick-pick mode on their first ENTER/SPACE while active.
 
 // run = implemented here. No run = real AutoCAD command that is recognised but not built yet.
 const planned = (name, aliases, desc) => ({ name, aliases, desc, run: null });
@@ -377,9 +375,8 @@ function processCommandText(raw) {
 }
 
 function runCommand(cmd) {
-    lastDimensionEnterAt = 0;
-    lastDimensionEnterTool = null;
-    // typing a new command ends the one in progress (a polyline in progress is kept)
+    // Typing or repeating a command starts it through the same lifecycle.
+    // A polyline in progress is kept by the existing finish logic.
     if (currentTool !== 'select') {
 
         const activeTool = CAD.getTool(currentTool);
@@ -473,22 +470,11 @@ function commandEnter() {
         const activeTool = CAD.getTool(currentTool);
 
         if (activeTool && typeof activeTool.onEnter === 'function') {
-            const isDimensionTool = /^dim(?:linear|aligned|angular|radius|diameter|ordinate|center)$/.test(currentTool);
-            const now = performance.now();
-            const isDoubleDimensionEnter = isDimensionTool &&
-                lastDimensionEnterTool === currentTool &&
-                (now - lastDimensionEnterAt) <= 900 &&
-                typeof activeTool.onDoubleEnter === 'function';
-
-            if (isDoubleDimensionEnter) {
-                lastDimensionEnterAt = 0;
-                lastDimensionEnterTool = null;
-                activeTool.onDoubleEnter(CAD.createContext());
-            } else {
-                lastDimensionEnterAt = isDimensionTool ? now : 0;
-                lastDimensionEnterTool = isDimensionTool ? currentTool : null;
-                activeTool.onEnter(CAD.createContext());
-            }
+            // Each key press is interpreted by the active command's state.
+            // Dimension tools switch to quick-pick on the first ENTER/SPACE;
+            // their onEnter handlers ignore further presses while quick-pick
+            // or placement is active. No rapid double-key timing is required.
+            activeTool.onEnter(CAD.createContext());
             return;
         }
 
@@ -999,3 +985,23 @@ function deleteSelectedObjects() {
 }
 
 // ==========================================
+
+// Remember commands launched directly from ribbon/dropdown buttons as well
+// as commands typed into the command line. This makes idle ENTER/SPACE repeat
+// the most recently executed registered command regardless of launch method.
+(function installCommandRepeatTracking() {
+    if (!window.CAD || typeof window.CAD.executeCommand !== 'function') return;
+    if (window.CAD.__safarEdgeCommandRepeatTrackingInstalled) return;
+
+    const originalExecuteCommand = window.CAD.executeCommand;
+    window.CAD.executeCommand = function (identifier, suppliedContext) {
+        const result = originalExecuteCommand.call(this, identifier, suppliedContext);
+        if (result && result.executed && result.implemented &&
+            result.command && result.command.name) {
+            lastCommandName = result.command.name;
+        }
+        return result;
+    };
+
+    window.CAD.__safarEdgeCommandRepeatTrackingInstalled = true;
+})();
