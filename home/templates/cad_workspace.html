@@ -553,6 +553,7 @@
                         <button class="cad-menu-item" onclick="window.runCADCommand('ROTATE')">Rotate (RO)</button>
                         <button class="cad-menu-item" onclick="window.runCADCommand('SCALE')">Scale (SC)</button>
                         <button class="cad-menu-item" onclick="window.runCADCommand('MIRROR')">Mirror (MI)</button>
+                        <button class="cad-menu-item" onclick="window.runCADCommand('ALIGN')">Align (AL)</button>
                         <button class="cad-menu-item" onclick="window.runCADCommand('JOIN')">Join (J)</button>
                         <button class="cad-menu-item" onclick="window.runCADCommand('EXTRUDE')">Extrude (EXTD)</button>
                         <button class="cad-menu-item" onclick="window.CAD.createContext().setTool('offset')">Offset (O)</button>
@@ -812,6 +813,7 @@
 <script src="{% static 'js/cad/commands/modify/rotate.js' %}?v=20261123-5"></script>
 <script src="{% static 'js/cad/commands/modify/scale.js' %}?v=20261123-5"></script>
 <script src="{% static 'js/cad/commands/modify/mirror.js' %}?v=20261123-5"></script>
+<script src="{% static 'js/cad/commands/modify/align.js' %}?v=20261203-restore-align-2"></script>
 <script src="{% static 'js/cad/commands/modify/offset.js' %}?v=20261130-1"></script>
 <script src="{% static 'js/cad/commands/modify/trim.js' %}?v=20261123-5"></script>
 <script src="{% static 'js/cad/commands/modify/extend.js' %}?v=20261125-extend-2"></script>
@@ -833,7 +835,7 @@
 
 <!-- INTERACTION -->
 <script src="{% static 'js/cad/interaction/cad-input.js' %}?v=20261127-draftplane-1"></script>
-<script src="{% static 'js/cad/interaction/cad-interaction.js' %}?v=20261203-window-select-broadphase-3"></script>
+<script src="{% static 'js/cad/interaction/cad-interaction.js' %}?v=20261203-selection-geometry-topology-1"></script>
 <script src="{% static 'js/cad/interaction/cad-snapping.js' %}?v=20261201-move-copy-circle-center-node-v30"></script>
 
 <!-- HISTORY -->
@@ -859,7 +861,7 @@
 <!-- KEYBOARD AND IMPORT -->
 <script src="{% static 'js/cad/interaction/cad-keyboard.js' %}?v=20261123-5"></script>
 <script src="{% static 'js/cad/io/cad-import.js' %}?v=20261123-5"></script>
-<script src="{% static 'js/cad/io/cad-pdf-import.js' %}?v=20261203-native-lines-linetypes-selection-2"></script>
+<script src="{% static 'js/cad/io/cad-pdf-import.js' %}?v=20261203-native-lines-connected-polylines-1"></script>
 
 <!-- NATIVE PROJECT FILE SYSTEM -->
 <script src="{% static 'js/cad/io/cad-project-files.js' %}?v=20261126-workspace-1"></script>

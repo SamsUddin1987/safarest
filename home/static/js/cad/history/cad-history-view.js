@@ -40,6 +40,45 @@ function removeEntity(obj) {
     scheduleCadMeasurementTakeoffSync();
 }
 
+// Remove a large selection in one collection pass. Calling removeEntity()
+// repeatedly performs repeated drawnObjects.filter() scans (O(N x K)) and
+// schedules measurement/GPU work for every entity. This batch path keeps the
+// same scene, selection, dirty-state and PDF-renderer bookkeeping.
+function removeEntities(objects) {
+    const unique = Array.from(new Set((objects || []).filter(Boolean)));
+    if (!unique.length) return 0;
+
+    const removeSet = new Set(unique);
+    const pdfRenderer = window.SafarEdgePdfGpuRenderer;
+    if (pdfRenderer && typeof pdfRenderer.beginImport === 'function') {
+        pdfRenderer.beginImport();
+    }
+
+    try {
+        unique.forEach(obj => {
+            let removedByRenderer = false;
+            if (pdfRenderer && typeof pdfRenderer.unregisterEntity === 'function') {
+                removedByRenderer = pdfRenderer.unregisterEntity(obj) === true;
+            }
+            if (!removedByRenderer && scene && obj.parent === scene) {
+                scene.remove(obj);
+            }
+            if (hoverObject === obj) hoverObject = null;
+        });
+    } finally {
+        if (pdfRenderer && typeof pdfRenderer.endImport === 'function') {
+            pdfRenderer.endImport();
+        }
+    }
+
+    drawnObjects = drawnObjects.filter(obj => !removeSet.has(obj));
+    selectedObjects = selectedObjects.filter(obj => !removeSet.has(obj));
+    markSafarProjectDirty();
+    scheduleCadMeasurementTakeoffSync();
+    return unique.length;
+}
+window.removeEntities = removeEntities;
+
 function undo() {
     // While PLINE is still being drawn, Ctrl+Z must remove the most recent
     // vertex/segment from the in-progress chain instead of undoing an older
@@ -63,7 +102,7 @@ function undo() {
     clearHover();
     hoverObject = null;
     if (a.type === 'add') {
-        a.objs.forEach(o => removeEntity(o));
+        removeEntities(a.objs);
 
         const activeTool = window.CAD
             ? window.CAD.getTool(currentTool)
@@ -88,7 +127,7 @@ function undo() {
         CAD.createContext().restoreObjects(a.before);
 
     } else if (a.type === 'replace') {
-        (a.afterObjects || []).forEach(o => removeEntity(o));
+        removeEntities(a.afterObjects || []);
         (a.beforeObjects || []).forEach(o => addEntity(o, false));
 
     } else {
@@ -120,7 +159,7 @@ function redo() {
         (a.afterObjects || []).forEach(o => addEntity(o, false));
 
     } else {
-        a.objs.forEach(o => removeEntity(o));
+        removeEntities(a.objs);
     }
     undoStack.push(a);
     markSafarProjectDirty();

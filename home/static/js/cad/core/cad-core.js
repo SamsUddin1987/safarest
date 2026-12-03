@@ -289,7 +289,7 @@ function cadArcPoint(center, radius, angle, arc) {
         .addScaledVector(v, Math.sin(angle) * radius);
 }
 
-function getSelectionGripDescriptors(object, maxDescriptors = 600) {
+function getSelectionGripDescriptors(object) {
     if (!object) return [];
     object.updateMatrixWorld(true);
     const data = object.userData || {};
@@ -397,19 +397,13 @@ function getSelectionGripDescriptors(object, maxDescriptors = 600) {
             const first = source[0], last = source[count - 1];
             if (first && last && Math.hypot(first.x-last.x, first.y-last.y, (first.z||0)-(last.z||0)) < 1e-7) count -= 1;
         }
-        const stride = Math.max(1, Math.ceil(count / Math.max(1, maxDescriptors)));
-        for (let index = 0; index < count; index += stride) {
+        for (let index = 0; index < count; index++) {
             const value = source[index];
             if (!value) continue;
             const point = value.isVector3
                 ? value.clone()
                 : new THREE.Vector3(value.x, value.y, value.z || 0);
             descriptors.push({ object, kind: 'vertex', index, point });
-        }
-        if (count > 1 && descriptors.length < maxDescriptors) {
-            const index = count - 1, value = source[index];
-            if (value) descriptors.push({ object, kind: 'vertex', index,
-                point: value.isVector3 ? value.clone() : new THREE.Vector3(value.x, value.y, value.z || 0) });
         }
         return descriptors;
     }
@@ -597,32 +591,27 @@ function updateSelectionGrips() {
         return;
     }
 
-    // A mass window selection may contain thousands of PDF entities. Building
-    // one or more THREE grip meshes per entity can itself lock the browser even
-    // after the selection test has completed. Suppress SELECT-mode grips for
-    // very large groups; the entities remain selected and all CAD commands work.
-    if (!isMoveCopy && selectedObjects.length > 200) {
-        selectionGripMeshes.forEach(grip => { grip.visible = false; });
-        group.visible = false;
-        return;
-    }
-
     const desired = [];
-    const maxGroupGrips = 600;
     const gripObjects = isMoveCopy && Array.isArray(window.SafarEdgeCommandGripObjects)
         ? window.SafarEdgeCommandGripObjects
         : selectedObjects;
-    for (const object of gripObjects) {
-        if (desired.length >= maxGroupGrips) break;
-        const remaining = maxGroupGrips - desired.length;
-        const descriptors = isMoveCopy
-            ? getMoveCopyPointDescriptors(object).slice(0, remaining)
-            : getSelectionGripDescriptors(object, remaining);
-        for (const descriptor of descriptors) {
-            if (desired.length >= maxGroupGrips) break;
-            desired.push(descriptor);
-        }
+
+    // A grip for every vertex of thousands of imported PDF entities can create
+    // tens of thousands of THREE.Mesh objects. Keep entity editing enabled, but
+    // suppress the grip overlay for large groups; ordinary/small selections
+    // retain the complete grip behaviour.
+    const MAX_GRIP_OBJECTS_FOR_OVERLAY = 200;
+    if (gripObjects.length > MAX_GRIP_OBJECTS_FOR_OVERLAY) {
+        selectionGripMeshes.forEach(grip => { grip.visible = false; });
+        return;
     }
+
+    gripObjects.forEach(object => {
+        const descriptors = isMoveCopy
+            ? getMoveCopyPointDescriptors(object)
+            : getSelectionGripDescriptors(object);
+        descriptors.forEach(descriptor => desired.push(descriptor));
+    });
 
     while (selectionGripMeshes.length < desired.length) {
         const grip = createSelectionGripMesh();
@@ -1227,6 +1216,14 @@ function createCADCommandContext() {
 
         removeEntity(object) {
             const result = removeEntity(object);
+            if (window.SafarEdgeProjectFiles) {
+                window.SafarEdgeProjectFiles.markDirty();
+            }
+            return result;
+        },
+
+        removeEntities(objects) {
+            const result = removeEntities(objects);
             if (window.SafarEdgeProjectFiles) {
                 window.SafarEdgeProjectFiles.markDirty();
             }

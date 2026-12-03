@@ -21,8 +21,15 @@
                     object.userData.originalColor || 0xffffff
                 );
             }
-            removeEntity(object);
         });
+
+        // One O(N) collection pass instead of filtering the full drawing once
+        // per erased entity. Undo still stores the original entity objects.
+        if (typeof removeEntities === 'function') {
+            removeEntities(objects);
+        } else {
+            objects.forEach(object => removeEntity(object));
+        }
 
         selectedObjects = [];
         hoverObject = null;
