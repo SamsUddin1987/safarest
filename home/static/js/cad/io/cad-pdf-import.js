@@ -254,7 +254,8 @@
         const repairingText = !!existingTextMatches;
         const existingObjects = context.getObjects ? context.getObjects() : [];
         const existingPdfPathCount = existingObjects.filter(o => o && o.userData &&
-            o.userData.importedPDF && o.userData.type === 'polyline').length;
+            o.userData.importedPDF &&
+            (o.userData.type === 'line' || o.userData.type === 'polyline')).length;
         const repairingExistingPdf = repairingText && existingPdfPathCount > 0;
         // Keep original CAD objects independent/editable, but suspend V8 GPU
         // cell rebuilds while importing. The renderer will build its spatial
@@ -268,31 +269,60 @@
         try {
             // A larger per-frame batch reduces total import time while yielding
             // to the browser between batches so progress/UI remain responsive.
-            const batchSize = 500;
+            const batchSize = 120;
             for (let offset = 0; offset < entities.length; offset += batchSize) {
                 const batchEnd = Math.min(offset + batchSize, entities.length);
                 for (let i = offset; i < batchEnd; i++) {
                     const item = entities[i];
-                    if (item.kind === 'polyline' && Array.isArray(item.points) && item.points.length >= 2) {
+                    if ((item.kind === 'line' || item.kind === 'polyline') &&
+                        Array.isArray(item.points) && item.points.length >= 2) {
                         if (repairingExistingPdf) { pathCount++; processed++; continue; }
                         const points = item.points.map(p => new THREE.Vector3(Number(p.x), Number(p.y), 0));
                         const geometry = new THREE.BufferGeometry().setFromPoints(points);
-                        geometry.computeBoundingBox(); geometry.computeBoundingSphere();
-                        const line = new THREE.Line(geometry, new THREE.LineBasicMaterial({ color: 0xffffff }));
-                        line.userData = {
-                            type: 'polyline', entityKind: 'polyline', points: points,
-                            closed: !!item.closed, isClosed: !!item.closed, workPlane: 'XY',
-                            layer: targetLayer, layerName: targetLayer, originalColor: 0xffffff,
-                            colorMode: 'ByLayer', importedPDF: true, pdfSource: true,
-                            pdfSelectionBounds: geometry.boundingBox ? {
-                                minX: geometry.boundingBox.min.x, minY: geometry.boundingBox.min.y,
-                                maxX: geometry.boundingBox.max.x, maxY: geometry.boundingBox.max.y,
-                                minZ: geometry.boundingBox.min.z, maxZ: geometry.boundingBox.max.z
-                            } : null
+                        geometry.computeBoundingBox();
+                        geometry.computeBoundingSphere();
+
+                        const isNativeLine = item.kind === 'line' && points.length === 2;
+                        const cadObject = new THREE.Line(
+                            geometry,
+                            new THREE.LineBasicMaterial({ color: 0xffffff })
+                        );
+                        cadObject.userData = isNativeLine ? {
+                            // Match the manual LINE command's entity structure.
+                            type: 'line',
+                            workPlane: 'XY',
+                            originalColor: 0xffffff,
+                            layer: targetLayer,
+                            layerName: targetLayer,
+                            colorMode: 'ByLayer',
+                            importedPDF: true,
+                            pdfSource: true,
+                            pdfLinetype: item.linetype || 'Continuous',
+                            pdfDashPattern: Array.isArray(item.dashPattern) ? item.dashPattern.slice() : [],
+                            pdfSourceWidth: Number(item.sourceWidth) || 0
+                        } : {
+                            // Match the manual POLYLINE command's editable vertex model.
+                            type: 'polyline',
+                            entityKind: 'polyline',
+                            points: points,
+                            closed: !!item.closed,
+                            isClosed: !!item.closed,
+                            workPlane: 'XY',
+                            layer: targetLayer,
+                            layerName: targetLayer,
+                            originalColor: 0xffffff,
+                            colorMode: 'ByLayer',
+                            importedPDF: true,
+                            pdfSource: true,
+                            pdfLinetype: item.linetype || 'Continuous',
+                            pdfDashPattern: Array.isArray(item.dashPattern) ? item.dashPattern.slice() : [],
+                            pdfSourceWidth: Number(item.sourceWidth) || 0
                         };
-                        context.addEntity(line);
-                        if (global.CAD.Dimension && typeof global.CAD.Dimension.applyLayerState === 'function')
-                            global.CAD.Dimension.applyLayerState(line);
+                        context.addEntity(cadObject);
+                        if (global.CAD.Dimension &&
+                            typeof global.CAD.Dimension.applyLayerState === 'function') {
+                            global.CAD.Dimension.applyLayerState(cadObject);
+                        }
                         pathCount++;
                     } else if (item.kind === 'text' && item.text) {
                         const existingSprite = existingTextMatches && existingTextMatches.get(item);
@@ -314,7 +344,15 @@
             global.setCommandPrompt('PDF IMPORT — ' + pathCount + ' editable paths, ' + textCount + ' text objects.');
         setStatus('PDF imported to layer "' + targetLayer + '": ' + pathCount + ' paths, ' + textCount + ' text objects (page ' + data.page + '/' + data.totalPages + ').');
         if (repairingText && global.SafarEdgeProjectFiles) global.SafarEdgeProjectFiles.markDirty();
-        return { paths: pathCount, texts: textCount, repairedExistingText: repairingText, reusedExistingPaths: repairingExistingPdf ? pathCount : 0, layer: targetLayer };
+        return {
+            paths: pathCount,
+            texts: textCount,
+            repairedExistingText: repairingText,
+            reusedExistingPaths: repairingExistingPdf ? pathCount : 0,
+            geometryStats: data.geometryStats || null,
+            linetypeStats: data.linetypeStats || null,
+            layer: targetLayer
+        };
     }
     async function importPdf(file) {
         if (!file) return;

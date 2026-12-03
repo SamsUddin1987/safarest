@@ -788,6 +788,8 @@ function applyBoxSelection(r, crossing, removeMode) {
     // every vertex. Imported PDF schedules can contain thousands of vertices.
     const hits = [];
     const canvasRect = renderer.domElement.getBoundingClientRect();
+    // Refresh the scene graph once, not once per selected entity.
+    if (scene && typeof scene.updateMatrixWorld === 'function') scene.updateMatrixWorld(true);
     for (let i = 0; i < drawnObjects.length; i++) {
         const obj = drawnObjects[i];
         if (!obj || (obj.userData && obj.userData.layerLocked)) continue;
@@ -838,7 +840,7 @@ function applyBoxSelection(r, crossing, removeMode) {
         window.SafarEdgeRefreshSidePanel();
     }
     if (typeof updateSelectionGrips === 'function') updateSelectionGrips();
-    setCommandPrompt(`${crossing ? 'Crossing' : 'Window'}: ${selectedObjects.length} object(s) selected. ${removeMode ? 'Shift removal' : 'New selection replaces the previous selection'}.`);
+    setCommandPrompt(`${crossing ? 'Crossing' : 'Window'}: ${selectedObjects.length} object(s) selected. ${removeMode ? 'Shift removed touched objects' : 'Multiple objects and text selected; hold Shift to deselect by box'}.`);
 }
 
 // Reusable scratch objects: this routine is called once per entity during a
@@ -849,127 +851,104 @@ const cadSelectionSpriteBox = new THREE.Box3();
 
 function cadEntityMatchesSelectionRect(obj, r, crossing, rect) {
     if (!obj || !camera) return false;
-    if (typeof obj.updateMatrixWorld === 'function') obj.updateMatrixWorld(true);
 
-    let pointCount = 0;
+    let hasGeometry = false;
     let allInside = true;
     let crossed = false;
     let hasSprite = false;
-    let minX = Infinity, minY = Infinity;
-    let maxX = -Infinity, maxY = -Infinity;
 
-    const projectLocalVertex = (position, index, matrix) => {
-        const v = cadSelectionProjectVector
-            .fromBufferAttribute(position, index)
-            .applyMatrix4(matrix)
-            .project(camera);
-        const sx = ((v.x + 1) / 2) * rect.width;
-        const sy = ((1 - v.y) / 2) * rect.height;
-        pointCount++;
-        minX = Math.min(minX, sx); maxX = Math.max(maxX, sx);
-        minY = Math.min(minY, sy); maxY = Math.max(maxY, sy);
-        const inside = sx >= r.minX && sx <= r.maxX && sy >= r.minY && sy <= r.maxY;
-        if (!inside) allInside = false;
-        if (crossing && inside) crossed = true;
-        return { x: sx, y: sy };
+    const projectWorld = (x, y, z) => {
+        const v = cadSelectionProjectVector.set(x, y, z).project(camera);
+        return {
+            x: ((v.x + 1) / 2) * rect.width,
+            y: ((1 - v.y) / 2) * rect.height
+        };
     };
 
-    const testSegment = (a, b) => {
-        if (!crossed && cadSegmentIntersectsRect(a.x, a.y, b.x, b.y, r)) crossed = true;
+    // Broad phase: project only the eight corners of each node's cached local
+    // bounding box. A box wholly inside a WINDOW is an immediate hit; a box
+    // wholly outside the selection is rejected without visiting its vertices.
+    const projectedBounds = node => {
+        const geometry = node.geometry;
+        if (!geometry) return null;
+        if (!geometry.boundingBox && typeof geometry.computeBoundingBox === 'function') geometry.computeBoundingBox();
+        const b = geometry.boundingBox;
+        if (!b || b.isEmpty()) return null;
+        const world = new THREE.Box3().copy(b).applyMatrix4(node.matrixWorld);
+        const corners = [
+            [world.min.x,world.min.y,world.min.z],[world.max.x,world.min.y,world.min.z],
+            [world.max.x,world.max.y,world.min.z],[world.min.x,world.max.y,world.min.z],
+            [world.min.x,world.min.y,world.max.z],[world.max.x,world.min.y,world.max.z],
+            [world.max.x,world.max.y,world.max.z],[world.min.x,world.max.y,world.max.z]
+        ];
+        let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
+        for (let i=0;i<8;i++) {
+            const q=projectWorld(corners[i][0],corners[i][1],corners[i][2]);
+            minX=Math.min(minX,q.x); maxX=Math.max(maxX,q.x);
+            minY=Math.min(minY,q.y); maxY=Math.max(maxY,q.y);
+        }
+        return {minX,minY,maxX,maxY};
     };
 
     const visit = node => {
-        if (!node || node.visible === false) return;
-
+        if (!node || node.visible === false || crossed) return;
         if (node.isSprite) {
-            hasSprite = true;
+            hasSprite = true; hasGeometry = true;
             cadSelectionSpriteBox.setFromObject(node);
-            if (!cadSelectionSpriteBox.isEmpty()) {
-                const b = cadSelectionSpriteBox;
-                const corners = [
-                    [b.min.x,b.min.y,b.min.z], [b.max.x,b.min.y,b.min.z],
-                    [b.max.x,b.max.y,b.min.z], [b.min.x,b.max.y,b.min.z],
-                    [b.min.x,b.min.y,b.max.z], [b.max.x,b.min.y,b.max.z],
-                    [b.max.x,b.max.y,b.max.z], [b.min.x,b.max.y,b.max.z]
-                ];
-                let spriteMinX = Infinity, spriteMinY = Infinity;
-                let spriteMaxX = -Infinity, spriteMaxY = -Infinity;
-                corners.forEach(c => {
-                    const v = cadSelectionProjectVector.set(c[0],c[1],c[2]).project(camera);
-                    const x = ((v.x + 1) / 2) * rect.width;
-                    const y = ((1 - v.y) / 2) * rect.height;
-                    pointCount++;
-                    minX = Math.min(minX,x); maxX = Math.max(maxX,x);
-                    minY = Math.min(minY,y); maxY = Math.max(maxY,y);
-                    spriteMinX = Math.min(spriteMinX,x); spriteMaxX = Math.max(spriteMaxX,x);
-                    spriteMinY = Math.min(spriteMinY,y); spriteMaxY = Math.max(spriteMaxY,y);
-                    const inside = x >= r.minX && x <= r.maxX && y >= r.minY && y <= r.maxY;
-                    if (!inside) allInside = false;
-                });
-                if (crossing && !(spriteMaxX < r.minX || spriteMinX > r.maxX ||
-                                  spriteMaxY < r.minY || spriteMinY > r.maxY)) {
-                    crossed = true;
-                }
-            }
+            if (cadSelectionSpriteBox.isEmpty()) { allInside = false; return; }
+            const b=cadSelectionSpriteBox;
+            // Sprite world bounds are already world-space; project directly.
+            const corners=[[b.min.x,b.min.y,b.min.z],[b.max.x,b.min.y,b.min.z],
+                [b.max.x,b.max.y,b.min.z],[b.min.x,b.max.y,b.min.z],
+                [b.min.x,b.min.y,b.max.z],[b.max.x,b.min.y,b.max.z],
+                [b.max.x,b.max.y,b.max.z],[b.min.x,b.max.y,b.max.z]];
+            let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
+            for (const c of corners) { const v=projectWorld(c[0],c[1],c[2]); minX=Math.min(minX,v.x);maxX=Math.max(maxX,v.x);minY=Math.min(minY,v.y);maxY=Math.max(maxY,v.y); }
+            const overlaps=!(maxX<r.minX||minX>r.maxX||maxY<r.minY||minY>r.maxY);
+            const contained=minX>=r.minX&&maxX<=r.maxX&&minY>=r.minY&&maxY<=r.maxY;
+            if (crossing && overlaps) crossed=true;
+            if (!crossing && !contained) allInside=false;
             return;
         }
 
-        const geometry = node.geometry;
-        const position = geometry && geometry.attributes && geometry.attributes.position;
+        const geometry=node.geometry;
+        const position=geometry&&geometry.attributes&&geometry.attributes.position;
         if (!position || !position.count) return;
-
-        const matrix = node.matrixWorld;
-        const vertexCount = position.count;
-        const index = geometry.index;
-        const getIndex = i => index ? index.getX(i) : i;
-        const projected = new Array(vertexCount);
-        for (let i = 0; i < vertexCount; i++) {
-            projected[i] = projectLocalVertex(position, i, matrix);
+        hasGeometry=true;
+        const bounds=projectedBounds(node);
+        if (bounds) {
+            const overlaps=!(bounds.maxX<r.minX||bounds.minX>r.maxX||bounds.maxY<r.minY||bounds.minY>r.maxY);
+            const contained=bounds.minX>=r.minX&&bounds.maxX<=r.maxX&&bounds.minY>=r.minY&&bounds.maxY<=r.maxY;
+            if (!overlaps) { if (!crossing) allInside=false; return; }
+            if (contained) { if (crossing) crossed=true; return; }
+            if (!crossing) { allInside=false; return; }
         }
 
-        if (!crossing || crossed) return;
-
-        // THREE.LineSegments stores independent pairs: (0,1), (2,3), ... .
-        // Connecting (1,2) creates a phantom edge and can select nearby CAD
-        // entities, especially compound dimensions after COPY/MOVE cloning.
-        if (node.isLineSegments) {
-            const count = index ? index.count : vertexCount;
-            for (let i = 0; i + 1 < count && !crossed; i += 2) {
-                testSegment(projected[getIndex(i)], projected[getIndex(i + 1)]);
-            }
-        } else if (node.isLine || node.isLineLoop) {
-            const count = index ? index.count : vertexCount;
-            for (let i = 0; i + 1 < count && !crossed; i++) {
-                testSegment(projected[getIndex(i)], projected[getIndex(i + 1)]);
-            }
-            if (node.isLineLoop && count > 2 && !crossed) {
-                testSegment(projected[getIndex(count - 1)], projected[getIndex(0)]);
-            }
-        } else if (node.isMesh) {
-            // Meshes are triangulated; test each triangle's actual edges rather
-            // than joining the entire position buffer into one artificial path.
-            const count = index ? index.count : vertexCount;
-            for (let i = 0; i + 2 < count && !crossed; i += 3) {
-                const a = projected[getIndex(i)];
-                const b = projected[getIndex(i + 1)];
-                const c = projected[getIndex(i + 2)];
-                testSegment(a,b); testSegment(b,c); testSegment(c,a);
-            }
+        const index=geometry.index;
+        const getIndex=i=>index?index.getX(i):i;
+        const matrix=node.matrixWorld;
+        const projected=new Array(position.count);
+        for(let i=0;i<position.count;i++) {
+            const v=cadSelectionProjectVector.fromBufferAttribute(position,i).applyMatrix4(matrix).project(camera);
+            projected[i]={x:((v.x+1)/2)*rect.width,y:((1-v.y)/2)*rect.height};
+        }
+        const test=(a,b)=>{ if(!crossed&&cadSegmentIntersectsRect(a.x,a.y,b.x,b.y,r)) crossed=true; };
+        const count=index?index.count:position.count;
+        if(node.isLineSegments) {
+            for(let i=0;i+1<count&&!crossed;i+=2)test(projected[getIndex(i)],projected[getIndex(i+1)]);
+        } else if(node.isLine||node.isLineLoop) {
+            for(let i=0;i+1<count&&!crossed;i++)test(projected[getIndex(i)],projected[getIndex(i+1)]);
+            if(node.isLineLoop&&count>2&&!crossed)test(projected[getIndex(count-1)],projected[getIndex(0)]);
+        } else if(node.isMesh) {
+            for(let i=0;i+2<count&&!crossed;i+=3){const a=projected[getIndex(i)],b=projected[getIndex(i+1)],c=projected[getIndex(i+2)];test(a,b);test(b,c);test(c,a);}
         } else {
-            // Fallback for CAD/custom BufferGeometry objects: independent
-            // adjacent pairs are safer than joining unrelated child buffers.
-            const count = index ? index.count : vertexCount;
-            for (let i = 0; i + 1 < count && !crossed; i += 2) {
-                testSegment(projected[getIndex(i)], projected[getIndex(i + 1)]);
-            }
+            for(let i=0;i+1<count&&!crossed;i+=2)test(projected[getIndex(i)],projected[getIndex(i+1)]);
         }
     };
 
-    if (typeof obj.traverse === 'function') obj.traverse(visit);
-    else visit(obj);
-    if (!pointCount) return false;
+    if (typeof obj.traverse === 'function') obj.traverse(visit); else visit(obj);
+    if (!hasGeometry) return false;
     if (!crossing) return allInside;
-    if (hasSprite && !(maxX < r.minX || minX > r.maxX || maxY < r.minY || minY > r.maxY)) return true;
     return crossed;
 }
 
