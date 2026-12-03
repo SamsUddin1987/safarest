@@ -192,7 +192,7 @@ function initCADViewer() {
     window.addEventListener('resize', onWindowResize);
     const domEl = renderer.domElement;
     domEl.addEventListener('mousedown', onMouseDown);
-    domEl.addEventListener('mousemove', onMouseMove);
+    domEl.addEventListener('mousemove', queueCadMouseMove, { passive: true });
     domEl.addEventListener('mouseleave', () => {
         clearHover();
         hideSnapMarker();
@@ -223,6 +223,48 @@ function initCADViewer() {
     animate();
     setCommandPrompt('Command: Ready. Select objects or pick a tool.');
 }
+
+
+// Coalesce browser mousemove bursts into one CAD interaction update per
+// animation frame. Browsers can emit several pointer events between frames;
+// processing every event repeats expensive snap/preview work without making
+// the displayed cursor any more responsive. The latest pointer position wins.
+let cadPendingMouseMove = null;
+let cadMouseMoveFramePending = false;
+let cadMouseMoveEventCount = 0;
+let cadMouseMoveProcessedCount = 0;
+function queueCadMouseMove(event) {
+    cadMouseMoveEventCount += 1;
+    cadPendingMouseMove = {
+        clientX: event.clientX,
+        clientY: event.clientY,
+        button: event.button,
+        buttons: event.buttons,
+        shiftKey: event.shiftKey,
+        ctrlKey: event.ctrlKey,
+        altKey: event.altKey,
+        metaKey: event.metaKey
+    };
+    if (cadMouseMoveFramePending) return;
+    cadMouseMoveFramePending = true;
+    requestAnimationFrame(() => {
+        cadMouseMoveFramePending = false;
+        const latest = cadPendingMouseMove;
+        cadPendingMouseMove = null;
+        if (!latest || typeof onMouseMove !== 'function') return;
+        cadMouseMoveProcessedCount += 1;
+        onMouseMove(latest);
+    });
+}
+window.SafarEdgeInteractionPerf = window.SafarEdgeInteractionPerf || {};
+window.SafarEdgeInteractionPerf.getStats = function () {
+    return {
+        mouseMoveEvents: cadMouseMoveEventCount,
+        mouseMoveUpdates: cadMouseMoveProcessedCount,
+        coalescedEvents: Math.max(0, cadMouseMoveEventCount - cadMouseMoveProcessedCount),
+        drawnEntityCount: Array.isArray(drawnObjects) ? drawnObjects.length : 0
+    };
+};
 
 let cadLastRenderTime = 0;
 let cadLastRenderEntityCount = -1;

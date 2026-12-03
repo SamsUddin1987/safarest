@@ -140,6 +140,7 @@
             'onOption',
             'afterUndo',
             'onEnter',
+            'onDoubleEnter',
             'onFinish'
         ].forEach(method => {
 

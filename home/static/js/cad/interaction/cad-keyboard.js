@@ -65,6 +65,7 @@ function onKeyDown(event) {
     // ENTER / SPACE = finish the command, or repeat the last one
     if (event.key === 'Enter' || event.key === ' ') {
         event.preventDefault();
+        if (event.repeat) return;
         commandEnter();
         return;
     }

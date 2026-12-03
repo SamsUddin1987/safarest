@@ -19,7 +19,7 @@ function setCadCursorMode(mode = currentTool) {
         ? 'grab'
         : mode === 'panning'
             ? 'grabbing'
-            : (mode === 'extend' || mode === 'trim')
+            : (mode === 'extend' || mode === 'trim' || mode === 'pickbox')
                 ? CAD_CURSOR_PICKBOX
                 : CAD_CURSOR_CROSSHAIR;
 
@@ -175,6 +175,9 @@ function translateCadObjects(objects, dx, dy, dz = 0) {
             obj.position.x += dx; obj.position.y += dy; obj.position.z += dz;
         }
     });
+    if (window.CADSnapping && typeof window.CADSnapping.invalidate === 'function') {
+        window.CADSnapping.invalidate();
+    }
 }
 
 function handleToolClick(pt, event = null) {

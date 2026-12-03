@@ -1,90 +1,74 @@
 (function(g){
 'use strict';
-const CAD=g.CAD, T=g.THREE;
-let pts=[];
-let mode='choose';
-let firstLine=null;
-
-function getPickedLine(point, ctx){
- const object=ctx.getObjectAtPointer && ctx.getObjectAtPointer();
- if(!object || !object.geometry || !object.userData) return null;
- const type=String(object.userData.type||'').toLowerCase();
- if(type!=='line' && type!=='polyline') return null;
- const attr=object.geometry.getAttribute && object.geometry.getAttribute('position');
- if(!attr || attr.count<2) return null;
- object.updateMatrixWorld(true);
- let best=null, bestDistance=Infinity;
- for(let i=0;i<attr.count-1;i++){
-  const a=new T.Vector3().fromBufferAttribute(attr,i).applyMatrix4(object.matrixWorld);
-  const b=new T.Vector3().fromBufferAttribute(attr,i+1).applyMatrix4(object.matrixWorld);
-  const ab=b.clone().sub(a); const len2=ab.lengthSq(); if(len2<1e-12) continue;
-  const t=Math.max(0,Math.min(1,point.clone().sub(a).dot(ab)/len2));
-  const closest=a.clone().addScaledVector(ab,t); const d=closest.distanceToSquared(point);
-  if(d<bestDistance){bestDistance=d;best={a,b};}
- }
- const tolerance=ctx.getPickTolerance?ctx.getPickTolerance(18):10;
- if(!best || bestDistance>tolerance*tolerance) return null;
- return best;
+const CAD=g.CAD,T=g.THREE,H=CAD.DimensionTools;
+let pts=[],mode='choose',firstLine=null,secondLine=null,quickGeometry=null;
+function lineIntersection(first,second){
+ const p=first.a,r=first.b.clone().sub(first.a),q=second.a,s=second.b.clone().sub(second.a);
+ const cross=(a,b)=>a.x*b.y-a.y*b.x,denom=cross(r,s);
+ if(Math.abs(denom)<1e-9)return null;
+ return p.clone().addScaledVector(r,cross(q.clone().sub(p),s)/denom);
 }
-
-function lineIntersection(first, second){
- const p=first.a, r=first.b.clone().sub(first.a);
- const q=second.a, s=second.b.clone().sub(second.a);
- const cross=(a,b)=>a.x*b.y-a.y*b.x;
- const denom=cross(r,s);
- if(Math.abs(denom)<1e-9) return null;
- const t=cross(q.clone().sub(p),s)/denom;
- return p.clone().addScaledVector(r,t);
+function setPickCursor(on){const c=g.SafarEdgeCadCursor;if(c&&c.setMode)c.setMode(on?'pickbox':undefined);}
+function reset(){pts=[];mode='choose';firstLine=null;secondLine=null;quickGeometry=null;setPickCursor(false);}
+function geometryFromLines(a,b){
+ const vertex=lineIntersection(a,b);if(!vertex)return null;
+ const ray1=a.a.distanceTo(vertex)>a.b.distanceTo(vertex)?a.a.clone():a.b.clone();
+ const ray2=b.a.distanceTo(vertex)>b.b.distanceTo(vertex)?b.a.clone():b.b.clone();
+ return {vertex,ray1,ray2};
 }
-
-function finish(ctx, vertex, ray1, ray2, arcPoint){
- const entity=CAD.Dimension.createAngular(vertex,ray1,ray2,arcPoint);
- if(entity)ctx.addEntity(entity);
- ctx.finishCurrentTool();
+function buildAngular(geometry,arcPoint,preview){
+ if(!geometry)return null;
+ const styles=preview?{dimensionColor:'#00ffff',extensionColor:'#00ffff',textColor:'#00ffff'}:undefined;
+ return CAD.Dimension.createAngular(geometry.vertex,geometry.ray1,geometry.ray2,arcPoint,styles);
 }
-
+function commitAngular(ctx,geometry,arcPoint){
+ const entity=buildAngular(geometry,arcPoint,false);if(entity)ctx.addEntity(entity);return entity;
+}
 CAD.registerTool('dimangular',{
- onStart(ctx){pts=[];mode='choose';firstLine=null;ctx.setPrompt('DIMANGULAR — Select first line, or enter V to specify the angle vertex:');},
- onOption(value,ctx){
-  const option=String(value||'').trim().toUpperCase();
-  if(option==='V' || option==='VERTEX'){
-   mode='vertex';pts=[];firstLine=null;
-   ctx.setPrompt('DIMANGULAR — Specify vertex of angle:');return true;
-  }
-  return false;
- },
+ onStart(ctx){reset();ctx.setPrompt('DIMANGULAR — Click to use point mode, or press ENTER/SPACE once for quick two-line pick.');},
+ onOption(value,ctx){const option=String(value||'').trim().toUpperCase();if(option==='V'||option==='VERTEX'){mode='vertex';pts=[];firstLine=null;setPickCursor(false);ctx.setPrompt('DIMANGULAR — Specify angle vertex:');return true;}return false;},
  onClick(p,ctx){
   ctx.clearPreview();
+  if(mode==='quickLines'){
+   const picked=H.getPickedSegment(p,ctx,{allowCurves:false});
+   if(!picked){ctx.setPrompt('DIMANGULAR — Click directly on a straight line segment.');return;}
+   if(!firstLine){firstLine=picked;ctx.setPrompt('DIMANGULAR — Select the second intersecting straight line.');return;}
+   quickGeometry=geometryFromLines(firstLine,picked);
+   if(!quickGeometry){ctx.setPrompt('DIMANGULAR — Lines do not intersect. Select another line.');return;}
+   mode='quickPlace';ctx.setPrompt('DIMANGULAR — Move the cursor to position the angle arc, then click to place the dimension.');return;
+  }
+  if(mode==='quickPlace'){
+   const entity=commitAngular(ctx,quickGeometry,p);
+   ctx.setPrompt(entity?'DIMANGULAR — Angular dimension placed.':'DIMANGULAR — Could not create angular dimension.');
+   if(entity)ctx.finishCurrentTool();return;
+  }
   if(mode==='choose'){
-   const picked=getPickedLine(p,ctx);
+   const picked=H.getPickedSegment(p,ctx,{allowCurves:false});
    if(picked){firstLine=picked;mode='lines';ctx.setPrompt('DIMANGULAR — Select second intersecting line:');return;}
    mode='vertex';pts=[p.clone()];ctx.setPrompt('DIMANGULAR — Specify point on first angle line:');return;
   }
   if(mode==='lines'){
-   const secondLine=getPickedLine(p,ctx);
-   if(!secondLine){ctx.setPrompt('DIMANGULAR — Select a second line that intersects the first line:');return;}
-   const vertex=lineIntersection(firstLine,secondLine);
-   if(!vertex){ctx.setPrompt('DIMANGULAR — Lines are parallel; select two intersecting lines:');return;}
-   pts=[vertex,firstLine.a.clone().add(firstLine.b).multiplyScalar(0.5),secondLine.a.clone().add(secondLine.b).multiplyScalar(0.5)];
-   mode='arc';ctx.setPrompt('DIMANGULAR — Specify arc location:');return;
+   const picked=H.getPickedSegment(p,ctx,{allowCurves:false});
+   if(!picked){ctx.setPrompt('DIMANGULAR — Select a second straight line:');return;}
+   const geometry=geometryFromLines(firstLine,picked);if(!geometry){ctx.setPrompt('DIMANGULAR — Lines are parallel or do not intersect.');return;}
+   const bisector=geometry.ray1.clone().sub(geometry.vertex).normalize().add(geometry.ray2.clone().sub(geometry.vertex).normalize()).normalize();
+   const offset=ctx.getPickTolerance?ctx.getPickTolerance(48)*4:4;
+   const entity=commitAngular(ctx,geometry,geometry.vertex.clone().addScaledVector(bisector,offset));
+   if(entity)ctx.finishCurrentTool();return;
   }
   pts.push(p.clone());
-  if(mode==='vertex' && pts.length===2){ctx.setPrompt('DIMANGULAR — Specify point on second angle line:');return;}
-  if(mode==='vertex' && pts.length===3){ctx.setPrompt('DIMANGULAR — Specify arc location:');return;}
-  if((mode==='vertex' && pts.length===4) || (mode==='arc' && pts.length===4)){
-   finish(ctx,pts[0],pts[1],pts[2],pts[3]);
-  }
+  if(pts.length===2)ctx.setPrompt('DIMANGULAR — Specify point on second angle line:');
+  else if(pts.length===3)ctx.setPrompt('DIMANGULAR — Specify arc location:');
+  else if(pts.length===4){const e=CAD.Dimension.createAngular(pts[0],pts[1],pts[2],pts[3]);if(e)ctx.addEntity(e);ctx.finishCurrentTool();}
  },
  onPreview(p,ctx){
-  const ready=(mode==='vertex'&&pts.length===3)||(mode==='arc'&&pts.length===3);
-  if(ready){
-   const previewStyle={dimensionColor:'#00ffff',extensionColor:'#00ffff',textColor:'#00ffff'};
-   const e=CAD.Dimension.createAngular(pts[0],pts[1],pts[2],p,previewStyle);
-   if(e)ctx.setPreview(e);
-  }
+  const s={dimensionColor:'#00ffff',extensionColor:'#00ffff',textColor:'#00ffff'};
+  if(mode==='quickPlace'&&quickGeometry){const e=buildAngular(quickGeometry,p,true);if(e)ctx.setPreview(e);}
+  else if(mode==='vertex'&&pts.length===3){const e=CAD.Dimension.createAngular(pts[0],pts[1],pts[2],p,s);if(e)ctx.setPreview(e);}
  },
- onEnter(ctx){ctx.clearPreview();ctx.finishCurrentTool();},
- onFinish(ctx){ctx.clearPreview();pts=[];mode='choose';firstLine=null;}
+ onEnter(ctx){if(mode==='quickLines'||mode==='quickPlace')return;mode='quickLines';pts=[];firstLine=null;secondLine=null;quickGeometry=null;setPickCursor(true);ctx.clearPreview();ctx.setPrompt('DIMANGULAR — QUICK PICK: select two intersecting straight line segments. Extra ENTER/SPACE presses are ignored.');},
+ onDoubleEnter(ctx){if(mode==='quickLines'||mode==='quickPlace')return;mode='quickLines';pts=[];firstLine=null;secondLine=null;quickGeometry=null;setPickCursor(true);ctx.clearPreview();ctx.setPrompt('DIMANGULAR — QUICK PICK: select two intersecting straight line segments.');},
+ onFinish(ctx){ctx.clearPreview();reset();}
 });
 CAD.registerCommand({name:'DIMANGULAR',aliases:['DAN'],desc:'Create angular dimension from two intersecting lines or a specified vertex',category:'dimension',execute(ctx){ctx.setTool('dimangular');}});
 })(window);

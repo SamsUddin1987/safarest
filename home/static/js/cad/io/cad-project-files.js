@@ -382,7 +382,11 @@
             const camera = getContext().getCamera();
             if (!camera) return false;
             const data = {
+                version: 2,
                 camera: getCameraData(),
+                viewMode: global.SafarEdge3D &&
+                    typeof global.SafarEdge3D.getMode === 'function'
+                    ? global.SafarEdge3D.getMode() : '3D',
                 navigation3D: global.SafarEdge3D &&
                     typeof global.SafarEdge3D.getNavigationState === 'function'
                     ? global.SafarEdge3D.getNavigationState() : null,
@@ -417,6 +421,31 @@
             console.warn('SAFAR EDGE: viewport state could not be restored:', error);
             return false;
         }
+    }
+
+    function bindViewportPersistence() {
+        const bind = function () {
+            const canvas = document.querySelector('#cad-canvas-container canvas');
+            if (!canvas || canvas.dataset.safarViewportPersistenceBound === '1') return;
+            canvas.dataset.safarViewportPersistenceBound = '1';
+            const saveAfterInteraction = function () {
+                // Wait until the navigation handler has completed its camera update.
+                global.requestAnimationFrame(() => persistViewportState());
+            };
+            ['pointerup', 'mouseup', 'wheel', 'touchend'].forEach(type => {
+                canvas.addEventListener(type, saveAfterInteraction, { capture: true, passive: true });
+            });
+            // View-cube / standard-view controls can update the camera outside
+            // the canvas event path. Capture their completed click too.
+            const navigation = document.getElementById('safar-3d-navigation');
+            if (navigation && navigation.dataset.safarViewportPersistenceBound !== '1') {
+                navigation.dataset.safarViewportPersistenceBound = '1';
+                navigation.addEventListener('click', saveAfterInteraction, true);
+            }
+        };
+        bind();
+        global.addEventListener('load', bind, { once: true });
+        global.addEventListener('pageshow', bind);
     }
 
     function getCameraData() {
@@ -782,7 +811,6 @@
             global.CAD.Dimension.applyLayerStates();
 
             // Restore viewport only after the complete entity set is attached.
-            restoreCamera(data.drawing.camera);
             if (global.SafarEdge3D &&
                 typeof global.SafarEdge3D.restoreNavigationState === 'function') {
                 global.SafarEdge3D.restoreNavigationState(data.drawing.navigation3D || null);
@@ -791,6 +819,9 @@
                 typeof global.SafarEdge3D.restoreMode === 'function') {
                 global.SafarEdge3D.restoreMode(data.drawing.viewMode || '2D');
             }
+            // Restore the complete camera last. Mode/lighting/control setup must
+            // never overwrite saved pan, zoom, orientation or ISO quaternion.
+            restoreCamera(data.drawing.camera);
 
             context.resetHistory();
             context.setToolName('select');
@@ -1654,6 +1685,7 @@
 
     // Register project shortcuts before the CAD engine's bubbling key handler.
     registerProjectShortcuts();
+    bindViewportPersistence();
 
     // Start AutoSave after CAD and Luckysheet have completed initialization.
     global.addEventListener('load', async function () {

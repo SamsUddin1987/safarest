@@ -3036,34 +3036,27 @@
     }
 
     function restoreMode(savedMode) {
+        // SAFAR EDGE uses one persistent 3D-capable camera for 2D, standard and
+        // ISO views. Do not reset camera.up, call fitModel(), or change the camera
+        // pose here: the project loader restores the exact saved camera after this
+        // setup. The former delayed fitModel() was overwriting the user's saved
+        // zoom, pan and ISO orientation after every project restore / hard refresh.
         mode = '3D';
         updateButton();
         setViewVisible(true);
         addLighting();
-        const cam = camera();
-        if (cam) cam.up.set(0, 0, 1);
         createEnvironmentControls();
         createQuickLayerSelector();
         rebuildSolidEdgesAfterRestore();
         applySolidDisplay();
 
-        // Restored drawings can finish loading after the viewport is first laid
-        // out. Fit only the camera, preserve its direction, and never move CAD entities.
-        const fitToken = ++restoreFitToken;
+        const restoreToken = ++restoreFitToken;
         global.requestAnimationFrame(() => global.requestAnimationFrame(() => {
-            global.setTimeout(() => {
-                if (fitToken !== restoreFitToken) return;
-                const currentRenderer = renderer();
-                if (!currentRenderer || !currentRenderer.domElement) return;
-                const rect = currentRenderer.domElement.getBoundingClientRect();
-                if (rect.width < 40 || rect.height < 40) return;
-                const bounds = getVisibleModelBounds();
-                if (!bounds || bounds.isEmpty()) return;
-                fitModel();
-                rebuildSolidEdgesAfterRestore();
-                applySolidDisplay();
-                refreshDimensionPanel();
-            }, 250);
+            if (restoreToken !== restoreFitToken) return;
+            // Refresh visual helpers only; do not refit or reposition the camera.
+            rebuildSolidEdgesAfterRestore();
+            applySolidDisplay();
+            refreshDimensionPanel();
         }));
     }
 

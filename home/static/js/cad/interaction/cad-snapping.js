@@ -53,6 +53,45 @@ function updateOtrackAcquisition(snap, items = []) {
     }, OTRACK_ACQUIRE_DELAY_MS);
 }
 
+
+// Cached OSNAP geometry. Imported PDF sheets can contain thousands of small
+// editable entities; rebuilding every endpoint/segment array on every mouse
+// event creates heavy allocation and garbage-collection pressure. Keep one
+// immutable snapshot and invalidate it only when CAD geometry changes.
+let cadSnapCacheItems = null;
+let cadSnapCacheSource = null;
+let cadSnapCacheEntityCount = -1;
+let cadSnapCacheBuildCount = 0;
+let cadSnapCacheEntityCountBuilt = 0;
+function invalidateCadSnapCache() {
+    cadSnapCacheItems = null;
+    cadSnapCacheSource = null;
+    cadSnapCacheEntityCount = -1;
+}
+function getCachedCadSnapItems() {
+    const source = drawnObjects;
+    const count = Array.isArray(source) ? source.length : 0;
+    if (cadSnapCacheItems && cadSnapCacheSource === source && cadSnapCacheEntityCount === count) {
+        return cadSnapCacheItems;
+    }
+    cadSnapCacheItems = source.map(getSnapData);
+    cadSnapCacheSource = source;
+    cadSnapCacheEntityCount = count;
+    cadSnapCacheBuildCount += 1;
+    cadSnapCacheEntityCountBuilt = count;
+    return cadSnapCacheItems;
+}
+window.CADSnapping = window.CADSnapping || {};
+window.CADSnapping.invalidate = invalidateCadSnapCache;
+window.CADSnapping.getStats = function () {
+    return {
+        cacheBuilt: !!cadSnapCacheItems,
+        buildCount: cadSnapCacheBuildCount,
+        cachedEntityCount: cadSnapCacheEntityCountBuilt,
+        currentEntityCount: Array.isArray(drawnObjects) ? drawnObjects.length : 0
+    };
+};
+
 // --- pure geometry helpers (world units) ---
 function closestOnSeg(p, a, b) {
     const dx = b.x - a.x, dy = b.y - a.y;
@@ -447,7 +486,7 @@ function getDrawPoint() {
         // an OTRACK reference for subsequent grip editing. Acquisition is
         // deliberate (350 ms dwell), not triggered by simply crossing it.
         if (otrackOn && osnapOn) {
-            const selectItems = drawnObjects.map(getSnapData);
+            const selectItems = getCachedCadSnapItems();
             const snap = computeOsnap(
                 selectItems,
                 pt,
@@ -502,7 +541,7 @@ function getDrawPoint() {
 
     let snapItems = [];
     if (osnapOn) {
-        snapItems = drawnObjects.map(getSnapData);
+        snapItems = getCachedCadSnapItems();
         if (currentTool === 'polyline' && isDrawing && currentPoints.length > 0) {
             snapItems.push(snapDataFromPoints(currentPoints));
         }

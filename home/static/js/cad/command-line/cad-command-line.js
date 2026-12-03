@@ -4,6 +4,11 @@ const RE_NUM = /^[-+]?(?:\d+\.?\d*|\.\d+)$/;
 const RE_CART = /^([-+]?(?:\d+\.?\d*|\.\d+)),([-+]?(?:\d+\.?\d*|\.\d+))$/;
 const RE_POLAR = /^([-+]?(?:\d+\.?\d*|\.\d+))<([-+]?(?:\d+\.?\d*|\.\d+))$/;
 
+// Shared double-ENTER detector for dimension tools. Both the command-line
+// input and drawing-canvas keyboard handlers call commandEnter().
+let lastDimensionEnterAt = 0;
+let lastDimensionEnterTool = null;
+
 // run = implemented here. No run = real AutoCAD command that is recognised but not built yet.
 const planned = (name, aliases, desc) => ({ name, aliases, desc, run: null });
 const CAD_COMMANDS = [
@@ -266,6 +271,7 @@ function onCmdKeyDown(e) {
     const k = e.key;
     if (k === 'Enter' || k === ' ') {            // Space = Enter, as in AutoCAD
         e.preventDefault();
+        if (e.repeat) return;
         let text = cmdInputEl.value.trim();
         if (suggestIdx >= 0 && suggestions[suggestIdx]) text = suggestions[suggestIdx].name;
         cmdInputEl.value = '';
@@ -371,6 +377,8 @@ function processCommandText(raw) {
 }
 
 function runCommand(cmd) {
+    lastDimensionEnterAt = 0;
+    lastDimensionEnterTool = null;
     // typing a new command ends the one in progress (a polyline in progress is kept)
     if (currentTool !== 'select') {
 
@@ -464,13 +472,23 @@ function commandEnter() {
 
         const activeTool = CAD.getTool(currentTool);
 
-        if (
-            activeTool &&
-            typeof activeTool.onEnter === 'function'
-        ) {
+        if (activeTool && typeof activeTool.onEnter === 'function') {
+            const isDimensionTool = /^dim(?:linear|aligned|angular|radius|diameter|ordinate|center)$/.test(currentTool);
+            const now = performance.now();
+            const isDoubleDimensionEnter = isDimensionTool &&
+                lastDimensionEnterTool === currentTool &&
+                (now - lastDimensionEnterAt) <= 900 &&
+                typeof activeTool.onDoubleEnter === 'function';
 
-            activeTool.onEnter(CAD.createContext());
-
+            if (isDoubleDimensionEnter) {
+                lastDimensionEnterAt = 0;
+                lastDimensionEnterTool = null;
+                activeTool.onDoubleEnter(CAD.createContext());
+            } else {
+                lastDimensionEnterAt = isDimensionTool ? now : 0;
+                lastDimensionEnterTool = isDimensionTool ? currentTool : null;
+                activeTool.onEnter(CAD.createContext());
+            }
             return;
         }
 
