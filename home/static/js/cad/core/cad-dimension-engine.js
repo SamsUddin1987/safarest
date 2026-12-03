@@ -509,14 +509,28 @@
                 textPoint.copy(q2).addScaledVector(u, arrowClearance + fitMargin + perpendicularTextExtent * 0.5);
             }
         } else if (style.textPlacement === 'Above') {
-            // CAD-style fixed placement: horizontal dimensions put text above
-            // the line (+Y); vertical dimensions put text to its left (-X).
-            // For aligned dimensions, retain the selected perpendicular side.
-            let textPlacementNormal = n;
-            if (!aligned) {
-                textPlacementNormal = Math.abs(delta.x) >= Math.abs(delta.y)
-                    ? new THREE.Vector3(0, 1, 0)
-                    : new THREE.Vector3(-1, 0, 0);
+            // CAD-style fixed placement for BOTH linear and aligned dimensions:
+            // horizontal dimensions: text above the dimension line (+Y);
+            // vertical dimensions: text left of the dimension line (-X).
+            // Fixed CAD-style "Above" placement for linear AND aligned dimensions.
+            // Choose the same perpendicular side regardless of cursor side:
+            // horizontal = above (+Y), vertical = left (-X), inclined = upper side.
+            const orientationTolerance = 0.01;
+            const isHorizontal = Math.abs(delta.y) <= Math.abs(delta.x) * orientationTolerance;
+            const isVertical = Math.abs(delta.x) <= Math.abs(delta.y) * orientationTolerance;
+            let textPlacementNormal;
+            if (isHorizontal) {
+                textPlacementNormal = new THREE.Vector3(0, 1, 0);
+            } else if (isVertical) {
+                textPlacementNormal = new THREE.Vector3(-1, 0, 0);
+            } else {
+                textPlacementNormal = n.clone();
+                // Canonicalize the perpendicular to the upper half-plane.
+                // Thus dragging on either side cannot flip the text position.
+                if (textPlacementNormal.y < -1e-9 ||
+                    (Math.abs(textPlacementNormal.y) <= 1e-9 && textPlacementNormal.x > 0)) {
+                    textPlacementNormal.negate();
+                }
             }
             textPoint.addScaledVector(textPlacementNormal, visualTextHeight(style) * 0.7 * dimScale);
         } else if (!textFits) {

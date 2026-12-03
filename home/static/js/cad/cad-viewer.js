@@ -440,18 +440,14 @@ function onMouseMove(event) {
             raycaster.intersectObjects(drawnObjects, true);
 
         if (intersects.length > 0) {
-
-            if (hoverObject !== intersects[0].object) {
-
+            const hitEntity = resolveTopLevelCadEntity(intersects[0].object);
+            if (hitEntity && hoverObject !== hitEntity) {
                 clearHover();
-
-                hoverObject = intersects[0].object;
-
+                hoverObject = hitEntity;
                 if (!selectedObjects.includes(hoverObject)) {
-                    hoverObject.material.color.setHex(0x00ffff);
+                    setCadSelectionHighlight(hoverObject, true);
                 }
             }
-
         } else {
             clearHover();
         }
@@ -475,17 +471,35 @@ function onMouseMove(event) {
     }
 }
 
+// Recursive raycasts can hit a dimension's text sprite or arrowhead.
+ // Always resolve that hit to the one top-level object in drawnObjects.
+function resolveTopLevelCadEntity(hitObject) {
+    let current = hitObject;
+    while (current) {
+        if (drawnObjects.includes(current)) return current;
+        current = current.parent;
+    }
+    return null;
+}
+
+function setCadSelectionHighlight(obj, selected) {
+    if (!obj || !obj.material) return;
+    const materials = Array.isArray(obj.material) ? obj.material : [obj.material];
+    materials.forEach(material => {
+        if (!material || !material.color) return;
+        material.color.setHex(selected ? 0x00ffff : (obj.userData?.originalColor || 0xffffff));
+    });
+}
+
 function clearHover() {
     if (hoverObject && !selectedObjects.includes(hoverObject)) {
-        hoverObject.material.color.setHex(hoverObject.userData.originalColor || 0xffffff);
-        hoverObject = null;
+        setCadSelectionHighlight(hoverObject, false);
     }
+    hoverObject = null;
 }
 
 function clearSelection() {
-    selectedObjects.forEach(obj => {
-        obj.material.color.setHex(obj.userData.originalColor || 0xffffff);
-    });
+    selectedObjects.forEach(obj => setCadSelectionHighlight(obj, false));
     selectedObjects = [];
 }
 
@@ -509,18 +523,6 @@ function onCanvasClick(event) {
     // Obtain the exact drawing coordinate, including OSNAP
     const pt = getDrawPoint();
 
-    // Resolve a raycast hit on a dimension child (text/arrow/extension) to
-    // its owning top-level CAD entity. MOVE/COPY must operate on the complete
-    // dimension, not an individual child object.
-    function resolveTopLevelCadEntity(hitObject) {
-        let current = hitObject;
-        while (current) {
-            if (drawnObjects.includes(current)) return current;
-            current = current.parent;
-        }
-        return hitObject;
-    }
-
     // Multi-Selection Logic in Select Mode
     if (currentTool === 'select') {
         raycaster.setFromCamera(mouse, camera);
@@ -528,22 +530,24 @@ function onCanvasClick(event) {
 
         if (intersects.length > 0) {
             const clickedObj = resolveTopLevelCadEntity(intersects[0].object);
+            if (!clickedObj) return;
 
             if (event.shiftKey) {
-                // Shift + Click to toggle individual items
+                // Shift+Click toggles one complete top-level CAD entity.
                 if (selectedObjects.includes(clickedObj)) {
                     selectedObjects = selectedObjects.filter(o => o !== clickedObj);
-                    clickedObj.material.color.setHex(clickedObj.userData.originalColor || 0xffffff);
+                    setCadSelectionHighlight(clickedObj, false);
                 } else {
                     selectedObjects.push(clickedObj);
-                    clickedObj.material.color.setHex(0x00ffff);
+                    setCadSelectionHighlight(clickedObj, true);
                 }
             } else {
-                // Regular Click selects multiple or replaces selection
-                if (!selectedObjects.includes(clickedObj)) {
+                // Plain click replaces the current selection with exactly one
+                // entity, unless it is already the sole selected entity.
+                if (selectedObjects.length !== 1 || selectedObjects[0] !== clickedObj) {
                     clearSelection();
-                    selectedObjects.push(clickedObj);
-                    clickedObj.material.color.setHex(0x00ffff);
+                    selectedObjects = [clickedObj];
+                    setCadSelectionHighlight(clickedObj, true);
                 }
             }
             setCommandPrompt(`Selected ${selectedObjects.length} object(s). Press DELETE to erase.`);
@@ -1796,6 +1800,17 @@ function deleteSelectedObjects() {
 // ==========================================
 function setTool(toolName, copySources = null) {
 
+    // Before MOVE/COPY, discard any stale child-object selections and keep
+    // unique top-level CAD entities only. This prevents dimension text sprites,
+    // arrowheads, or unrelated child meshes from becoming separate move items.
+    if (toolName === 'move' || toolName === 'copy') {
+        selectedObjects = [...new Set(
+            selectedObjects
+                .map(obj => resolveTopLevelCadEntity(obj))
+                .filter(obj => obj && drawnObjects.includes(obj))
+        )];
+    }
+
     // Cancel an unfinished COPY preview when changing tools
     if (copyPreview && toolName !== 'copy') {
         clearCopyPreview();
@@ -1887,30 +1902,35 @@ function setTool(toolName, copySources = null) {
 // ==========================================
 
 function cloneCadObject(source) {
-    const copy = source.clone();
+    const copy = source.clone(true);
 
-    // Independent geometry
-    if (source.geometry) {
-        copy.geometry = source.geometry.clone();
-    }
+    // Clone every geometry/material in the hierarchy. Dimension entities are
+    // compound objects: the dimension line is the root geometry, while arrow
+    // heads and the text sprite are child objects.
+    const cloneTree = (src, dst) => {
+        if (src.geometry) dst.geometry = src.geometry.clone();
+        if (src.material) {
+            dst.material = Array.isArray(src.material)
+                ? src.material.map(m => m ? m.clone() : m)
+                : src.material.clone();
+        }
 
-    // Independent material, while retaining shared textures
-    if (source.material) {
-        copy.material = Array.isArray(source.material)
-            ? source.material.map(m => m.clone())
-            : source.material.clone();
-    }
+        // Object3D.clone() does NOT copy onBeforeRender. Dimension text uses
+        // this callback for its zoom-aware sizing, so restore it explicitly.
+        if (typeof src.onBeforeRender === 'function') {
+            dst.onBeforeRender = src.onBeforeRender;
+        }
 
-    // Copy CAD metadata
-    copy.userData = JSON.parse(JSON.stringify(source.userData || {}));
+        dst.userData = JSON.parse(JSON.stringify(src.userData || {}));
+        const count = Math.min(src.children.length, dst.children.length);
+        for (let i = 0; i < count; i++) cloneTree(src.children[i], dst.children[i]);
+    };
+    cloneTree(source, copy);
 
-    // Restore the original drawing colour
+    // Restore the original drawing colour on the cloned root.
     if (copy.material && copy.material.color) {
-        copy.material.color.setHex(
-            copy.userData.originalColor || 0xffffff
-        );
+        copy.material.color.setHex(copy.userData.originalColor || 0xffffff);
     }
-
     return copy;
 }
 
@@ -2121,30 +2141,45 @@ function pasteCadObjects() {
 
 function translateCadObjects(objects, dx, dy) {
     objects.forEach(obj => {
-        // Lines, polylines, rectangles and circles
-        if (obj.geometry) {
-            obj.geometry.translate(dx, dy, 0);
-            obj.geometry.computeBoundingSphere();
-        }
+        // A dimension is a compound entity. Its line geometry is on the root,
+        // while arrowheads and text are children. Translate every geometry and
+        // every Sprite position so the complete annotation moves as one unit.
+        const translateTree = node => {
+            if (node.geometry) {
+                node.geometry.translate(dx, dy, 0);
+                node.geometry.computeBoundingSphere();
+                if (node.geometry.computeBoundingBox) node.geometry.computeBoundingBox();
+            }
+            if (node.isSprite) {
+                node.position.x += dx;
+                node.position.y += dy;
+            }
+            node.children.forEach(translateTree);
+        };
+        translateTree(obj);
 
-        // Keep circle centre information updated
+        // Keep CAD metadata synchronized on the top-level entity.
         if (obj.userData && obj.userData.center) {
             obj.userData.center.x += dx;
             obj.userData.center.y += dy;
         }
-
-        // Keep polyline point information updated
         if (obj.userData && Array.isArray(obj.userData.points)) {
             obj.userData.points.forEach(point => {
                 point.x += dx;
                 point.y += dy;
             });
         }
-
-        // Text sprites
-        if (obj.isSprite) {
-            obj.position.x += dx;
-            obj.position.y += dy;
+        if (obj.userData && Array.isArray(obj.userData.p1)) {
+            obj.userData.p1[0] += dx;
+            obj.userData.p1[1] += dy;
+        }
+        if (obj.userData && Array.isArray(obj.userData.p2)) {
+            obj.userData.p2[0] += dx;
+            obj.userData.p2[1] += dy;
+        }
+        if (obj.userData && Array.isArray(obj.userData.location)) {
+            obj.userData.location[0] += dx;
+            obj.userData.location[1] += dy;
         }
     });
 }

@@ -274,8 +274,14 @@ function onCmdKeyDown(e) {
         processCommandText(text);
     } else if (k === 'Escape') {
         e.preventDefault();
-        if (cmdInputEl.value) { cmdInputEl.value = ''; updateSuggestions(); }
-        else cancelCommand();
+        e.stopPropagation();
+        // ESC always cancels the active CAD operation and clears every
+        // selected entity, even when command text is currently present.
+        cmdInputEl.value = '';
+        suggestions = [];
+        suggestIdx = -1;
+        renderCmdOverlay();
+        cancelCommand();
     } else if (k === 'Tab') {
         e.preventDefault();
         if (suggestions.length) {

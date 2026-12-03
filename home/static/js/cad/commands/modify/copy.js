@@ -15,26 +15,45 @@
 
     function cloneCadObject(source) {
         const copy = source.clone(true);
-        copy.traverse(child => {
-            if (child.geometry) child.geometry = child.geometry.clone();
-            if (child.material) {
+
+        // Object3D.clone(true) copies the hierarchy but does not copy render
+        // callbacks. Dimension text uses onBeforeRender for zoom-aware sizing;
+        // without restoring it, the text can vanish/become incorrectly scaled
+        // in MOVE/COPY preview clones until the drawing is reloaded.
+        const cloneTree = (src, dst) => {
+            if (src.geometry) dst.geometry = src.geometry.clone();
+
+            if (src.material) {
                 const cloneMaterial = material => {
+                    if (!material) return material;
                     const cloned = material.clone();
-                    // PDF text Sprites use CanvasTexture. Give each copied
-                    // text object its own texture so editing/disposal of the
-                    // copy cannot alter the source text's glyph image.
-                    if (material.map && child.isSprite) {
+                    // Each copied Sprite gets an independent texture.
+                    if (material.map && dst.isSprite) {
                         cloned.map = material.map.clone();
                         cloned.map.needsUpdate = true;
                     }
                     return cloned;
                 };
-                child.material = Array.isArray(child.material)
-                    ? child.material.map(cloneMaterial)
-                    : cloneMaterial(child.material);
+                dst.material = Array.isArray(src.material)
+                    ? src.material.map(cloneMaterial)
+                    : cloneMaterial(src.material);
             }
-        });
-        copy.userData = JSON.parse(JSON.stringify(source.userData || {}));
+
+            if (typeof src.onBeforeRender === 'function') {
+                dst.onBeforeRender = src.onBeforeRender;
+            }
+            if (typeof src.onAfterRender === 'function') {
+                dst.onAfterRender = src.onAfterRender;
+            }
+
+            dst.userData = JSON.parse(JSON.stringify(src.userData || {}));
+            const childCount = Math.min(src.children.length, dst.children.length);
+            for (let i = 0; i < childCount; i++) {
+                cloneTree(src.children[i], dst.children[i]);
+            }
+        };
+
+        cloneTree(source, copy);
         if (copy.material && copy.material.color) {
             copy.material.color.setHex(copy.userData.originalColor || 0xffffff);
         }

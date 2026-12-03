@@ -21,6 +21,7 @@
     const cellEntities = new Map();            // cell key -> Map(CAD object -> geometry contribution)
     const cellMeshes = new Map();              // cell key -> THREE.LineSegments
     const pendingEntities = new Set();
+    const pendingCellRebuilds = new Set();
     let batchGroup = null;
     let batchDepth = 0;
     let rebuildQueued = false;
@@ -206,7 +207,7 @@
         sphere.radius = Math.sqrt(radiusSq);
     }
 
-    function refreshEntityNow(object) {
+    function refreshEntityNow(object, deferredCells) {
         if (!records.has(object)) return null;
         const record = records.get(object);
         const oldKeys = entityCells.get(object) || new Set();
@@ -264,7 +265,8 @@
             affected.add(key);
             lastSegmentCount += part.count;
         });
-        affected.forEach(rebuildCell);
+        if (deferredCells) affected.forEach(key => deferredCells.add(key));
+        else affected.forEach(rebuildCell);
         return { cells: affected.size, mode: 'cell-rebuild' };
     }
 
@@ -277,28 +279,57 @@
             rebuild();
             return;
         }
+
         const started = global.performance && global.performance.now
             ? global.performance.now() : Date.now();
-        const objects = Array.from(pendingEntities);
-        pendingEntities.clear();
-        let updatedCells = 0, subrangeCount = 0, cellRebuildCount = 0;
+        const MAX_ENTITIES_PER_FRAME = 120;
+        const MAX_CELLS_PER_FRAME = 60;
+        const objects = [];
+        const iterator = pendingEntities.values();
+        while (objects.length < MAX_ENTITIES_PER_FRAME) {
+            const next = iterator.next();
+            if (next.done) break;
+            objects.push(next.value);
+        }
+        objects.forEach(object => pendingEntities.delete(object));
+
+        const affectedCells = pendingCellRebuilds;
+        let subrangeCount = 0, cellRebuildCount = 0;
         objects.forEach(object => {
-            const result = refreshEntityNow(object);
+            const result = refreshEntityNow(object, affectedCells);
             if (!result) return;
-            updatedCells += result.cells || 0;
             if (result.mode === 'subrange') subrangeCount++;
             else if (result.mode === 'cell-rebuild') cellRebuildCount++;
         });
+
+        let rebuiltCells = 0;
+        const cellIterator = affectedCells.values();
+        while (rebuiltCells < MAX_CELLS_PER_FRAME) {
+            const next = cellIterator.next();
+            if (next.done) break;
+            const key = next.value;
+            affectedCells.delete(key);
+            rebuildCell(key);
+            rebuiltCells++;
+        }
+
         incrementalFlushCount++;
         lastUpdatedEntityCount = objects.length;
-        lastUpdatedCellCount = updatedCells;
+        lastUpdatedCellCount = rebuiltCells;
         lastSubrangeEntityCount = subrangeCount;
         lastCellRebuildEntityCount = cellRebuildCount;
-        lastUpdateMode = cellRebuildCount ? 'incremental-cell-rebuild' :
-            (subrangeCount ? 'incremental-subrange' : 'incremental-noop');
+        lastUpdateMode = pendingEntities.size || affectedCells.size
+            ? 'incremental-progressive'
+            : (cellRebuildCount ? 'incremental-cell-rebuild' :
+                (subrangeCount ? 'incremental-subrange' : 'incremental-noop'));
         lastRebuildMs = ((global.performance && global.performance.now)
             ? global.performance.now() : Date.now()) - started;
         lastBatchCount = cellMeshes.size;
+
+        if (pendingEntities.size || affectedCells.size) {
+            rebuildQueued = true;
+            global.requestAnimationFrame(flushIncremental);
+        }
     }
 
     function scheduleIncremental(object) {
@@ -310,22 +341,27 @@
     }
 
     function scheduleRebuild(delay) {
-        fullRebuildQueued = true;
-        if (batchDepth) return;
+        // A layer/visibility change invalidates all PDF contributions, but a
+        // synchronous full rebuild can freeze the browser on very large plans.
+        // Queue the affected entities and let the bounded incremental flusher
+        // refresh them over multiple animation frames instead.
+        records.forEach(function (_, object) {
+            pendingEntities.add(object);
+        });
+        if (batchDepth || rebuildQueued) return;
+        const queueFlush = function () {
+            rebuildTimer = 0;
+            if (!rebuildQueued && (pendingEntities.size || pendingCellRebuilds.size)) {
+                rebuildQueued = true;
+                global.requestAnimationFrame(flushIncremental);
+            }
+        };
         if (delay > 0) {
             if (rebuildTimer) global.clearTimeout(rebuildTimer);
-            rebuildTimer = global.setTimeout(function () {
-                rebuildTimer = 0;
-                if (!rebuildQueued) {
-                    rebuildQueued = true;
-                    global.requestAnimationFrame(flushIncremental);
-                }
-            }, delay);
-            return;
+            rebuildTimer = global.setTimeout(queueFlush, delay);
+        } else {
+            queueFlush();
         }
-        if (rebuildQueued) return;
-        rebuildQueued = true;
-        global.requestAnimationFrame(flushIncremental);
     }
 
     function clearAllBatches() {
@@ -333,6 +369,7 @@
         cellMeshes.clear();
         cellEntities.clear();
         entityCells.clear();
+        pendingCellRebuilds.clear();
         lastSegmentCount = 0;
         lastBatchCount = 0;
     }
@@ -363,8 +400,12 @@
         const scene = getScene();
         if (scene && object.parent === scene) scene.remove(object);
         if (affected.size) {
-            affected.forEach(rebuildCell);
+            affected.forEach(key => pendingCellRebuilds.add(key));
             lastRebuildMs = 0;
+            if (!batchDepth && !rebuildQueued) {
+                rebuildQueued = true;
+                global.requestAnimationFrame(flushIncremental);
+            }
         }
         return true;
     }
@@ -372,7 +413,10 @@
     function beginImport() { batchDepth++; }
     function endImport() {
         batchDepth = Math.max(0, batchDepth - 1);
-        if (!batchDepth) rebuild();
+        if (!batchDepth && (pendingEntities.size || pendingCellRebuilds.size) && !rebuildQueued) {
+            rebuildQueued = true;
+            global.requestAnimationFrame(flushIncremental);
+        }
     }
 
     function rebuild() {
@@ -461,7 +505,9 @@
             lastUpdatedEntityCount,
             lastUpdatedCellCount,
             incrementalFlushCount,
-            fullRebuildCount
+            fullRebuildCount,
+            pendingEntityCount: pendingEntities.size,
+            pendingCellCount: pendingCellRebuilds.size
         };
     }
 

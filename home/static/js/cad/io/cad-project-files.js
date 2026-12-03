@@ -641,151 +641,179 @@
         if (canvas) canvas.style.cursor = 'crosshair';
     }
 
-    function loadProjectData(data) {
+    function yieldToBrowser() {
+        return new Promise(function (resolve) {
+            if (typeof global.requestAnimationFrame === 'function') {
+                global.requestAnimationFrame(function () { resolve(); });
+            } else {
+                global.setTimeout(resolve, 0);
+            }
+        });
+    }
+
+    async function loadProjectData(data) {
         validateProject(data);
         currentProjectId = data.project && data.project.id
             ? String(data.project.id)
             : createProjectId();
         isRestoringProject = true;
 
-        try {
         const context = getContext();
+        const entities = data.drawing.entities || [];
+        const totalEntities = entities.length;
+        const RESTORE_BATCH_SIZE = 120;
+        const gpuRenderer = global.SafarEdgePdfGpuRenderer;
+        const canBatchGpu = !!(gpuRenderer &&
+            typeof gpuRenderer.beginImport === 'function' &&
+            typeof gpuRenderer.endImport === 'function');
+        let gpuBatchStarted = false;
 
-        if (
-            !global.CAD.Dimension ||
-            typeof global.CAD.Dimension.setSettings !== 'function'
-        ) {
-            throw new Error(
-                'Dimension settings restore method is missing. ' +
-                'Please complete Step 2 first.'
-            );
-        }
-
-        if (
-            typeof context.resetHistory !== 'function' ||
-            typeof context.setDrawingSettings !== 'function'
-        ) {
-            throw new Error(
-                'CAD project support methods are missing. ' +
-                'Please check Step 1 in cad-core.js.'
-            );
-        }
-
-        // Parse all entities before removing the current drawing.
-        const loader = new global.THREE.ObjectLoader();
-
-        const restoredObjects = data.drawing.entities.map(function (json) {
-            // Work on a detached JSON copy so opening an older project never
-            // mutates the parsed source data or the recovery snapshot.
-            const entityJSON = cloneJSON(json);
-            // Backward compatible: older .est files keep images inside each
-            // entity; newer files hold deduplicated images in drawing.sharedImages.
-            if (!Array.isArray(entityJSON.images) || !entityJSON.images.length) {
-                const sharedImageMap = new Map(
-                    (data.drawing.sharedImages || []).map(function (image) {
-                        return [image.uuid, image];
-                    })
+        try {
+            if (!global.CAD.Dimension ||
+                typeof global.CAD.Dimension.setSettings !== 'function') {
+                throw new Error(
+                    'Dimension settings restore method is missing. Please check the CAD dimension engine.'
                 );
-                const requiredImageIds = new Set(
-                    (entityJSON.textures || []).map(function (texture) { return texture.image; }).filter(Boolean)
-                );
-                entityJSON.images = Array.from(requiredImageIds)
-                    .map(function (id) { return sharedImageMap.get(id); })
-                    .filter(Boolean);
             }
-            removeSerializedEdgeHelpers(entityJSON);
-            migrateLegacyExtrusionGeometries(entityJSON);
-            return loader.parse(entityJSON);
-        });
+            if (typeof context.resetHistory !== 'function' ||
+                typeof context.setDrawingSettings !== 'function') {
+                throw new Error(
+                    'CAD project support methods are missing. Please check cad-core.js.'
+                );
+            }
 
-        // Restore project-specific settings.
-        global.CAD.Dimension.setSettings(
-            data.drawing.dimensionSettings
-        );
-
-        context.setDrawingSettings(
-            data.drawing.units,
-            data.drawing.precision
-        );
-
-        // Restore drawing limits.
-        // Older .est projects without this property retain the default settings.
-        if (data.drawing.limits) {
-            context.setDrawingLimits(data.drawing.limits);
-        } else {
-            context.setDrawingLimits({
-                active: false,
-                minX: 0,
-                minY: 0,
-                maxX: 420,
-                maxY: 297
+            // Restore project-specific settings before entities are attached.
+            global.CAD.Dimension.setSettings(data.drawing.dimensionSettings);
+            context.setDrawingSettings(data.drawing.units, data.drawing.precision);
+            context.setDrawingLimits(data.drawing.limits || {
+                active: false, minX: 0, minY: 0, maxX: 420, maxY: 297
             });
-        }
-        
-        // Remove the current drawing and release its resources.
-        context.clearSelection();
 
-        context.getObjects().forEach(function (object) {
-            context.removeEntity(object);
-            disposeObject(object);
-        });
+            // Build the shared image lookup once. The previous implementation
+            // rebuilt this Map for every entity, which is costly on large files.
+            const sharedImageMap = new Map(
+                (data.drawing.sharedImages || []).map(function (image) {
+                    return [image.uuid, image];
+                })
+            );
 
-        // Add restored entities without creating Undo history entries.
-        restoredObjects.forEach(function (object) {
-            context.addEntity(object, false);
-        });
+            if (canBatchGpu) {
+                gpuRenderer.beginImport();
+                gpuBatchStarted = true;
+            }
 
-        // Regenerate saved dimensions only after they have been attached to the
-        // drawing. This applies the current dimension-engine rendering rules to
-        // existing objects without changing their saved measurement definitions.
-        if (global.CAD.Dimension &&
-            typeof global.CAD.Dimension.refreshEntity === 'function') {
-            restoredObjects.forEach(function (object) {
-                if (
-                    object &&
-                    object.userData &&
-                    object.userData.type === 'dimension' &&
-                    object.userData.dimensionData
-                ) {
-                    try {
-                        global.CAD.Dimension.refreshEntity(object, false);
-                    } catch (error) {
-                        // One malformed/legacy dimension must not abort recovery
-                        // of the rest of the drawing.
-                        console.warn('SAFAR EDGE: Could not refresh one saved dimension:', error);
-                    }
+            // Clear selection and remove the old drawing in bounded batches.
+            context.clearSelection();
+            const oldObjects = context.getObjects().slice();
+            for (let offset = 0; offset < oldObjects.length; offset += RESTORE_BATCH_SIZE) {
+                const end = Math.min(offset + RESTORE_BATCH_SIZE, oldObjects.length);
+                for (let i = offset; i < end; i++) {
+                    const object = oldObjects[i];
+                    context.removeEntity(object);
+                    disposeObject(object);
                 }
-            });
-        }
+                if (end < oldObjects.length) {
+                    if (typeof global.setCommandPrompt === 'function') {
+                        global.setCommandPrompt(
+                            'Opening project… clearing previous drawing ' +
+                            end.toLocaleString() + ' / ' + oldObjects.length.toLocaleString()
+                        );
+                    }
+                    await yieldToBrowser();
+                }
+            }
 
-        global.CAD.Dimension.applyLayerStates();
+            const loader = new global.THREE.ObjectLoader();
+            let restoredCount = 0;
+            let dimensionCount = 0;
 
-        // Restore the saved viewport and its 2D / 3D navigation mode.
-        restoreCamera(data.drawing.camera);
-        if (global.SafarEdge3D && typeof global.SafarEdge3D.restoreNavigationState === 'function') {
-            global.SafarEdge3D.restoreNavigationState(data.drawing.navigation3D || null);
-        }
-        if (global.SafarEdge3D && typeof global.SafarEdge3D.restoreMode === 'function') {
-            global.SafarEdge3D.restoreMode(data.drawing.viewMode || '2D');
-        }
+            // Parse and attach in bounded batches. This avoids building a second
+            // 97k-object array before adding anything to the scene, and yields to
+            // the browser so input, painting and cancellation remain responsive.
+            for (let offset = 0; offset < totalEntities; offset += RESTORE_BATCH_SIZE) {
+                const end = Math.min(offset + RESTORE_BATCH_SIZE, totalEntities);
+                for (let i = offset; i < end; i++) {
+                    const entityJSON = cloneJSON(entities[i]);
 
-        // Opening a project starts with a clean Undo/Redo history.
-        context.resetHistory();
-        context.setToolName('select');
-        restoreCadCrosshairCursor();
+                    if (!Array.isArray(entityJSON.images) || !entityJSON.images.length) {
+                        const requiredImageIds = new Set(
+                            (entityJSON.textures || [])
+                                .map(function (texture) { return texture.image; })
+                                .filter(Boolean)
+                        );
+                        entityJSON.images = Array.from(requiredImageIds)
+                            .map(function (id) { return sharedImageMap.get(id); })
+                            .filter(Boolean);
+                    }
 
-        // Restore the complete Spreadsheet workbook.
-        restoreSpreadsheet(data.spreadsheet.sheets);
+                    removeSerializedEdgeHelpers(entityJSON);
+                    migrateLegacyExtrusionGeometries(entityJSON);
 
-        // Restore the CAD / Spreadsheet split layout saved in this .est file.
-        if (global.SafarEdgeSplitView &&
-            typeof global.SafarEdgeSplitView.restoreProjectSettings === 'function') {
-            global.SafarEdgeSplitView.restoreProjectSettings(data.project.workspace);
-        }
+                    const object = loader.parse(entityJSON);
+                    context.addEntity(object, false);
 
-        isDirty = false;
-        lastAutoSavedVersion = dirtyVersion;
+                    if (object && object.userData &&
+                        object.userData.type === 'dimension' &&
+                        object.userData.dimensionData &&
+                        global.CAD.Dimension &&
+                        typeof global.CAD.Dimension.refreshEntity === 'function') {
+                        try {
+                            global.CAD.Dimension.refreshEntity(object, false);
+                            dimensionCount++;
+                        } catch (error) {
+                            console.warn(
+                                'SAFAR EDGE: Could not refresh one saved dimension:',
+                                error
+                            );
+                        }
+                    }
+                    restoredCount++;
+                }
+
+                if (typeof global.setCommandPrompt === 'function') {
+                    global.setCommandPrompt(
+                        'Restoring project… ' + restoredCount.toLocaleString() +
+                        ' / ' + totalEntities.toLocaleString() + ' entities'
+                    );
+                }
+                if (end < totalEntities) await yieldToBrowser();
+            }
+
+            global.CAD.Dimension.applyLayerStates();
+
+            // Restore viewport only after the complete entity set is attached.
+            restoreCamera(data.drawing.camera);
+            if (global.SafarEdge3D &&
+                typeof global.SafarEdge3D.restoreNavigationState === 'function') {
+                global.SafarEdge3D.restoreNavigationState(data.drawing.navigation3D || null);
+            }
+            if (global.SafarEdge3D &&
+                typeof global.SafarEdge3D.restoreMode === 'function') {
+                global.SafarEdge3D.restoreMode(data.drawing.viewMode || '2D');
+            }
+
+            context.resetHistory();
+            context.setToolName('select');
+            restoreCadCrosshairCursor();
+            restoreSpreadsheet(data.spreadsheet.sheets);
+
+            if (global.SafarEdgeSplitView &&
+                typeof global.SafarEdgeSplitView.restoreProjectSettings === 'function') {
+                global.SafarEdgeSplitView.restoreProjectSettings(data.project.workspace);
+            }
+
+            isDirty = false;
+            lastAutoSavedVersion = dirtyVersion;
+            if (typeof global.setCommandPrompt === 'function') {
+                global.setCommandPrompt(
+                    'Project restored: ' + restoredCount.toLocaleString() +
+                    ' entities, ' + dimensionCount.toLocaleString() + ' dimensions refreshed.'
+                );
+            }
         } finally {
+            if (gpuBatchStarted) {
+                gpuRenderer.endImport();
+            }
             isRestoringProject = false;
         }
     }
@@ -1005,7 +1033,7 @@
     async function openProjectFile(file, handle = null) {
         const data = await readProjectFile(file);
 
-        loadProjectData(data);
+        await loadProjectData(data);
 
         currentFileHandle = handle;
         currentFileName = file.name || handle?.name || 'Untitled.est';
@@ -1551,7 +1579,7 @@
             }
 
             isRestoringProject = true;
-            try { loadProjectData(snapshot.data); }
+            try { await loadProjectData(snapshot.data); }
             finally { isRestoringProject = false; }
 
             // The latest viewport may be newer than the last drawing AutoSave.
