@@ -12,6 +12,9 @@
     let basePoint = null;
     let previewObjects = [];
     let previewDelta = { x: 0, y: 0, z: 0 };
+    let pendingCutObjects = [];
+    let pendingCutVisualState = [];
+    let pendingCutPaste = false;
 
     function cloneCadObject(source) {
         const copy = source.clone(true);
@@ -60,6 +63,79 @@
         return copy;
     }
 
+    function visitObjectMaterials(object, callback) {
+        if (!object) return;
+        const materials = Array.isArray(object.material)
+            ? object.material
+            : (object.material ? [object.material] : []);
+        materials.forEach(material => callback(material, object));
+        (object.children || []).forEach(child => visitObjectMaterials(child, callback));
+    }
+
+    function fadePendingCutObjects(objects) {
+        restorePendingCutAppearance();
+        pendingCutObjects = (objects || []).slice();
+        pendingCutVisualState = [];
+        const seenMaterials = new Set();
+
+        pendingCutObjects.forEach(object => {
+            visitObjectMaterials(object, (material, owner) => {
+                if (!material || seenMaterials.has(material)) return;
+                seenMaterials.add(material);
+                pendingCutVisualState.push({
+                    material,
+                    opacity: material.opacity,
+                    transparent: material.transparent,
+                    depthWrite: material.depthWrite,
+                    needsUpdate: material.needsUpdate,
+                    color: material.color && material.color.isColor ? material.color.clone() : null
+                });
+                if (material.color && material.color.isColor) {
+                    material.color.lerp(new THREE.Color(0x888888), 0.68);
+                }
+                material.transparent = true;
+                const sourceOpacity = Number.isFinite(material.opacity) ? material.opacity : 1;
+                material.opacity = sourceOpacity * 0.28;
+                material.depthWrite = false;
+                material.needsUpdate = true;
+            });
+        });
+        const pdfRenderer = window.SafarEdgePdfGpuRenderer;
+        if (pdfRenderer && typeof pdfRenderer.markDirty === 'function') {
+            pdfRenderer.markDirty(pendingCutObjects);
+        }
+    }
+
+    function restorePendingCutAppearance() {
+        pendingCutVisualState.forEach(state => {
+            if (!state.material) return;
+            state.material.opacity = state.opacity;
+            state.material.transparent = state.transparent;
+            state.material.depthWrite = state.depthWrite;
+            if (state.color && state.material.color) state.material.color.copy(state.color);
+            state.material.needsUpdate = true;
+        });
+        pendingCutVisualState = [];
+        const pdfRenderer = window.SafarEdgePdfGpuRenderer;
+        if (pdfRenderer && typeof pdfRenderer.markDirty === 'function' && pendingCutObjects.length) {
+            pdfRenderer.markDirty(pendingCutObjects);
+        }
+    }
+
+    function clearPendingCutState(restoreAppearance) {
+        if (restoreAppearance) restorePendingCutAppearance();
+        pendingCutObjects = [];
+        pendingCutPaste = false;
+    }
+
+    function cancelPendingCut() {
+        if (!pendingCutObjects.length) return false;
+        clearPendingCutState(true);
+        if (typeof updateSelectionGrips === 'function') updateSelectionGrips();
+        notify('CUT cancelled. Original source objects restored.');
+        return true;
+    }
+
     function clearPreview(context) {
         Utils.disposePreview(context, previewObjects);
         previewObjects = [];
@@ -68,6 +144,7 @@
 
     function reset(context) {
         clearPreview(context);
+        if (pendingCutPaste) clearPendingCutState(true);
         sourceObjects = [];
         basePoint = null;
         window.SafarEdgeCommandGripObjects = null;
@@ -110,8 +187,11 @@
             return false;
         }
 
-        // Always paste from immutable clipboard snapshots. Never derive paste
-        // sources from the current selection, which may have changed since COPY/CUT.
+        // A CUT remains in the drawing as a faded ghost until the user commits
+        // the destination with a click. The paste preview always uses the
+        // immutable, full-opacity clipboard snapshots.
+        const isCutPaste = pendingCutObjects.length > 0;
+        pendingCutPaste = isCutPaste;
         const pasteSources = cadClipboard.map(cloneCadObject);
         const insertionBase = cadClipboardBasePoint
             ? cadClipboardBasePoint.clone()
@@ -119,7 +199,9 @@
 
         setTool('copy', {
             sources: pasteSources,
-            basePoint: insertionBase
+            basePoint: insertionBase,
+            isCutPaste,
+            cutSources: isCutPaste ? pendingCutObjects.slice() : []
         });
         return true;
     }
@@ -130,8 +212,6 @@
         const liveSet = new Set(liveObjects);
         const selectedSnapshot = context.getSelectedObjects();
 
-        // Resolve any selected child mesh/sprite back to its owning top-level
-        // CAD entity. Keep only exact live entities; ignore stale references.
         const exactSelection = [];
         selectedSnapshot.forEach(item => {
             let entity = item;
@@ -146,8 +226,6 @@
             return false;
         }
 
-        // Build the complete clipboard snapshot before removing anything. If
-        // cloning/bounds calculation fails, the drawing remains untouched.
         let snapshots;
         let bounds;
         try {
@@ -165,56 +243,50 @@
             return false;
         }
 
-        let minX = Infinity;
-        let minY = Infinity;
-        let maxX = -Infinity;
-        let maxY = -Infinity;
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
         bounds.forEach(b => {
             minX = Math.min(minX, b.minX);
             minY = Math.min(minY, b.minY);
             maxX = Math.max(maxX, b.maxX);
             maxY = Math.max(maxY, b.maxY);
         });
-        const clipboardBase = new THREE.Vector3(
+
+        // Replace any earlier pending CUT safely: its source objects return
+        // to their original appearance before the new selection is ghosted.
+        clearPendingCutState(true);
+        cadClipboard = snapshots;
+        cadClipboardBasePoint = new THREE.Vector3(
             (minX + maxX) / 2,
             (minY + maxY) / 2,
             0
         );
 
-        // Restore selection colours before removal, then remove precisely the
-        // captured live references in one batch. Undo restores these same refs.
-        exactSelection.forEach(object => {
-            if (object.material && object.material.color) {
-                object.material.color.setHex(object.userData?.originalColor || 0xffffff);
-            }
-        });
+        fadePendingCutObjects(exactSelection);
+        pendingCutPaste = true;
 
-        const removedCount = context.removeEntities(exactSelection);
-        if (removedCount !== exactSelection.length) {
-            notify('CUT could not remove the complete selection; clipboard was not changed.');
-            return false;
-        }
-
-        cadClipboard = snapshots;
-        cadClipboardBasePoint = clipboardBase;
-        undoStack.push({ type: 'delete', objs: exactSelection.slice() });
-        redoStack = [];
-        hoverObject = null;
+        // Keep the ghost entities in the drawing and remove them from active
+        // selection so they cannot be mistaken for newly selected paste data.
+        const cutSet = new Set(exactSelection);
+        selectedObjects = (selectedObjects || []).filter(object => !cutSet.has(object));
+        if (cutSet.has(hoverObject)) hoverObject = null;
         window.SafarEdgeCommandGripObjects = null;
         if (typeof updateSelectionGrips === 'function') updateSelectionGrips();
 
-        notify(`Cut ${exactSelection.length} object(s). Paste to place them; Ctrl+Z to undo CUT.`);
+        notify(`Cut ${exactSelection.length} object(s). Source objects are faded; press Ctrl+V and click a destination to complete CUT. Press ESC to cancel and restore them.`);
         return true;
     }
 
     global.cloneCadObject = cloneCadObject;
     global.copySelectedObjects = copySelectedObjects;
     global.cutSelectedObjects = cutSelectedObjects;
+    global.cancelPendingCut = cancelPendingCut;
     global.pasteCadObjects = pasteCadObjects;
     global.SafarEdgeClipboard = {
         getState() {
             return {
                 count: Array.isArray(cadClipboard) ? cadClipboard.length : 0,
+                pendingCutCount: pendingCutObjects.length,
+                pendingCutPaste,
                 hasBasePoint: !!cadClipboardBasePoint,
                 entityTypes: (cadClipboard || []).map(object => object?.userData?.type || object?.type || 'unknown')
             };
@@ -223,6 +295,9 @@
 
     CAD.registerTool('copy', {
         onStart(context, options) {
+            if (pendingCutObjects.length && !(options && options.isCutPaste)) {
+                clearPendingCutState(true);
+            }
             sourceObjects = options && Array.isArray(options.sources)
                 ? options.sources
                 : context.getSelectedObjects();
@@ -242,6 +317,10 @@
 
             if (options && options.basePoint) {
                 basePoint = options.basePoint.clone();
+                pendingCutPaste = !!options.isCutPaste;
+                if (pendingCutPaste && Array.isArray(options.cutSources)) {
+                    pendingCutObjects = options.cutSources.slice();
+                }
                 previewObjects = Utils.cloneForPreview(context, sourceObjects);
                 context.updateState({ isDrawing: true, basePoint });
                 context.setPrompt('PASTECLIP — Move cursor to insertion point and click:');
@@ -281,12 +360,46 @@
                 return copy;
             });
 
-            undoStack.push({ type: 'add', objs: copies });
-            redoStack = [];
+            if (pendingCutPaste && pendingCutObjects.length) {
+                const originals = pendingCutObjects.filter(object =>
+                    context.getObjects().includes(object)
+                );
 
-            context.notify(
-                `COPY — ${copies.length} object(s) placed. Pick next destination or press ENTER.`
-            );
+                // Restore original material settings before removing the
+                // faded source objects. The operation is recorded as one
+                // Replace transaction, so one Undo restores the source and
+                // removes the pasted destination; Redo reapplies the move.
+                restorePendingCutAppearance();
+                if (typeof removeEntities === 'function') {
+                    removeEntities(originals);
+                } else if (typeof context.removeEntities === 'function') {
+                    context.removeEntities(originals);
+                } else {
+                    originals.forEach(object => context.removeEntity(object));
+                }
+
+                undoStack.push({
+                    type: 'replace',
+                    beforeObjects: originals,
+                    afterObjects: copies
+                });
+                redoStack = [];
+                pendingCutObjects = [];
+                pendingCutPaste = false;
+                pendingCutVisualState = [];
+                context.notify(`CUT — ${copies.length} object(s) placed. Source objects removed after destination click.`);
+                // CUT is a single move transaction, unlike repeated COPY.
+                // Finish immediately after the destination click to prevent
+                // accidental additional placements from the same cut buffer.
+                context.finishCurrentTool();
+                return;
+            } else {
+                undoStack.push({ type: 'add', objs: copies });
+                redoStack = [];
+                context.notify(
+                    `COPY — ${copies.length} object(s) placed. Pick next destination or press ENTER.`
+                );
+            }
 
             previewObjects = Utils.cloneForPreview(context, sourceObjects);
             context.translateObjects(previewObjects, dx, dy, dz);

@@ -402,6 +402,10 @@ function addSelectedObject(obj) {
     if (!obj || selectedObjects.includes(obj)) return false;
     selectedObjects.push(obj);
     setCadObjectSelectedState(obj, true);
+
+    // Grip visibility is derived from the live selection count. A group
+    // selection hides grips; returning to one selected entity in SELECT mode
+    // may show that entity's grips again.
     if (window.SafarEdgeRefreshSidePanel) window.SafarEdgeRefreshSidePanel();
     return true;
 }
@@ -475,9 +479,10 @@ function onCanvasClick(event) {
     }
 
     // CAD selection semantics:
-    // - Plain click selects exactly one complete top-level entity.
-    // - Shift+click adds/removes complete entities intentionally.
-    // - Window/crossing selection remains the way to select a group.
+    // - Plain click on an unselected entity ADDS it to the current selection.
+    // - Plain click on an already-selected entity leaves the group unchanged.
+    // - Shift+click removes only an entity that is already in the selection.
+    // - Window/crossing selection adds by default; Shift+window removes hits.
     // - Plain click on empty canvas clears the current selection.
     if (currentTool === 'select') {
         const intersects = getCadIntersectionsAtPointer();
@@ -489,27 +494,36 @@ function onCanvasClick(event) {
             }
             if (!clickedObj) return;
 
+            let selectionChanged = false;
             if (event.shiftKey) {
+                // Shift is intentionally subtractive only. It never adds a
+                // previously unselected object to the group.
                 if (selectedObjects.includes(clickedObj)) {
-                    removeSelectedObject(clickedObj);
-                } else {
-                    addSelectedObject(clickedObj);
+                    selectionChanged = removeSelectedObject(clickedObj);
                 }
-            } else if (selectedObjects.length !== 1 || selectedObjects[0] !== clickedObj) {
-                clearSelection();
-                addSelectedObject(clickedObj);
+            } else if (!selectedObjects.includes(clickedObj)) {
+                selectionChanged = addSelectedObject(clickedObj);
+            } else {
+                // Clicking an already-selected object is a fresh selection
+                // gesture after a command/ESC, so recalculate grip eligibility.
+                selectionChanged = true;
             }
 
+            if (selectionChanged && typeof allowSelectionGripsForFreshSelection === 'function') {
+                allowSelectionGripsForFreshSelection();
+            }
             if (typeof updateSelectionGrips === 'function') updateSelectionGrips();
-            setCommandPrompt(`Selected ${selectedObjects.length} object(s). Shift+click or window-select to create a group.`);
+            setCommandPrompt(
+                `Selected ${selectedObjects.length} object(s). Click adds; Shift+click removes.`
+            );
             return;
         }
 
         if (!event.shiftKey) {
             clearSelection();
-            setCommandPrompt('Command: Ready. Select an object or drag a selection window.');
+            setCommandPrompt('Command: Ready. Click to add objects or drag a selection window.');
         } else {
-            setCommandPrompt(`Selected ${selectedObjects.length} object(s).`);
+            setCommandPrompt(`Selected ${selectedObjects.length} object(s). Shift removes objects.`);
         }
     }
 
@@ -796,14 +810,9 @@ function applyBoxSelection(r, crossing, removeMode) {
         if (cadEntityMatchesSelectionRect(obj, r, crossing, canvasRect)) hits.push(obj);
     }
 
-    // An ordinary window/crossing selection replaces the previous selection.
-    // This prevents stale entities from remaining selected when the user
-    // creates a new group. Shift + window remains an intentional subtractive
-    // selection operation.
-    if (!removeMode) {
-        clearSelection();
-    }
-
+    // Window/crossing selection is additive by default. Shift+window is
+    // subtractive and removes every currently selected entity touched by the
+    // selection rectangle. This supports building groups without modifier keys.
     // Batch selection changes. Calling addSelectedObject/removeSelectedObject
     // for every hit refreshes the properties side panel each time and makes a
     // large PDF window selection needlessly expensive (often thousands of
@@ -839,8 +848,11 @@ function applyBoxSelection(r, crossing, removeMode) {
     if (changed && window.SafarEdgeRefreshSidePanel) {
         window.SafarEdgeRefreshSidePanel();
     }
+    if (hits.length && typeof allowSelectionGripsForFreshSelection === 'function') {
+        allowSelectionGripsForFreshSelection();
+    }
     if (typeof updateSelectionGrips === 'function') updateSelectionGrips();
-    setCommandPrompt(`${crossing ? 'Crossing' : 'Window'}: ${selectedObjects.length} object(s) selected. ${removeMode ? 'Shift removed touched objects' : 'Multiple objects and text selected; hold Shift to deselect by box'}.`);
+    setCommandPrompt(`${crossing ? 'Crossing' : 'Window'}: ${selectedObjects.length} object(s) selected. ${removeMode ? 'Shift removed touched objects' : 'Selection added; hold Shift to remove by box'}.`);
 }
 
 // Reusable scratch objects: this routine is called once per entity during a

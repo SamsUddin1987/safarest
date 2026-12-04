@@ -40,6 +40,25 @@ let activeBufferObj = null;
 let drawnObjects = [];         // Holds all active scene entities
 let selectedObjects = [];      // Currently selected items
 let selectionGripGroup = null; // AutoCAD-style grips for selected entities
+// After a command/ESC, keep grips hidden until the user makes a fresh
+// selection action. This avoids grips reappearing merely because the command
+// returned to SELECT while an old selection is still present.
+let selectionGripFreshSelectionRequired = false;
+let selectionGripsSuppressed = false; // compatibility diagnostic
+
+function suppressSelectionGripsUntilFreshSelection() {
+    selectionGripFreshSelectionRequired = true;
+    selectionGripsSuppressed = true;
+    if (selectionGripGroup) selectionGripGroup.visible = false;
+    if (Array.isArray(selectionGripMeshes)) {
+        selectionGripMeshes.forEach(grip => { grip.visible = false; });
+    }
+}
+
+function allowSelectionGripsForFreshSelection() {
+    selectionGripFreshSelectionRequired = false;
+    selectionGripsSuppressed = false;
+}
 let selectionGripMeshes = [];
 let selectionGripDrag = null;
 let cadClipboard = [];
@@ -625,8 +644,16 @@ function updateSelectionGrips() {
     const group = ensureSelectionGripGroup();
     if (!group) return;
 
+    // Grips are strictly a single-entity SELECT-mode aid. Starting a command
+    // or pressing ESC latches them off until the next fresh selection action.
+    // Returning to SELECT alone must not restore grips for the old selection.
+    // Selection highlighting remains independent and visible throughout.
+    const canShowSelectionGrips = currentTool === 'select' &&
+        selectedObjects.length === 1 && !selectionGripFreshSelectionRequired;
+    selectionGripsSuppressed = !canShowSelectionGrips;
+
     const isMoveCopy = currentTool === 'move' || currentTool === 'copy';
-    group.visible = currentTool === 'select' || isMoveCopy;
+    group.visible = canShowSelectionGrips;
 
     if (!group.visible) {
         selectionGripMeshes.forEach(grip => { grip.visible = false; });
@@ -634,6 +661,8 @@ function updateSelectionGrips() {
     }
 
     const desired = [];
+    // Grip editing is a single-entity operation. A group selection retains its
+    // normal highlight for group commands but deliberately has no grip handles.
     const gripObjects = isMoveCopy && Array.isArray(window.SafarEdgeCommandGripObjects)
         ? window.SafarEdgeCommandGripObjects
         : selectedObjects;

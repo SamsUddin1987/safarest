@@ -62,7 +62,12 @@ function onKeyDown(event) {
 
     // Other text fields (the dynamic-input box, page inputs): only ESC still cancels the command
     if (typingElsewhere) {
-        if (event.key === 'Escape') cancelCommand();
+        if (event.key === 'Escape') {
+            if (typeof suppressSelectionGripsUntilFreshSelection === 'function') {
+                suppressSelectionGripsUntilFreshSelection();
+            }
+            cancelCommand();
+        }
         return;
     }
 
@@ -82,6 +87,12 @@ function onKeyDown(event) {
     }
 
     if (event.key === 'Escape') {
+        // Keep grips hidden after cancellation until the user makes a fresh
+        // selection gesture in SELECT mode.
+        if (typeof suppressSelectionGripsUntilFreshSelection === 'function') {
+            suppressSelectionGripsUntilFreshSelection();
+        }
+        if (typeof cancelPendingCut === 'function') cancelPendingCut();
         cancelCommand();
         return;
     }

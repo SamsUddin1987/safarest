@@ -47,10 +47,13 @@ function setTool(toolName, toolOptions = null) {
     const ae = document.activeElement;
     if (ae && ae.classList && ae.classList.contains('cad-tool-btn')) ae.blur();
 
+    if (toolName !== 'select' && typeof suppressSelectionGripsUntilFreshSelection === 'function') {
+        suppressSelectionGripsUntilFreshSelection();
+    }
     currentTool = toolName;
 
-    // Immediately hide the previous mode's handles. In particular, the
-    // editable stretch grips must never remain visible while MOVE/COPY starts.
+    // Hide grips while a command is active. Returning to SELECT does not
+    // restore them until the user makes a fresh selection gesture.
     if (typeof selectionGripGroup !== 'undefined' && selectionGripGroup) {
         selectionGripGroup.visible = false;
     }
@@ -75,12 +78,11 @@ function setTool(toolName, toolOptions = null) {
     const tool = CAD.getTool(toolName);
     if (tool && typeof tool.onStart === 'function') tool.onStart(CAD.createContext(), toolOptions);
 
-    // Build the grip overlay only AFTER the command has initialized its
-    // selection/source list. SELECT gets editable stretch grips; MOVE and COPY
-    // get the same pick-only base-point nodes. This ordering prevents stale
-    // stretch grips or an empty overlay at command start.
-    if (typeof updateSelectionGrips === 'function' &&
-        (currentTool === 'select' || currentTool === 'move' || currentTool === 'copy')) {
+    // Grip handles are shown only in SELECT mode. Every active command hides
+    // the grip overlay so OSNAP markers and command previews remain readable.
+    // Do not clear selectedObjects or their visual highlight here: the current
+    // command may still be operating on that selection.
+    if (typeof updateSelectionGrips === 'function' && currentTool === 'select') {
         updateSelectionGrips();
     } else if (typeof selectionGripGroup !== 'undefined' && selectionGripGroup) {
         selectionGripGroup.visible = false;
