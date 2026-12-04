@@ -495,11 +495,26 @@
         const sourceKey = [file.name, file.size, file.lastModified || 0, page].join('|');
         let activeStreamSession = null;
         try {
-            const response = await fetch(endpoint, { method: 'POST', headers: { 'X-CSRFToken': getCookie('csrftoken') }, body });
+            const csrfToken = getCookie('csrftoken');
+            if (!csrfToken) {
+                throw new Error('Security token is missing. Reload the CAD workspace, then try importing the PDF again.');
+            }
+            const response = await fetch(endpoint, {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: { 'X-CSRFToken': csrfToken },
+                body
+            });
             if (!response.ok) {
+                const responseText = await response.text();
                 let errorData = {};
-                try { errorData = await response.json(); } catch (_) {}
-                throw new Error(errorData.error || ('PDF import failed (HTTP ' + response.status + ').'));
+                try { errorData = JSON.parse(responseText); } catch (_) {}
+                const serverMessage = errorData.error || errorData.detail || '';
+                const safeText = responseText.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 220);
+                const hint = response.status === 403
+                    ? ' Check the Network response: Django CSRF rejection or Vercel Deployment Protection can both return 403.'
+                    : '';
+                throw new Error((serverMessage || ('PDF import failed (HTTP ' + response.status + ').' + (safeText ? ' ' + safeText : ''))) + hint);
             }
             if (!response.body || !response.body.getReader) throw new Error('This browser does not support streamed PDF import responses.');
             const reader = response.body.getReader();

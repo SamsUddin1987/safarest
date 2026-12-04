@@ -37,13 +37,37 @@ ALLOWED_HOSTS = [
     ".vercel.app",
 ]
 
-CSRF_TRUSTED_ORIGINS = [
-    origin.strip()
-    for origin in os.environ.get(
-        "CSRF_TRUSTED_ORIGINS", ""
-    ).split(",")
+# Vercel terminates HTTPS at its edge and forwards the original scheme.
+# Django must recognise that forwarded scheme for CSRF Origin validation.
+SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+
+# Keep the production site origin trusted for Django CSRF checks. Additional
+# preview/custom origins can be supplied through the environment variable.
+_csrf_origins = {
+    "https://safarest-samsuddin.vercel.app",
+}
+_csrf_origins.update(
+    origin.strip().rstrip("/")
+    for origin in os.environ.get("CSRF_TRUSTED_ORIGINS", "").split(",")
     if origin.strip()
-]
+)
+_vercel_url = os.environ.get("VERCEL_URL", "").strip()
+if _vercel_url:
+    _csrf_origins.add(
+        _vercel_url if _vercel_url.startswith("https://") else f"https://{_vercel_url}"
+    )
+_vercel_production_url = os.environ.get("VERCEL_PROJECT_PRODUCTION_URL", "").strip()
+if _vercel_production_url:
+    _csrf_origins.add(
+        _vercel_production_url
+        if _vercel_production_url.startswith("https://")
+        else f"https://{_vercel_production_url}"
+    )
+CSRF_TRUSTED_ORIGINS = sorted(_csrf_origins)
+
+# Secure cookies on production HTTPS; local DEBUG development remains usable.
+CSRF_COOKIE_SECURE = not DEBUG
+SESSION_COOKIE_SECURE = not DEBUG
 
 
 # =====================================================

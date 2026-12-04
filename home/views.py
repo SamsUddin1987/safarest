@@ -6,6 +6,7 @@ import tempfile
 import subprocess
 from pathlib import Path
 from django.conf import settings
+from django.views.decorators.csrf import ensure_csrf_cookie
 
 # PDF UTILITIES
 from .utils.pdf_mergefile import handle_mergefile_request
@@ -70,6 +71,7 @@ def safaredge_service_worker(request):
 # UNIFIED ESTIMATION & CAD WORKSPACE
 # =========================
 
+@ensure_csrf_cookie
 def workspace_view(request, tool_type='cad_default'):
     title_map = {
         'cad_default': 'CAD & Sheet Workspace',
