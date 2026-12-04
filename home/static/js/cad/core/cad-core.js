@@ -38,6 +38,14 @@ let activeBufferObj = null;
 
 // Drawing & Selection Memory
 let drawnObjects = [];         // Holds all active scene entities
+
+// Keep derived snap indexes coherent with the authoritative CAD entity set.
+function invalidateCadSnapGeometry(reason = 'cad-geometry-changed') {
+    if (window.CADSnapping && typeof window.CADSnapping.invalidate === 'function') {
+        window.CADSnapping.invalidate(reason);
+    }
+}
+
 let selectedObjects = [];      // Currently selected items
 let selectionGripGroup = null; // AutoCAD-style grips for selected entities
 // After a command/ESC, keep grips hidden until the user makes a fresh
@@ -1279,6 +1287,7 @@ function createCADCommandContext() {
 
         addEntity(object, record) {
             const result = addEntity(object, record);
+            // addEntity() already updates the OSNAP cache incrementally. Do not invalidate it here.
             if (window.SafarEdgeProjectFiles) {
                 window.SafarEdgeProjectFiles.markDirty();
             }
@@ -1287,6 +1296,7 @@ function createCADCommandContext() {
 
         removeEntity(object) {
             const result = removeEntity(object);
+            // removeEntity() already updates the OSNAP cache incrementally. Do not invalidate it here.
             if (window.SafarEdgeProjectFiles) {
                 window.SafarEdgeProjectFiles.markDirty();
             }
@@ -1295,6 +1305,7 @@ function createCADCommandContext() {
 
         removeEntities(objects) {
             const result = removeEntities(objects);
+            // removeEntities() already updates the OSNAP cache incrementally. Do not invalidate it here.
             if (window.SafarEdgeProjectFiles) {
                 window.SafarEdgeProjectFiles.markDirty();
             }
@@ -1489,6 +1500,7 @@ function createCADCommandContext() {
                     }
                 }
             });
+            // recordModify() updates the affected entities after the operation is committed.
         },
         captureObjects(objects) {
             const captureMaterialRotations = material => {
@@ -1557,6 +1569,11 @@ function createCADCommandContext() {
                     (snapshots || []).map(snapshot => snapshot.object)
                 );
             }
+            if (window.CADSnapping && typeof window.CADSnapping.update === 'function') {
+                window.CADSnapping.update((snapshots || []).map(snapshot => snapshot.object));
+            } else {
+                invalidateCadSnapGeometry('objects-restored');
+            }
         },
         recordModify(objects, before) {
             undoStack.push({ type: 'modify', before, after: this.captureObjects(objects) });
@@ -1568,6 +1585,11 @@ function createCADCommandContext() {
             }
             if (window.SafarEdgeProjectFiles) window.SafarEdgeProjectFiles.markDirty();
             if (window.SafarEdgeMeasurements) window.SafarEdgeMeasurements.scheduleSync();
+            if (window.CADSnapping && typeof window.CADSnapping.update === 'function') {
+                window.CADSnapping.update(objects || []);
+            } else {
+                invalidateCadSnapGeometry('objects-modified');
+            }
         },
         recordReplace(beforeObjects, afterObjects) {
             undoStack.push({
@@ -1578,6 +1600,7 @@ function createCADCommandContext() {
             redoStack = [];
             if (window.SafarEdgeProjectFiles) window.SafarEdgeProjectFiles.markDirty();
             if (window.SafarEdgeMeasurements) window.SafarEdgeMeasurements.scheduleSync();
+            invalidateCadSnapGeometry('entities-replaced');
         },
         setSelection(objects) {
             clearSelection();

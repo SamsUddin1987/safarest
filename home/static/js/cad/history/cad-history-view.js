@@ -23,7 +23,7 @@ function addEntity(obj, record = true) {
     }
     scene.add(obj);
     drawnObjects.push(obj);
-    if (window.CADSnapping && typeof window.CADSnapping.invalidate === 'function') window.CADSnapping.invalidate();
+    if (window.CADSnapping && typeof window.CADSnapping.add === 'function') window.CADSnapping.add([obj]);
     if (record) {
         undoStack.push({ type: 'add', objs: [obj] });
         redoStack = [];
@@ -35,7 +35,7 @@ function addEntity(obj, record = true) {
 function removeEntity(obj) {
     scene.remove(obj);
     drawnObjects = drawnObjects.filter(o => o !== obj);
-    if (window.CADSnapping && typeof window.CADSnapping.invalidate === 'function') window.CADSnapping.invalidate();
+    if (window.CADSnapping && typeof window.CADSnapping.remove === 'function') window.CADSnapping.remove([obj]);
     selectedObjects = selectedObjects.filter(o => o !== obj);
     if (hoverObject === obj) hoverObject = null;
     markSafarProjectDirty();
@@ -74,7 +74,7 @@ function removeEntities(objects) {
     }
 
     drawnObjects = drawnObjects.filter(obj => !removeSet.has(obj));
-    if (window.CADSnapping && typeof window.CADSnapping.invalidate === 'function') window.CADSnapping.invalidate();
+    if (window.CADSnapping && typeof window.CADSnapping.remove === 'function') window.CADSnapping.remove(unique);
     selectedObjects = selectedObjects.filter(obj => !removeSet.has(obj));
     markSafarProjectDirty();
     scheduleCadMeasurementTakeoffSync();

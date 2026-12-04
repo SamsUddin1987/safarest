@@ -54,44 +54,239 @@ function updateOtrackAcquisition(snap, items = []) {
 }
 
 
-// Cached OSNAP geometry. Imported PDF sheets can contain thousands of small
-// editable entities; rebuilding every endpoint/segment array on every mouse
-// event creates heavy allocation and garbage-collection pressure. Keep one
-// immutable snapshot and invalidate it only when CAD geometry changes.
+// Cached OSNAP geometry plus a world-XY uniform grid. The cache is lazy:
+// it is built on the first real snap query, not merely on workspace load.
 let cadSnapCacheItems = null;
 let cadSnapCacheSource = null;
 let cadSnapCacheEntityCount = -1;
 let cadSnapCacheBuildCount = 0;
 let cadSnapCacheEntityCountBuilt = 0;
-function invalidateCadSnapCache() {
+let cadSnapSpatialGrid = null;
+let cadSnapGridCellSize = 0;
+let cadSnapIndexCellCount = 0;
+let cadSnapOversizedItems = [];
+let cadSnapLastCandidateCount = 0;
+let cadSnapLastQueryMs = 0;
+let cadSnapLastBuildMs = 0;
+let cadSnapInvalidationReason = 'initial';
+let cadMoveNodeCache = null;
+let cadMoveNodeBuildCount = 0;
+let cadMoveScreenIndex = null;
+let cadMoveScreenSignature = '';
+let cadSnapItemByObject = new Map();
+let cadSnapItemCells = new Map();
+let cadSnapIncrementalUpdateCount = 0;
+let cadSnapIncrementalRemoveCount = 0;
+let cadSnapFullRebuildReason = 'initial';
+
+function invalidateCadSnapCache(reason = 'geometry-changed') {
     cadSnapCacheItems = null;
     cadSnapCacheSource = null;
     cadSnapCacheEntityCount = -1;
+    cadSnapCacheEntityCountBuilt = 0;
+    cadSnapIndexCellCount = 0;
+    cadSnapGridCellSize = 0;
+    cadSnapLastCandidateCount = 0;
+    cadSnapLastQueryMs = 0;
+    cadSnapLastBuildMs = 0;
+    cadSnapItemByObject.clear();
+    cadSnapItemCells.clear();
+    cadSnapSpatialGrid = null;
+    cadSnapOversizedItems = [];
+    cadMoveNodeCache = null;
+    cadMoveScreenIndex = null;
+    cadMoveScreenSignature = '';
+    cadSnapInvalidationReason = reason;
 }
+
+function cadSnapCellKey(x, y) {
+    return `${x},${y}`;
+}
+
+function cadSnapItemBounds(item) {
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    const include = p => {
+        if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) return;
+        minX = Math.min(minX, p.x); minY = Math.min(minY, p.y);
+        maxX = Math.max(maxX, p.x); maxY = Math.max(maxY, p.y);
+    };
+    item.endpoints.forEach(include);
+    item.mids.forEach(include);
+    item.nodes.forEach(include);
+    (item.centers || []).forEach(include);
+    item.segs.forEach(seg => { include(seg[0]); include(seg[1]); });
+    if (item.circle) {
+        include({ x: item.circle.cx - item.circle.r, y: item.circle.cy - item.circle.r });
+        include({ x: item.circle.cx + item.circle.r, y: item.circle.cy + item.circle.r });
+    }
+    return minX === Infinity ? null : { minX, minY, maxX, maxY };
+}
+
+function buildCadSnapSpatialIndex(items) {
+    const bounds = [];
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    items.forEach(item => {
+        const b = cadSnapItemBounds(item);
+        if (!b) return;
+        bounds.push({ item, bounds: b });
+        minX = Math.min(minX, b.minX); minY = Math.min(minY, b.minY);
+        maxX = Math.max(maxX, b.maxX); maxY = Math.max(maxY, b.maxY);
+    });
+    const width = Math.max(1, maxX - minX);
+    const height = Math.max(1, maxY - minY);
+    const targetCell = Math.sqrt((width * height) / Math.max(1, bounds.length));
+    cadSnapGridCellSize = Math.max(10, Math.min(2000, Number.isFinite(targetCell) ? targetCell : 250));
+    cadSnapSpatialGrid = new Map();
+    cadSnapOversizedItems = [];
+    cadSnapItemByObject = new Map(items.map(item => [item.object, item]));
+    cadSnapItemCells = new Map();
+    items.forEach(item => cadSnapInsertItemIntoGrid(item));
+}
+
+function cadSnapInsertItemIntoGrid(item) {
+    const b = cadSnapItemBounds(item);
+    if (!b || !cadSnapSpatialGrid || !cadSnapGridCellSize) return;
+    const x0 = Math.floor(b.minX / cadSnapGridCellSize);
+    const x1 = Math.floor(b.maxX / cadSnapGridCellSize);
+    const y0 = Math.floor(b.minY / cadSnapGridCellSize);
+    const y1 = Math.floor(b.maxY / cadSnapGridCellSize);
+    const count = (x1 - x0 + 1) * (y1 - y0 + 1);
+    if (!Number.isFinite(count) || count > 64) {
+        if (!cadSnapOversizedItems.includes(item)) cadSnapOversizedItems.push(item);
+        cadSnapItemCells.set(item, []);
+        return;
+    }
+    const keys = [];
+    for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) {
+        const key = cadSnapCellKey(x, y);
+        let bucket = cadSnapSpatialGrid.get(key);
+        if (!bucket) cadSnapSpatialGrid.set(key, bucket = []);
+        bucket.push(item); keys.push(key);
+    }
+    cadSnapItemCells.set(item, keys);
+    cadSnapIndexCellCount = cadSnapSpatialGrid.size;
+}
+
+function cadSnapRemoveItemFromGrid(item) {
+    const keys = cadSnapItemCells.get(item) || [];
+    keys.forEach(key => {
+        const bucket = cadSnapSpatialGrid && cadSnapSpatialGrid.get(key);
+        if (!bucket) return;
+        const index = bucket.indexOf(item);
+        if (index >= 0) bucket.splice(index, 1);
+        if (!bucket.length) cadSnapSpatialGrid.delete(key);
+    });
+    cadSnapItemCells.delete(item);
+    cadSnapOversizedItems = cadSnapOversizedItems.filter(entry => entry !== item);
+    cadSnapIndexCellCount = cadSnapSpatialGrid ? cadSnapSpatialGrid.size : 0;
+}
+
+function cadSnapIncrementalUpdate(objects, mode) {
+    const list = Array.from(new Set((objects || []).filter(Boolean)));
+    if (!list.length) return;
+    // If the cache/index has not been built, preserve lazy construction.
+    if (!cadSnapCacheItems || !cadSnapSpatialGrid) return;
+    const started = performance.now();
+    list.forEach(obj => {
+        const previous = cadSnapItemByObject.get(obj);
+        if (previous) {
+            cadSnapRemoveItemFromGrid(previous);
+            const oldIndex = cadSnapCacheItems.indexOf(previous);
+            if (oldIndex >= 0) cadSnapCacheItems.splice(oldIndex, 1);
+            cadSnapItemByObject.delete(obj);
+        }
+        if (mode !== 'remove' && drawnObjects.includes(obj)) {
+            const item = getSnapData(obj);
+            item.object = obj;
+            cadSnapCacheItems.push(item);
+            cadSnapItemByObject.set(obj, item);
+            cadSnapInsertItemIntoGrid(item);
+        } else if (previous) {
+            cadSnapIncrementalRemoveCount++;
+        }
+        if (mode !== 'remove') cadSnapIncrementalUpdateCount++;
+    });
+    cadSnapCacheSource = drawnObjects;
+    cadSnapCacheEntityCount = drawnObjects.length;
+    cadSnapCacheEntityCountBuilt = cadSnapCacheItems.length;
+    cadSnapLastBuildMs = performance.now() - started;
+    cadSnapInvalidationReason = `incremental-${mode}`;
+    // Move-node data is derived from the same geometry and must be refreshed.
+    cadMoveNodeCache = null;
+    cadMoveScreenIndex = null;
+    cadMoveScreenSignature = '';
+}
+
 function getCachedCadSnapItems() {
     const source = drawnObjects;
     const count = Array.isArray(source) ? source.length : 0;
     if (cadSnapCacheItems && cadSnapCacheSource === source && cadSnapCacheEntityCount === count) {
         return cadSnapCacheItems;
     }
-    cadSnapCacheItems = source.map(getSnapData);
+    const started = performance.now();
+    cadSnapCacheItems = source.map(obj => { const item = getSnapData(obj); item.object = obj; return item; });
     cadSnapCacheSource = source;
     cadSnapCacheEntityCount = count;
     cadSnapCacheBuildCount += 1;
     cadSnapCacheEntityCountBuilt = count;
+    buildCadSnapSpatialIndex(cadSnapCacheItems);
+    cadSnapLastBuildMs = performance.now() - started;
     return cadSnapCacheItems;
 }
+
+function getNearbyCadSnapItems(cur, aperture) {
+    const allItems = getCachedCadSnapItems();
+    if (!cadSnapSpatialGrid || !cadSnapGridCellSize) return allItems;
+    const started = performance.now();
+    const x0 = Math.floor((cur.x - aperture) / cadSnapGridCellSize);
+    const x1 = Math.floor((cur.x + aperture) / cadSnapGridCellSize);
+    const y0 = Math.floor((cur.y - aperture) / cadSnapGridCellSize);
+    const y1 = Math.floor((cur.y + aperture) / cadSnapGridCellSize);
+    const cellCount = (x1 - x0 + 1) * (y1 - y0 + 1);
+    if (cellCount > 256) {
+        cadSnapLastCandidateCount = allItems.length;
+        cadSnapLastQueryMs = performance.now() - started;
+        return allItems;
+    }
+    const found = new Set(cadSnapOversizedItems);
+    for (let x = x0; x <= x1; x++) {
+        for (let y = y0; y <= y1; y++) {
+            const bucket = cadSnapSpatialGrid.get(cadSnapCellKey(x, y));
+            if (bucket) bucket.forEach(item => found.add(item));
+        }
+    }
+    const result = Array.from(found);
+    cadSnapLastCandidateCount = result.length;
+    cadSnapLastQueryMs = performance.now() - started;
+    return result;
+}
+
 window.CADSnapping = window.CADSnapping || {};
 window.CADSnapping.invalidate = invalidateCadSnapCache;
+window.CADSnapping.add = objects => cadSnapIncrementalUpdate(objects, 'add');
+window.CADSnapping.remove = objects => cadSnapIncrementalUpdate(objects, 'remove');
+window.CADSnapping.update = objects => cadSnapIncrementalUpdate(objects, 'update');
 window.CADSnapping.getStats = function () {
     return {
         cacheBuilt: !!cadSnapCacheItems,
         buildCount: cadSnapCacheBuildCount,
         cachedEntityCount: cadSnapCacheEntityCountBuilt,
-        currentEntityCount: Array.isArray(drawnObjects) ? drawnObjects.length : 0
+        currentEntityCount: Array.isArray(drawnObjects) ? drawnObjects.length : 0,
+        spatialIndexBuilt: !!cadSnapSpatialGrid,
+        indexCellCount: cadSnapIndexCellCount,
+        gridCellSize: cadSnapGridCellSize,
+        oversizedEntityCount: cadSnapOversizedItems.length,
+        lastCandidateCount: cadSnapLastCandidateCount,
+        lastQueryMs: Number(cadSnapLastQueryMs.toFixed(3)),
+        lastBuildMs: Number(cadSnapLastBuildMs.toFixed(3)),
+        invalidationReason: cadSnapInvalidationReason,
+        moveNodeCacheBuilt: !!cadMoveNodeCache,
+        moveNodeBuildCount: cadMoveNodeBuildCount,
+        incrementalUpdateCount: cadSnapIncrementalUpdateCount,
+        incrementalRemoveCount: cadSnapIncrementalRemoveCount,
+        indexedObjectCount: cadSnapItemByObject.size
     };
 };
-
 // --- pure geometry helpers (world units) ---
 function closestOnSeg(p, a, b) {
     const dx = b.x - a.x, dy = b.y - a.y;
@@ -373,9 +568,85 @@ function shouldApplyPointOrtho() {
         ['line', 'polyline', 'move', 'copy'].includes(currentTool);
 }
 
-// MOVE uses screen-space 3D node snapping. The ordinary 2D snap solver
-// intentionally works in XY; projecting actual world vertices is necessary
-// for accurate node-to-node movement in Front, Side and ISO views.
+// MOVE/COPY node candidates are cached in world space, then projected into a
+// screen-space grid only when the camera/viewport changes. Cursor movement
+// therefore examines nearby screen cells instead of all 10k+ CAD entities.
+function buildMoveNodeCache() {
+    const nodes = [];
+    drawnObjects.forEach(object => {
+        if (!object || !object.visible || !object.geometry) return;
+        object.updateWorldMatrix(true, false);
+        const ud = object.userData || {};
+        const addLocal = (point, type) => {
+            if (!point || ![point.x, point.y, point.z].every(Number.isFinite)) return;
+            nodes.push({ point: object.localToWorld(point.clone()), type });
+        };
+        if (String(ud.type || '').toLowerCase() === 'circle' && ud.center) {
+            const c = ud.center.isVector3 ? ud.center : new THREE.Vector3(
+                Number(ud.center.x), Number(ud.center.y), Number(ud.center.z || 0)
+            );
+            addLocal(c, 'node');
+        }
+        if (ud.arcData && ud.arcData.center) {
+            const c = ud.arcData.center.isVector3 ? ud.arcData.center : new THREE.Vector3(
+                Number(ud.arcData.center.x), Number(ud.arcData.center.y),
+                Number(ud.arcData.center.z || 0)
+            );
+            addLocal(c, 'node');
+        }
+        const type = String(ud.type || '').toLowerCase();
+        const linear = ['line', 'polyline', 'rect', 'rectangle'].includes(type);
+        if (!linear) return;
+        const attr = object.geometry.getAttribute && object.geometry.getAttribute('position');
+        if (!attr || attr.count < 2) return;
+        const local = new THREE.Vector3();
+        let previous = null;
+        for (let i = 0; i < attr.count; i++) {
+            local.fromBufferAttribute(attr, i);
+            const current = local.clone();
+            if (previous) {
+                addLocal(previous.clone().add(current).multiplyScalar(0.5), 'midpoint');
+            }
+            addLocal(current, 'endpoint');
+            previous = current;
+        }
+    });
+    cadMoveNodeCache = nodes;
+    cadMoveNodeBuildCount += 1;
+    cadMoveScreenIndex = null;
+    cadMoveScreenSignature = '';
+}
+
+function ensureMoveScreenIndex(rect) {
+    if (!cadMoveNodeCache) buildMoveNodeCache();
+    camera.updateMatrixWorld(true);
+    const signature = [
+        ...camera.matrixWorld.elements,
+        ...camera.projectionMatrix.elements,
+        rect.width, rect.height
+    ].map(value => Number(value).toFixed(6)).join(',');
+    if (cadMoveScreenIndex && signature === cadMoveScreenSignature) return;
+    const grid = new Map();
+    const cellSize = 32;
+    const add = (x, y, entry) => {
+        const key = `${Math.floor(x / cellSize)},${Math.floor(y / cellSize)}`;
+        let bucket = grid.get(key);
+        if (!bucket) grid.set(key, bucket = []);
+        bucket.push(entry);
+    };
+    cadMoveNodeCache.forEach(entry => {
+        const projected = entry.point.clone().project(camera);
+        if (projected.z < -1 || projected.z > 1) return;
+        const sx = (projected.x + 1) * 0.5 * rect.width;
+        const sy = (1 - projected.y) * 0.5 * rect.height;
+        if (sx < -cellSize || sy < -cellSize ||
+            sx > rect.width + cellSize || sy > rect.height + cellSize) return;
+        add(sx, sy, { ...entry, screenX: sx, screenY: sy });
+    });
+    cadMoveScreenIndex = grid;
+    cadMoveScreenSignature = signature;
+}
+
 function findMoveNodeSnap() {
     if (!osnapOn || !renderer || !camera || !mouse) return null;
     const rect = renderer.domElement.getBoundingClientRect();
@@ -383,94 +654,32 @@ function findMoveNodeSnap() {
     const cursorX = (mouse.x + 1) * 0.5 * rect.width;
     const cursorY = (1 - mouse.y) * 0.5 * rect.height;
     const aperture = OSNAP_APERTURE_PX;
+    ensureMoveScreenIndex(rect);
+    const cellSize = 32;
+    const x0 = Math.floor((cursorX - aperture) / cellSize);
+    const x1 = Math.floor((cursorX + aperture) / cellSize);
+    const y0 = Math.floor((cursorY - aperture) / cellSize);
+    const y1 = Math.floor((cursorY + aperture) / cellSize);
     let best = null;
-    camera.updateMatrixWorld(true);
-
-    const consider = (point, type = 'node') => {
-        if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y) || !Number.isFinite(point.z)) return;
-        const projected = point.clone().project(camera);
-        if (projected.z < -1 || projected.z > 1) return;
-        const sx = (projected.x + 1) * 0.5 * rect.width;
-        const sy = (1 - projected.y) * 0.5 * rect.height;
-        const distance = Math.hypot(sx - cursorX, sy - cursorY);
-        if (distance <= aperture && (!best || distance < best.distance)) {
-            best = { x: point.x, y: point.y, z: point.z, type, distance, screenX: sx, screenY: sy };
+    for (let x = x0; x <= x1; x++) {
+        for (let y = y0; y <= y1; y++) {
+            const bucket = cadMoveScreenIndex.get(`${x},${y}`);
+            if (!bucket) continue;
+            bucket.forEach(entry => {
+                if (entry.type === 'midpoint' && !osnapModes.midpoint) return;
+                if (entry.type === 'endpoint' && !osnapModes.endpoint) return;
+                if (entry.type === 'node' && !osnapModes.node) return;
+                const distance = Math.hypot(entry.screenX - cursorX, entry.screenY - cursorY);
+                if (distance <= aperture && (!best || distance < best.distance)) {
+                    best = {
+                        x: entry.point.x, y: entry.point.y, z: entry.point.z,
+                        type: entry.type, distance,
+                        screenX: entry.screenX, screenY: entry.screenY
+                    };
+                }
+            });
         }
-    };
-
-    drawnObjects.forEach(object => {
-        if (!object || !object.visible || !object.geometry) return;
-        object.updateWorldMatrix(true, false);
-
-        // Original circles store their analytic centre in userData.center.
-        // Expose it as a NODE snap for both MOVE base-point selection and
-        // destination placement. This is a snap point only, not a visual
-        // selection/grip handle.
-        const circleCenter = object.userData &&
-            String(object.userData.type || '').toLowerCase() === 'circle' &&
-            object.userData.center;
-        if (circleCenter) {
-            const c = circleCenter.isVector3
-                ? circleCenter.clone()
-                : new THREE.Vector3(
-                    Number(circleCenter.x),
-                    Number(circleCenter.y),
-                    Number(circleCenter.z || 0)
-                );
-            if ([c.x, c.y, c.z].every(Number.isFinite)) {
-                consider(object.localToWorld(c), 'node');
-            }
-        }
-
-        // Keep the analytic centre of trimmed arcs as a NODE snap point.
-        // This is separate from editable grips.
-        const arcCenter = object.userData && object.userData.arcData &&
-            object.userData.arcData.center;
-        if (arcCenter) {
-            const c = arcCenter.isVector3
-                ? arcCenter.clone()
-                : new THREE.Vector3(
-                    Number(arcCenter.x),
-                    Number(arcCenter.y),
-                    Number(arcCenter.z || 0)
-                );
-            if ([c.x, c.y, c.z].every(Number.isFinite)) {
-                consider(object.localToWorld(c), 'node');
-            }
-        }
-
-        const attribute = object.geometry.getAttribute &&
-            object.geometry.getAttribute('position');
-        if (!attribute || attribute.count < 2) return;
-
-        const entityType = String(object.userData?.type || '').toLowerCase();
-        const isLinearEntity =
-            ['line', 'polyline', 'rect', 'rectangle'].includes(entityType);
-
-        // Only real line/polyline vertices are endpoint snaps. Do not expose
-        // tessellation vertices of circles/arcs as random NODE targets.
-        if (isLinearEntity) {
-            for (let i = 0; i < attribute.count; i += 1) {
-                const p = new THREE.Vector3().fromBufferAttribute(attribute, i);
-                consider(object.localToWorld(p), 'endpoint');
-            }
-        }
-
-        // MIDPOINT OSNAP is available on both the selected source geometry
-        // (base-point stage) and all destination geometry (placement stage).
-        // Every real segment gets one exact triangular midpoint candidate.
-        // Analytic arcs are excluded: their tessellation chords are not CAD
-        // line segments and must not produce dozens of false midpoint snaps.
-        const isAnalyticArc = !!(object.userData && object.userData.arcData);
-        if (osnapModes.midpoint && isLinearEntity && !isAnalyticArc) {
-            for (let i = 0; i < attribute.count - 1; i += 1) {
-                const a = new THREE.Vector3().fromBufferAttribute(attribute, i);
-                const b = new THREE.Vector3().fromBufferAttribute(attribute, i + 1);
-                const midpoint = a.add(b).multiplyScalar(0.5);
-                consider(object.localToWorld(midpoint), 'midpoint');
-            }
-        }
-    });
+    }
     return best;
 }
 
@@ -486,7 +695,7 @@ function getDrawPoint() {
         // an OTRACK reference for subsequent grip editing. Acquisition is
         // deliberate (350 ms dwell), not triggered by simply crossing it.
         if (otrackOn && osnapOn) {
-            const selectItems = getCachedCadSnapItems();
+            const selectItems = getNearbyCadSnapItems(pt, OSNAP_APERTURE_PX * worldPerPixel());
             const snap = computeOsnap(
                 selectItems,
                 pt,
@@ -541,7 +750,7 @@ function getDrawPoint() {
 
     let snapItems = [];
     if (osnapOn) {
-        snapItems = getCachedCadSnapItems();
+        snapItems = getNearbyCadSnapItems(pt, OSNAP_APERTURE_PX * worldPerPixel());
         if (currentTool === 'polyline' && isDrawing && currentPoints.length > 0) {
             snapItems.push(snapDataFromPoints(currentPoints));
         }

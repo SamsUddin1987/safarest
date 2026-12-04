@@ -124,7 +124,8 @@ function setTool(toolName, toolOptions = null) {
 
 // Shared geometry translation remains here for selection dragging and history.
 function translateCadObjects(objects, dx, dy, dz = 0) {
-    (objects || []).forEach(obj => {
+    const changedObjects = Array.from(new Set((objects || []).filter(Boolean)));
+    changedObjects.forEach(obj => {
         if (obj.geometry) {
             obj.geometry.translate(dx, dy, dz);
             obj.geometry.computeBoundingSphere();
@@ -177,8 +178,10 @@ function translateCadObjects(objects, dx, dy, dz = 0) {
             obj.position.x += dx; obj.position.y += dy; obj.position.z += dz;
         }
     });
-    if (window.CADSnapping && typeof window.CADSnapping.invalidate === 'function') {
-        window.CADSnapping.invalidate();
+    if (window.CADSnapping && typeof window.CADSnapping.update === 'function') {
+        window.CADSnapping.update(changedObjects);
+    } else if (window.CADSnapping && typeof window.CADSnapping.invalidate === 'function') {
+        window.CADSnapping.invalidate('objects-translated');
     }
 }
 
