@@ -50,6 +50,18 @@ window.CADVisualState = window.CADVisualState || {};
 window.CADVisualState.apply = function (object, state) {
     applyCadObjectVisualState(object, state);
 };
+// Property edits (colour, layer colour, etc.) change the material's real/base
+// colour. Refresh the cached base before the selected cyan/orange overlay is
+// reapplied, otherwise deselection restores the stale pre-edit colour.
+window.CADVisualState.syncBase = function (object) {
+    if (!object) return false;
+    let updated = 0;
+    forEachCadMaterial(object, material => {
+        cadOriginalMaterialColors.set(material, material.color.clone());
+        updated++;
+    });
+    return updated > 0;
+};
 window.CADVisualState.clearBoundary = function (object) {
     if (!object) return;
     cadPersistentBoundaryHighlights.delete(object);
@@ -383,8 +395,69 @@ function setCadObjectSelectedState(obj, selected) {
     );
 }
 
+// Apply a selection-state change to many entities while visiting each unique
+// material only once. Imported PDF drawings often reuse materials across many
+// objects; the previous per-object path repeatedly wrote the same material.
+// This keeps the same colour states while reducing redundant material writes.
+function applyCadObjectsSelectedState(objects, selected) {
+    const startedAt = performance.now();
+    const materialStates = new Map();
+    const priority = { normal: 0, hover: 1, selected: 2, boundary: 3 };
+    const addMaterial = (material, state) => {
+        if (!material || !material.color || typeof material.color.setHex !== 'function') return;
+        const previous = materialStates.get(material);
+        if (!previous || priority[state] > priority[previous]) materialStates.set(material, state);
+    };
+
+    for (let i = 0; i < objects.length; i++) {
+        const object = objects[i];
+        if (!object) continue;
+        const state = cadPersistentBoundaryHighlights.has(object)
+            ? 'boundary'
+            : (selected ? 'selected' : (hoverObject === object ? 'hover' : 'normal'));
+        const visit = node => {
+            const materials = Array.isArray(node.material)
+                ? node.material
+                : (node.material ? [node.material] : []);
+            for (let j = 0; j < materials.length; j++) addMaterial(materials[j], state);
+        };
+        if (typeof object.traverse === 'function') object.traverse(visit);
+        else visit(object);
+    }
+
+    materialStates.forEach((state, material) => {
+        if (!cadOriginalMaterialColors.has(material)) {
+            cadOriginalMaterialColors.set(material, material.color.clone());
+        }
+        if (state === 'selected') material.color.setHex(0x00ffff);
+        else if (state === 'hover') material.color.setHex(0xffa500);
+        else if (state === 'boundary') material.color.setHex(0xff00ff);
+        else material.color.copy(cadOriginalMaterialColors.get(material));
+    });
+
+    // PDF line entities are rendered by the merged GPU-cell renderer, not by
+    // their original Three.js materials. Material highlighting alone therefore
+    // cannot recolour those lines. Update their renderer selection state as one
+    // batch so the GPU renderer rebuilds the affected cells with selection colour.
+    const pdfRenderer = window.SafarEdgePdfGpuRenderer;
+    if (pdfRenderer && typeof pdfRenderer.setEntitiesSelected === 'function') {
+        // One renderer call builds/swaps one cyan overlay for the entire batch.
+        pdfRenderer.setEntitiesSelected(objects, !!selected);
+    } else if (pdfRenderer && typeof pdfRenderer.setEntitySelected === 'function') {
+        for (let i = 0; i < objects.length; i++) {
+            if (objects[i]) pdfRenderer.setEntitySelected(objects[i], !!selected);
+        }
+    }
+
+    return {
+        durationMs: Number((performance.now() - startedAt).toFixed(2)),
+        objectCount: objects.length,
+        uniqueMaterialCount: materialStates.size
+    };
+}
+
 function clearSelection() {
-    selectedObjects.forEach(obj => setCadObjectSelectedState(obj, false));
+    if (selectedObjects.length) applyCadObjectsSelectedState(selectedObjects, false);
     selectedObjects = [];
     if (typeof updateSelectionGrips === 'function') updateSelectionGrips();
     if (window.SafarEdgeRefreshSidePanel) window.SafarEdgeRefreshSidePanel();
@@ -798,14 +871,18 @@ function cancelBoxSelect() {
 }
 
 function applyBoxSelection(r, crossing, removeMode) {
+    const selectionStartedAt = performance.now();
     // Evaluate geometry without allocating a Vector3/screen-point object for
     // every vertex. Imported PDF schedules can contain thousands of vertices.
     const hits = [];
     const canvasRect = renderer.domElement.getBoundingClientRect();
     // Refresh the scene graph once, not once per selected entity.
     if (scene && typeof scene.updateMatrixWorld === 'function') scene.updateMatrixWorld(true);
-    for (let i = 0; i < drawnObjects.length; i++) {
-        const obj = drawnObjects[i];
+
+    const selectionIndex = cadGetSelectionSpatialCandidates(r, canvasRect);
+    const candidates = selectionIndex.candidates;
+    for (let i = 0; i < candidates.length; i++) {
+        const obj = candidates[i];
         if (!obj || (obj.userData && obj.userData.layerLocked)) continue;
         if (cadEntityMatchesSelectionRect(obj, r, crossing, canvasRect)) hits.push(obj);
     }
@@ -818,6 +895,7 @@ function applyBoxSelection(r, crossing, removeMode) {
     // large PDF window selection needlessly expensive (often thousands of
     // full panel rebuilds). Refresh the panel only once after the batch.
     let changed = false;
+    const changedObjects = [];
     if (removeMode) {
         const hitSet = new Set(hits);
         if (hitSet.size) {
@@ -825,7 +903,7 @@ function applyBoxSelection(r, crossing, removeMode) {
             for (let i = 0; i < selectedObjects.length; i++) {
                 const obj = selectedObjects[i];
                 if (hitSet.has(obj)) {
-                    setCadObjectSelectedState(obj, false);
+                    changedObjects.push(obj);
                     changed = true;
                 } else {
                     kept.push(obj);
@@ -840,26 +918,226 @@ function applyBoxSelection(r, crossing, removeMode) {
             if (alreadySelected.has(obj)) continue;
             alreadySelected.add(obj);
             selectedObjects.push(obj);
-            setCadObjectSelectedState(obj, true);
+            changedObjects.push(obj);
             changed = true;
         }
     }
 
+    const highlightStats = changed
+        ? applyCadObjectsSelectedState(changedObjects, !removeMode)
+        : { durationMs: 0, objectCount: 0, uniqueMaterialCount: 0 };
+    let sidePanelMs = 0;
     if (changed && window.SafarEdgeRefreshSidePanel) {
+        const panelStartedAt = performance.now();
         window.SafarEdgeRefreshSidePanel();
+        sidePanelMs = Number((performance.now() - panelStartedAt).toFixed(2));
     }
     if (hits.length && typeof allowSelectionGripsForFreshSelection === 'function') {
         allowSelectionGripsForFreshSelection();
     }
-    if (typeof updateSelectionGrips === 'function') updateSelectionGrips();
+    let gripsMs = 0;
+    if (typeof updateSelectionGrips === 'function') {
+        const gripsStartedAt = performance.now();
+        updateSelectionGrips();
+        gripsMs = Number((performance.now() - gripsStartedAt).toFixed(2));
+    }
+    const selectionDurationMs = performance.now() - selectionStartedAt;
+    window.CADSelectionPerformance = window.CADSelectionPerformance || {};
+    window.CADSelectionPerformance.last = {
+        durationMs: Number(selectionDurationMs.toFixed(2)),
+        totalEntityCount: drawnObjects.length,
+        scannedEntityCount: candidates.length,
+        candidateEntityCount: candidates.length,
+        broadPhaseExcludedCount: Math.max(0, drawnObjects.length - candidates.length),
+        spatialIndexBuildMs: Number(selectionIndex.buildMs.toFixed(2)),
+        spatialIndexReused: selectionIndex.reused,
+        hitCount: hits.length,
+        changedObjectCount: changedObjects.length,
+        highlightMs: highlightStats.durationMs,
+        highlightedMaterialCount: highlightStats.uniqueMaterialCount,
+        sidePanelMs,
+        gripsMs,
+        selectedCount: selectedObjects.length,
+        mode: crossing ? 'crossing' : 'window',
+        removeMode: !!removeMode,
+        timestamp: Date.now()
+    };
     setCommandPrompt(`${crossing ? 'Crossing' : 'Window'}: ${selectedObjects.length} object(s) selected. ${removeMode ? 'Shift removed touched objects' : 'Selection added; hold Shift to remove by box'}.`);
 }
+
+// Cached screen-space broad-phase index for box selection. The index only
+// filters candidates; the existing exact geometry test remains authoritative.
+// Camera/viewport changes rebuild it, while CADSnapping add/remove/update hooks
+// invalidate it after geometry or entity mutations.
+const CAD_SELECTION_GRID_SIZE = 128;
+const CAD_SELECTION_MAX_CELLS_PER_ENTITY = 256;
+let cadSelectionSpatialIndex = null;
+let cadSelectionSpatialStats = { buildCount: 0, queryCount: 0, lastCandidateCount: 0 };
+const cadSelectionIndexWorldBox = new THREE.Box3();
+const cadSelectionIndexNodeBox = new THREE.Box3();
+const cadSelectionIndexProjectVector = new THREE.Vector3();
+const cadSelectionIndexCorner = new Float64Array(24);
+
+function cadSelectionCameraKey(rect) {
+    if (!camera) return 'no-camera';
+    camera.updateMatrixWorld(true);
+    const values = [];
+    camera.matrixWorld.elements.forEach(v => values.push(Number(v).toFixed(5)));
+    camera.projectionMatrix.elements.forEach(v => values.push(Number(v).toFixed(5)));
+    values.push(rect.width.toFixed(2), rect.height.toFixed(2), drawnObjects.length);
+    return values.join(',');
+}
+
+function cadSelectionProjectWorldBounds(object, rect) {
+    cadSelectionIndexWorldBox.makeEmpty();
+    let hasGeometry = false;
+    let unsafe = false;
+    const visit = node => {
+        if (!node || node.visible === false) return;
+        if (node.isSprite) {
+            cadSelectionIndexWorldBox.expandByObject(node);
+            hasGeometry = true;
+            return;
+        }
+        const geometry = node.geometry;
+        if (!geometry) return;
+        if (!geometry.boundingBox && typeof geometry.computeBoundingBox === 'function') {
+            geometry.computeBoundingBox();
+        }
+        if (!geometry.boundingBox || geometry.boundingBox.isEmpty()) {
+            unsafe = true;
+            return;
+        }
+        const local = geometry.boundingBox;
+        const world = cadSelectionIndexNodeBox.copy(local).applyMatrix4(node.matrixWorld);
+        cadSelectionIndexWorldBox.union(world);
+        hasGeometry = true;
+    };
+    if (object && typeof object.traverse === 'function') object.traverse(visit);
+    else visit(object);
+    if (!hasGeometry || unsafe || cadSelectionIndexWorldBox.isEmpty()) return null;
+
+    const b = cadSelectionIndexWorldBox;
+    const x0=b.min.x,x1=b.max.x,y0=b.min.y,y1=b.max.y,z0=b.min.z,z1=b.max.z;
+    cadSelectionIndexCorner.set([x0,y0,z0, x1,y0,z0, x1,y1,z0, x0,y1,z0,
+        x0,y0,z1, x1,y0,z1, x1,y1,z1, x0,y1,z1]);
+    let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
+    for (let i=0;i<24;i+=3) {
+        const v = cadSelectionIndexProjectVector.set(
+            cadSelectionIndexCorner[i], cadSelectionIndexCorner[i+1], cadSelectionIndexCorner[i+2]
+        ).project(camera);
+        // Conservative fallback for clipped/behind-camera geometry: keep it
+        // in the overflow list rather than risk a false-negative selection.
+        if (!Number.isFinite(v.x) || !Number.isFinite(v.y) || !Number.isFinite(v.z) || v.z < -1 || v.z > 1) return null;
+        const sx=((v.x+1)/2)*rect.width;
+        const sy=((1-v.y)/2)*rect.height;
+        minX=Math.min(minX,sx); maxX=Math.max(maxX,sx);
+        minY=Math.min(minY,sy); maxY=Math.max(maxY,sy);
+    }
+    return { minX, minY, maxX, maxY };
+}
+
+function cadBuildSelectionSpatialIndex(rect, key) {
+    const started = performance.now();
+    const grid = new Map();
+    const overflow = [];
+    const cell = CAD_SELECTION_GRID_SIZE;
+    const width = Math.max(1, rect.width), height = Math.max(1, rect.height);
+    for (let i=0;i<drawnObjects.length;i++) {
+        const object = drawnObjects[i];
+        if (!object) continue;
+        const bounds = cadSelectionProjectWorldBounds(object, rect);
+        if (!bounds) { overflow.push(object); continue; }
+        if (bounds.maxX < 0 || bounds.maxY < 0 || bounds.minX > width || bounds.minY > height) continue;
+        const minCol=Math.max(0,Math.floor(bounds.minX/cell));
+        const maxCol=Math.min(Math.floor((width-1)/cell),Math.floor(bounds.maxX/cell));
+        const minRow=Math.max(0,Math.floor(bounds.minY/cell));
+        const maxRow=Math.min(Math.floor((height-1)/cell),Math.floor(bounds.maxY/cell));
+        const count=(maxCol-minCol+1)*(maxRow-minRow+1);
+        if (!Number.isFinite(count) || count <= 0) continue;
+        if (count > CAD_SELECTION_MAX_CELLS_PER_ENTITY) { overflow.push(object); continue; }
+        for (let row=minRow;row<=maxRow;row++) {
+            for (let col=minCol;col<=maxCol;col++) {
+                const id=`${col}:${row}`;
+                let bucket=grid.get(id);
+                if (!bucket) grid.set(id,bucket=[]);
+                bucket.push(object);
+            }
+        }
+    }
+    cadSelectionSpatialIndex = {
+        key, grid, overflow, cellSize: cell,
+        buildMs: performance.now()-started,
+        entityCount: drawnObjects.length,
+        cellCount: grid.size
+    };
+    cadSelectionSpatialStats.buildCount++;
+    return cadSelectionSpatialIndex;
+}
+
+function cadGetSelectionSpatialCandidates(rect, canvasRect) {
+    const key = cadSelectionCameraKey(canvasRect);
+    const reused = !!(cadSelectionSpatialIndex && cadSelectionSpatialIndex.key === key);
+    const index = reused ? cadSelectionSpatialIndex : cadBuildSelectionSpatialIndex(canvasRect, key);
+    const found = new Set(index.overflow);
+    const cell = index.cellSize;
+    const maxCol=Math.floor(Math.max(0,canvasRect.width-1)/cell);
+    const maxRow=Math.floor(Math.max(0,canvasRect.height-1)/cell);
+    const minCol=Math.max(0,Math.min(maxCol,Math.floor(rect.minX/cell)));
+    const endCol=Math.max(0,Math.min(maxCol,Math.floor(rect.maxX/cell)));
+    const minRow=Math.max(0,Math.min(maxRow,Math.floor(rect.minY/cell)));
+    const endRow=Math.max(0,Math.min(maxRow,Math.floor(rect.maxY/cell)));
+    const queryCellCount=(endCol-minCol+1)*(endRow-minRow+1);
+    const totalGridCellCount=(maxCol+1)*(maxRow+1);
+    // A very large query is cheaper and safer as a full scan than enumerating
+    // most of the screen grid. Compare against the viewport grid, not occupied
+    // cells: sparse drawings still benefit from querying one or two cells.
+    if (queryCellCount > totalGridCellCount * 0.75) {
+        cadSelectionSpatialStats.queryCount++;
+        cadSelectionSpatialStats.lastCandidateCount=drawnObjects.length;
+        return { candidates: drawnObjects.slice(), buildMs: reused ? 0 : index.buildMs, reused };
+    }
+    for (let row=minRow;row<=endRow;row++) {
+        for (let col=minCol;col<=endCol;col++) {
+            const bucket=index.grid.get(`${col}:${row}`);
+            if (bucket) for (let i=0;i<bucket.length;i++) found.add(bucket[i]);
+        }
+    }
+    const candidates=Array.from(found);
+    cadSelectionSpatialStats.queryCount++;
+    cadSelectionSpatialStats.lastCandidateCount=candidates.length;
+    return { candidates, buildMs: reused ? 0 : index.buildMs, reused };
+}
+
+window.CADSelectionSpatialIndex = {
+    invalidate(reason='manual') {
+        cadSelectionSpatialIndex = null;
+        this.lastInvalidationReason = reason;
+    },
+    getStats() {
+        const index=cadSelectionSpatialIndex;
+        return {
+            ...cadSelectionSpatialStats,
+            built: !!index,
+            indexedEntityCount: index ? index.entityCount : 0,
+            cellCount: index ? index.cellCount : 0,
+            overflowEntityCount: index ? index.overflow.length : 0,
+            lastCandidateCount: cadSelectionSpatialStats.lastCandidateCount,
+            lastInvalidationReason: this.lastInvalidationReason || null
+        };
+    },
+    lastInvalidationReason: 'initial'
+};
+
+
 
 // Reusable scratch objects: this routine is called once per entity during a
 // window/crossing selection. Reusing them avoids thousands of short-lived
 // THREE.Vector3 and point-object allocations for large imported PDFs.
 const cadSelectionProjectVector = new THREE.Vector3();
 const cadSelectionSpriteBox = new THREE.Box3();
+const cadSelectionWorldBox = new THREE.Box3();
+const cadSelectionCornerCoords = new Float64Array(24);
 
 function cadEntityMatchesSelectionRect(obj, r, crossing, rect) {
     if (!obj || !camera) return false;
@@ -871,10 +1149,7 @@ function cadEntityMatchesSelectionRect(obj, r, crossing, rect) {
 
     const projectWorld = (x, y, z) => {
         const v = cadSelectionProjectVector.set(x, y, z).project(camera);
-        return {
-            x: ((v.x + 1) / 2) * rect.width,
-            y: ((1 - v.y) / 2) * rect.height
-        };
+        return { x: ((v.x + 1) / 2) * rect.width, y: ((1 - v.y) / 2) * rect.height };
     };
 
     // Broad phase: project only the eight corners of each node's cached local
@@ -886,16 +1161,13 @@ function cadEntityMatchesSelectionRect(obj, r, crossing, rect) {
         if (!geometry.boundingBox && typeof geometry.computeBoundingBox === 'function') geometry.computeBoundingBox();
         const b = geometry.boundingBox;
         if (!b || b.isEmpty()) return null;
-        const world = new THREE.Box3().copy(b).applyMatrix4(node.matrixWorld);
-        const corners = [
-            [world.min.x,world.min.y,world.min.z],[world.max.x,world.min.y,world.min.z],
-            [world.max.x,world.max.y,world.min.z],[world.min.x,world.max.y,world.min.z],
-            [world.min.x,world.min.y,world.max.z],[world.max.x,world.min.y,world.max.z],
-            [world.max.x,world.max.y,world.max.z],[world.min.x,world.max.y,world.max.z]
-        ];
+        const world = cadSelectionWorldBox.copy(b).applyMatrix4(node.matrixWorld);
+        const values = cadSelectionCornerCoords;
+        const x0=world.min.x,x1=world.max.x,y0=world.min.y,y1=world.max.y,z0=world.min.z,z1=world.max.z;
+        values.set([x0,y0,z0, x1,y0,z0, x1,y1,z0, x0,y1,z0, x0,y0,z1, x1,y0,z1, x1,y1,z1, x0,y1,z1]);
         let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
-        for (let i=0;i<8;i++) {
-            const q=projectWorld(corners[i][0],corners[i][1],corners[i][2]);
+        for (let i=0;i<24;i+=3) {
+            const q=projectWorld(values[i],values[i+1],values[i+2]);
             minX=Math.min(minX,q.x); maxX=Math.max(maxX,q.x);
             minY=Math.min(minY,q.y); maxY=Math.max(maxY,q.y);
         }
@@ -910,12 +1182,11 @@ function cadEntityMatchesSelectionRect(obj, r, crossing, rect) {
             if (cadSelectionSpriteBox.isEmpty()) { allInside = false; return; }
             const b=cadSelectionSpriteBox;
             // Sprite world bounds are already world-space; project directly.
-            const corners=[[b.min.x,b.min.y,b.min.z],[b.max.x,b.min.y,b.min.z],
-                [b.max.x,b.max.y,b.min.z],[b.min.x,b.max.y,b.min.z],
-                [b.min.x,b.min.y,b.max.z],[b.max.x,b.min.y,b.max.z],
-                [b.max.x,b.max.y,b.max.z],[b.min.x,b.max.y,b.max.z]];
+            const values=cadSelectionCornerCoords;
+            const x0=b.min.x,x1=b.max.x,y0=b.min.y,y1=b.max.y,z0=b.min.z,z1=b.max.z;
+            values.set([x0,y0,z0, x1,y0,z0, x1,y1,z0, x0,y1,z0, x0,y0,z1, x1,y0,z1, x1,y1,z1, x0,y1,z1]);
             let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
-            for (const c of corners) { const v=projectWorld(c[0],c[1],c[2]); minX=Math.min(minX,v.x);maxX=Math.max(maxX,v.x);minY=Math.min(minY,v.y);maxY=Math.max(maxY,v.y); }
+            for(let i=0;i<24;i+=3){const v=projectWorld(values[i],values[i+1],values[i+2]);minX=Math.min(minX,v.x);maxX=Math.max(maxX,v.x);minY=Math.min(minY,v.y);maxY=Math.max(maxY,v.y);}
             const overlaps=!(maxX<r.minX||minX>r.maxX||maxY<r.minY||minY>r.maxY);
             const contained=minX>=r.minX&&maxX<=r.maxX&&minY>=r.minY&&maxY<=r.maxY;
             if (crossing && overlaps) crossed=true;
@@ -939,22 +1210,25 @@ function cadEntityMatchesSelectionRect(obj, r, crossing, rect) {
         const index=geometry.index;
         const getIndex=i=>index?index.getX(i):i;
         const matrix=node.matrixWorld;
-        const projected=new Array(position.count);
+        // Store projected coordinates in a typed array instead of allocating a
+        // JavaScript object for every vertex in large imported PDF entities.
+        const projected=new Float64Array(position.count*2);
         for(let i=0;i<position.count;i++) {
             const v=cadSelectionProjectVector.fromBufferAttribute(position,i).applyMatrix4(matrix).project(camera);
-            projected[i]={x:((v.x+1)/2)*rect.width,y:((1-v.y)/2)*rect.height};
+            projected[i*2]=((v.x+1)/2)*rect.width;
+            projected[i*2+1]=((1-v.y)/2)*rect.height;
         }
-        const test=(a,b)=>{ if(!crossed&&cadSegmentIntersectsRect(a.x,a.y,b.x,b.y,r)) crossed=true; };
+        const test=(ia,ib)=>{ const a=ia*2,b=ib*2; if(!crossed&&cadSegmentIntersectsRect(projected[a],projected[a+1],projected[b],projected[b+1],r)) crossed=true; };
         const count=index?index.count:position.count;
         if(node.isLineSegments) {
-            for(let i=0;i+1<count&&!crossed;i+=2)test(projected[getIndex(i)],projected[getIndex(i+1)]);
+            for(let i=0;i+1<count&&!crossed;i+=2)test(getIndex(i),getIndex(i+1));
         } else if(node.isLine||node.isLineLoop) {
-            for(let i=0;i+1<count&&!crossed;i++)test(projected[getIndex(i)],projected[getIndex(i+1)]);
-            if(node.isLineLoop&&count>2&&!crossed)test(projected[getIndex(count-1)],projected[getIndex(0)]);
+            for(let i=0;i+1<count&&!crossed;i++)test(getIndex(i),getIndex(i+1));
+            if(node.isLineLoop&&count>2&&!crossed)test(getIndex(count-1),getIndex(0));
         } else if(node.isMesh) {
-            for(let i=0;i+2<count&&!crossed;i+=3){const a=projected[getIndex(i)],b=projected[getIndex(i+1)],c=projected[getIndex(i+2)];test(a,b);test(b,c);test(c,a);}
+            for(let i=0;i+2<count&&!crossed;i+=3){const a=getIndex(i),b=getIndex(i+1),c=getIndex(i+2);test(a,b);test(b,c);test(c,a);}
         } else {
-            for(let i=0;i+1<count&&!crossed;i+=2)test(projected[getIndex(i)],projected[getIndex(i+1)]);
+            for(let i=0;i+1<count&&!crossed;i+=2)test(getIndex(i),getIndex(i+1));
         }
     };
 

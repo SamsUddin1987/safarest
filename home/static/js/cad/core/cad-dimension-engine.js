@@ -787,26 +787,35 @@
         entity.userData.layer = layerName;
         entity.userData.layerLocked = layer.locked === true;
         entity.userData.layerLineweight = layer.lineweight;
+        entity.userData.effectiveLineweight = entity.userData.propertyOverrides && entity.userData.propertyOverrides.lineweight != null ? entity.userData.propertyOverrides.lineweight : layer.lineweight;
+        entity.userData.effectiveLinetype = entity.userData.propertyOverrides && entity.userData.propertyOverrides.linetype || layer.linetype || 'Continuous';
         entity.userData.layerLinetype = layer.linetype || 'Continuous';
         entity.visible = layer.visible !== false && layer.frozen !== true;
 
         // Ordinary CAD entities default to ByLayer. Imported entities can
         // explicitly opt out with colorMode:'Explicit' to preserve DXF colour.
-        const colorMode = entity.userData.colorMode || (entity.userData.type === 'dimension' ? 'DimensionStyle' : 'ByLayer');
-        if (colorMode === 'ByLayer' && entity.userData.type !== 'dimension') {
+        const overrides = entity.userData.propertyOverrides || {};
+        const colorMode = overrides.color ? 'Explicit' : (entity.userData.colorMode || (entity.userData.type === 'dimension' ? 'DimensionStyle' : 'ByLayer'));
+        if ((colorMode === 'ByLayer' || colorMode === 'Explicit') && entity.userData.type !== 'dimension') {
             const materialApi = global.SafarEdge3D;
             const presetInfo = materialApi && typeof materialApi.getMaterialPresets === 'function'
                 ? materialApi.getMaterialPresets().find(item => item.name === layer.materialPreset) : null;
-            const layerColor = presetInfo ? presetInfo.color : (layer.color || '#ffffff');
-            const hex = new THREE.Color(layerColor).getHex();
+            const layerColor = overrides.color || (presetInfo ? presetInfo.color : (layer.color || '#ffffff'));
+            const colorSystem = global.SafarEdgeColorSystem;
+            const resolvedColor = colorSystem ? colorSystem.toHex(layerColor) : layerColor;
+            const hex = new THREE.Color(resolvedColor).getHex();
+            const effectiveLineweight = overrides.lineweight != null ? Number(overrides.lineweight) : Number(layer.lineweight);
+            const effectiveLinetype = overrides.linetype || layer.linetype || 'Continuous';
+            const linetypeFactor = Math.max(0.01, Number(overrides.linetypeFactor) || 1);
             entity.userData.originalColor = hex;
             const applyMaterial = (node) => {
                 if (!node.material) return;
-                const lineType = layer.linetype || 'Continuous';
+                const lineType = effectiveLinetype;
                 const dash = lineType === 'Dashed' ? [8, 4] :
                     lineType === 'Hidden' ? [4, 3] :
                     lineType === 'Center' ? [12, 3, 3, 3] :
                     lineType === 'Dotted' ? [1, 3] : null;
+                if (dash) dash.forEach((v, i) => dash[i] = v * linetypeFactor);
                 const oldMaterials = Array.isArray(node.material) ? node.material : [node.material];
                 const updated = oldMaterials.map(material => {
                     if (!material) return material;
@@ -816,7 +825,7 @@
                     if (wantsDash !== isDashed) {
                         const options = {
                             color: hex,
-                            linewidth: Number(layer.lineweight) || 1,
+                            linewidth: effectiveLineweight || 1,
                             transparent: material.transparent,
                             opacity: material.opacity,
                             depthTest: material.depthTest,
@@ -835,8 +844,9 @@
                     }
                     if (material.color) material.color.setHex(hex);
                     material.userData = material.userData || {};
-                    material.userData.cadLineweight = layer.lineweight;
+                    material.userData.cadLineweight = effectiveLineweight;
                     material.userData.cadLinetype = lineType;
+                    material.userData.cadLinetypeFactor = linetypeFactor;
                     material.needsUpdate = true;
                     return material;
                 });
@@ -848,8 +858,9 @@
                 finalMaterials.forEach(material => {
                     if (!material) return;
                     material.userData = material.userData || {};
-                    material.userData.cadLineweight = layer.lineweight;
+                    material.userData.cadLineweight = effectiveLineweight;
                     material.userData.cadLinetype = lineType;
+                    material.userData.cadLinetypeFactor = linetypeFactor;
                 });
             };
             if (typeof entity.traverse === 'function') entity.traverse(applyMaterial);

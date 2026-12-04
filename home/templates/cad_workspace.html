@@ -159,7 +159,7 @@
         top: 0;
         left: 0;
         right: 0;
-        height: 42px;
+        height: 32px;
         display: flex;
         align-items: center;
         gap: 4px;
@@ -279,8 +279,8 @@
 
     /* Move CAD drawing area below menu bar */
     #cad-canvas-container {
-        top: 42px;
-        height: calc(100% - 42px);
+        top: 32px;
+        height: calc(100% - 32px);
     }
 
     /* Hide the old file input toolbar */
@@ -783,7 +783,9 @@
 
 <!-- CORE -->
 <script src="{% static 'js/cad/core/cad-registry.js' %}?v=20261203-double-enter-registry-1"></script>
-<script src="{% static 'js/cad/core/cad-core.js' %}?v=20261204-osnap-incremental-1"></script>
+<script src="{% static 'js/cad/core/cad-render-style.js' %}?v=20261204-render-style-2"></script>
+<script src="{% static 'js/cad/core/cad-wide-lines.js' %}?v=20261204-wide-lines-1"></script>
+<script src="{% static 'js/cad/core/cad-core.js' %}?v=20261204-render-style-2"></script>
 <script src="{% static 'js/cad/core/geometry/geometry-types.js' %}?v=20261129-day3-1"></script>
 <script src="{% static 'js/cad/core/geometry/geometry-manager.js' %}?v=20261129-day3-1"></script>
 <script src="{% static 'js/cad/core/geometry/geometry-validator.js' %}?v=20261129-day8-validation-1"></script>
@@ -833,13 +835,18 @@
 <script src="{% static 'js/cad/commands/dimension/dim-continue-baseline.js' %}?v=20261123-5"></script>
 <script src="{% static 'js/cad/commands/dimension/dim-style-commands.js' %}?v=20261123-5"></script>
 
+<!-- CENTRAL CAD COLOUR SYSTEM: load before object properties and DXF import -->
+<script src="{% static 'js/cad/core/cad-color-system.js' %}?v=20261204-aci-palette-2"></script>
+
 <!-- INTERACTION -->
 <script src="{% static 'js/cad/interaction/cad-input.js' %}?v=20261127-draftplane-1"></script>
-<script src="{% static 'js/cad/interaction/cad-interaction.js' %}?v=20261204-osnap-incremental-1"></script>
-<script src="{% static 'js/cad/interaction/cad-snapping.js' %}?v=20261204-osnap-incremental-1"></script>
+<script src="{% static 'js/cad/interaction/cad-interaction.js' %}?v=20261204-properties-restore-1"></script>
+<script src="{% static 'js/cad/interaction/cad-snapping.js' %}?v=20261204-selection-spatial-grid-1"></script>
+
+<script src="{% static 'js/cad/interaction/cad-object-properties.js' %}?v=20261204-colour-picker-fix-1"></script>
 
 <!-- HISTORY -->
-<script src="{% static 'js/cad/history/cad-history-view.js' %}?v=20261204-osnap-incremental-1"></script>
+<script src="{% static 'js/cad/history/cad-history-view.js' %}?v=20261204-wide-lines-1"></script>
 
 <!-- VIEW NAVIGATION -->
 <script src="{% static 'js/cad/commands/view/view-navigation.js' %}?v=20261124-1"></script>
@@ -855,20 +862,20 @@
 <script src="{% static 'js/cad/entities/cad-entities.js' %}?v=20261123-5"></script>
 
 <!-- V8 PDF PERFORMANCE + FONT COMPATIBILITY -->
-<script src="{% static 'js/cad/io/cad-pdf-gpu-renderer.js' %}?v=20261202-v8-gpu-spatial-5"></script>
+<script src="{% static 'js/cad/io/cad-pdf-gpu-renderer.js' %}?v=20261204-native-cad-paths-1"></script>
 <script src="{% static 'js/cad/io/cad-text-style.js' %}?v=20261202-v8-font-style-1"></script>
 
 <!-- KEYBOARD AND IMPORT -->
 <script src="{% static 'js/cad/interaction/cad-keyboard.js' %}?v=20261204-osnap-incremental-1"></script>
 <script src="{% static 'js/cad/io/cad-import.js' %}?v=20261123-5"></script>
-<script src="{% static 'js/cad/io/cad-pdf-import.js' %}?v=20261203-native-lines-connected-polylines-1"></script>
+<script src="{% static 'js/cad/io/cad-pdf-import.js' %}?v=20261204-pdf-color-progressive-1"></script>
 
 <!-- NATIVE PROJECT FILE SYSTEM -->
 <script src="{% static 'js/cad/io/cad-project-files.js' %}?v=20261126-workspace-1"></script>
 <!-- CAD CLOSED-POLYLINE MEASUREMENT TAKEOFF -->
 <script src="{% static 'js/cad/io/cad-measurement-takeoff.js' %}?v=20261127-measurement-audit-1"></script>
 <script src="{% static 'js/cad/interaction/cad-split-view.js' %}?v=20261126-split-2"></script>
-<script src="{% static 'js/cad/interaction/cad-3d-modeling.js' %}?v=20261129-day4-geometry-metadata-1"></script>
+<script src="{% static 'js/cad/interaction/cad-3d-modeling.js' %}?v=20261204-sidepanel-integrated-2"></script>
 
 <script>
 // ============================================

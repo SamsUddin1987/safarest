@@ -533,6 +533,11 @@
             sidePanel.appendChild(panelTitle);
             pane.appendChild(sidePanel);
         }
+        // Add object properties inside the established side panel. Never create
+        // a second floating panel over the existing navigation/layer controls.
+        if (global.SafarEdgeObjectProperties && typeof global.SafarEdgeObjectProperties.mountInto === 'function') {
+            global.SafarEdgeObjectProperties.mountInto(sidePanel);
+        }
         return sidePanel;
     }
 
@@ -803,6 +808,13 @@
             nav.style.top = '0';
             nav.style.zIndex = '10';
             nav.style.flex = 'none';
+        }
+        // Keep all pre-existing navigation/layer/work-plane/dimension controls
+        // ahead of the new properties section. The section is integrated into
+        // this same scrollable panel, never floated over the drawing or controls.
+        const objectProperties = global.document.getElementById('safar-object-properties');
+        if (objectProperties && objectProperties.parentElement === panel) {
+            panel.appendChild(objectProperties);
         }
     }
 

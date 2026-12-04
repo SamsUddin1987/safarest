@@ -2,6 +2,7 @@
 import math
 import base64
 import re
+from pathlib import Path
 import fitz
 
 
@@ -140,7 +141,13 @@ def _merge_connected_paths(source_paths, tolerance=0.05):
 
 
 def extract_pdf_page(pdf_bytes, page_number=1, scale=1.0):
-    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    # Large Django uploads are disk-backed TemporaryUploadedFile instances.
+    # Accept their path directly to avoid copying the entire PDF into a second
+    # Python bytes object before PyMuPDF opens it.
+    if isinstance(pdf_bytes, (str, Path)):
+        doc = fitz.open(str(pdf_bytes))
+    else:
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     try:
         if doc.needs_pass:
             raise ValueError("This PDF is password protected. Unlock it before importing.")

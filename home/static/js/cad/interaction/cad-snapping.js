@@ -281,9 +281,26 @@ function getNearbyCadSnapItems(cur, aperture) {
 
 window.CADSnapping = window.CADSnapping || {};
 window.CADSnapping.invalidate = invalidateCadSnapCache;
-window.CADSnapping.add = objects => cadSnapIncrementalUpdate(objects, 'add');
-window.CADSnapping.remove = objects => cadSnapIncrementalUpdate(objects, 'remove');
-window.CADSnapping.update = objects => cadSnapIncrementalUpdate(objects, 'update');
+function invalidateCadSelectionIndex(reason) {
+    if (window.CADSelectionSpatialIndex && typeof window.CADSelectionSpatialIndex.invalidate === 'function') {
+        window.CADSelectionSpatialIndex.invalidate(reason);
+    }
+}
+window.CADSnapping.add = objects => {
+    const result = cadSnapIncrementalUpdate(objects, 'add');
+    invalidateCadSelectionIndex('osnap-add');
+    return result;
+};
+window.CADSnapping.remove = objects => {
+    const result = cadSnapIncrementalUpdate(objects, 'remove');
+    invalidateCadSelectionIndex('osnap-remove');
+    return result;
+};
+window.CADSnapping.update = objects => {
+    const result = cadSnapIncrementalUpdate(objects, 'update');
+    invalidateCadSelectionIndex('osnap-update');
+    return result;
+};
 window.CADSnapping.getStats = function () {
     return {
         cacheBuilt: !!cadSnapCacheItems,

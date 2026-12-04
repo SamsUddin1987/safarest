@@ -286,7 +286,13 @@ def cad_import_pdf(request):
         scale = float(request.POST.get("scale", "1"))
         if not (0.000001 <= scale <= 1000000) or not (scale == scale):
             raise ValueError("Scale must be a positive finite number.")
-        payload = extract_pdf_page(uploaded.read(), page_number, scale)
+        # Django stores larger uploads in a temporary file. Let PyMuPDF open
+        # that path directly instead of duplicating the full PDF in RAM.
+        if hasattr(uploaded, "temporary_file_path"):
+            pdf_source = uploaded.temporary_file_path()
+        else:
+            pdf_source = uploaded.read()
+        payload = extract_pdf_page(pdf_source, page_number, scale)
         if not payload["entities"]:
             return JsonResponse({"error": "No vector paths or selectable text were found on this PDF page. It may be a scanned image; use it as a tracing reference."}, status=422)
         # Stage 1A: transfer the extraction as newline-delimited JSON records.
@@ -305,9 +311,12 @@ def cad_import_pdf(request):
         if not entities:
             return JsonResponse({"error": "No vector paths or selectable text were found on this PDF page."}, status=422)
 
+        # Keep individual transfer records bounded. The browser consumes
+        # each record progressively for fresh imports instead of retaining
+        # a second full-page entity array.
+        chunk_size = 500
         def stream_records():
             yield json.dumps({"type": "meta", "data": payload}, separators=(",", ":")) + "\n"
-            chunk_size = 1000
             for offset in range(0, len(entities), chunk_size):
                 yield json.dumps({"type": "entities", "data": entities[offset:offset + chunk_size]}, separators=(",", ":")) + "\n"
             yield json.dumps({"type": "complete", "count": len(entities)}, separators=(",", ":")) + "\n"
@@ -316,6 +325,8 @@ def cad_import_pdf(request):
         response["Cache-Control"] = "no-store"
         response["X-Accel-Buffering"] = "no"
         response["X-PDF-Entity-Count"] = str(len(entities))
+        response["X-PDF-Stream-Chunk-Size"] = str(chunk_size)
+        response["X-PDF-Import-Mode"] = "ndjson-progressive-client"
         return response
     except ValueError as exc:
         return JsonResponse({"error": str(exc)}, status=400)

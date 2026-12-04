@@ -164,7 +164,7 @@ function initCADViewer() {
 
     // 1.1 Scene
     scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x181818);
+    scene.background = new THREE.Color(0x151a20);
 
     // 1.2 Camera (Orthographic 2D Drafting Setup)
     const aspect = container.clientWidth / container.clientHeight;
@@ -180,13 +180,14 @@ function initCADViewer() {
     // 1.3 WebGL Renderer
     renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
     renderer.setSize(container.clientWidth, container.clientHeight);
-    // Keep GPU cost predictable on laptops and integrated graphics.
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75));
-    if ('outputColorSpace' in renderer && THREE.SRGBColorSpace) renderer.outputColorSpace = THREE.SRGBColorSpace;
-    else if ('outputEncoding' in renderer && THREE.sRGBEncoding !== undefined) renderer.outputEncoding = THREE.sRGBEncoding;
-    if ('toneMapping' in renderer && THREE.ACESFilmicToneMapping !== undefined) {
-        renderer.toneMapping = THREE.ACESFilmicToneMapping;
-        renderer.toneMappingExposure = 1.0;
+    if (window.SafarEdgeRenderStyle) {
+        window.SafarEdgeRenderStyle.applyRenderer(renderer, THREE);
+        window.SafarEdgeRenderStyle.applyScene(scene, THREE);
+    } else {
+        // Safe fallback if the optional render-style script was not loaded.
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+        if ('toneMapping' in renderer && THREE.NoToneMapping !== undefined) renderer.toneMapping = THREE.NoToneMapping;
+        if ('outputEncoding' in renderer && THREE.sRGBEncoding !== undefined) renderer.outputEncoding = THREE.sRGBEncoding;
     }
     // This is a 2D CAD viewport: shadow maps add GPU work but provide no useful drafting information.
     if (renderer.shadowMap) renderer.shadowMap.enabled = false;
@@ -1574,8 +1575,12 @@ function createCADCommandContext() {
                     (snapshots || []).map(snapshot => snapshot.object)
                 );
             }
+            const restoredObjects = (snapshots || []).map(snapshot => snapshot.object);
+            if (window.CAD && window.CAD.Dimension && typeof window.CAD.Dimension.applyLayerState === 'function') {
+                restoredObjects.forEach(object => window.CAD.Dimension.applyLayerState(object));
+            }
             if (window.CADSnapping && typeof window.CADSnapping.update === 'function') {
-                window.CADSnapping.update((snapshots || []).map(snapshot => snapshot.object));
+                window.CADSnapping.update(restoredObjects);
             } else {
                 invalidateCadSnapGeometry('objects-restored');
             }

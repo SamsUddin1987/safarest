@@ -1239,6 +1239,11 @@
         global.CAD.Dimension.setSettings(
             cloneJSON(global.SAFAR_EDGE_DEFAULT_DIMENSION_SETTINGS)
         );
+        // A new blank drawing always starts on layer 0, regardless of the
+        // current layer saved by the previous project.
+        if (global.CAD.Dimension && typeof global.CAD.Dimension.setCurrentLayer === 'function') {
+            global.CAD.Dimension.setCurrentLayer('0');
+        }
 
         context.setDrawingSettings('mm', 2);
         context.resetHistory();

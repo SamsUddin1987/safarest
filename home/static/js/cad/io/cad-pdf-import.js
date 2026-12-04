@@ -17,7 +17,99 @@
         } catch (_) {}
         return '0';
     }
+    function pdfColorToHex(value, fallback = 0xffffff) {
+        if (typeof value === 'string') {
+            const text = value.trim();
+            if (/^#[0-9a-f]{6}$/i.test(text)) return Number.parseInt(text.slice(1), 16);
+            if (/^0x[0-9a-f]{6}$/i.test(text)) return Number.parseInt(text.slice(2), 16);
+            if (/^[0-9a-f]{6}$/i.test(text)) return Number.parseInt(text, 16);
+        }
+        if (Number.isFinite(Number(value))) {
+            const n = Number(value);
+            if (n >= 0 && n <= 0xffffff) return Math.round(n) & 0xffffff;
+        }
+        return fallback;
+    }
+    function pdfLineMaterial(item) {
+        const sourceColor = pdfColorToHex(item.color);
+        const color = pdfDisplayColorFromSource(sourceColor);
+        const name = String(item.linetype || 'Continuous').toLowerCase();
+        let material;
+        if (name === 'dashed' || name === 'hidden' || name === 'center' || name === 'dotted') {
+            const patterns = {
+                dashed: [8, 4], hidden: [4, 3], center: [12, 3], dotted: [1, 3]
+            };
+            const pattern = patterns[name];
+            material = new THREE.LineDashedMaterial({
+                color, dashSize: pattern[0], gapSize: pattern[1],
+                transparent: false, depthTest: true, depthWrite: false,
+                toneMapped: false
+            });
+        } else {
+            material = new THREE.LineBasicMaterial({
+                color, transparent: false, depthTest: true,
+                depthWrite: false, toneMapped: false
+            });
+        }
+        return material;
+    }
+    function makePdfPathEntity(item, targetLayer, sourceKey) {
+        const points = item.points.map(p => new THREE.Vector3(Number(p.x), Number(p.y), 0));
+        const geometry = new THREE.BufferGeometry().setFromPoints(points);
+        geometry.computeBoundingBox();
+        geometry.computeBoundingSphere();
+        const color = pdfColorToHex(item.color);
+        const displayColor = pdfDisplayColorFromSource(color);
+        const isNativeLine = item.kind === 'line' && points.length === 2;
+        const cadObject = new THREE.Line(geometry, pdfLineMaterial(item));
+        cadObject.userData = {
+            type: isNativeLine ? 'line' : 'polyline',
+            entityKind: isNativeLine ? 'line' : 'polyline',
+            workPlane: 'XY',
+            points: isNativeLine ? undefined : points,
+            closed: !!item.closed,
+            isClosed: !!item.closed,
+            originalColor: color,
+            pdfSourceColor: color,
+            pdfDisplayColor: displayColor,
+            colorMode: 'TrueColor',
+            layer: targetLayer,
+            layerName: targetLayer,
+            pdfSource: true,
+            importedPDF: true,
+            pdfLinetype: item.linetype || 'Continuous',
+            pdfDashPattern: Array.isArray(item.dashPattern) ? item.dashPattern.slice() : [],
+            pdfSourceWidth: Number(item.sourceWidth) || 0
+        };
+        if (cadObject.material && cadObject.material.isLineDashedMaterial &&
+            typeof cadObject.computeLineDistances === 'function') {
+            cadObject.computeLineDistances();
+        }
+        return cadObject;
+    }
+    const PDF_IMPORT_VERSION = '20261204-pdf-color-progressive-1';
     const loadedPdfFontFamilies = new Set();
+    let lastImportStats = { ready: true, version: PDF_IMPORT_VERSION, status: 'idle', displayMode: 'dark-background-adaptive', sourceColorPreserved: true };
+    function pdfDisplayColorFromSource(sourceHex) {
+        const color = Number(sourceHex) >>> 0;
+        const r = (color >> 16) & 255, g = (color >> 8) & 255, b = color & 255;
+        const max = Math.max(r, g, b), min = Math.min(r, g, b);
+        const luminance = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+        // Imported PDFs commonly use black/near-black strokes on a white page.
+        // SAFAR EDGE's dark model-space needs a display-only contrast transform;
+        // the exact source RGB remains stored in userData for fidelity/export.
+        if (max - min <= 18) {
+            if (luminance < 0.38) return 0xd7dce2;
+            if (luminance < 0.62) return 0xb8c1ca;
+            return color;
+        }
+        if (luminance < 0.20) {
+            return (Math.min(255, Math.round(r * 1.65 + 24)) << 16) |
+                (Math.min(255, Math.round(g * 1.65 + 24)) << 8) |
+                Math.min(255, Math.round(b * 1.65 + 24));
+        }
+        return color;
+    }
     async function loadEmbeddedPdfFonts(fontAssets) {
         if (!fontAssets || typeof fontAssets !== 'object' || typeof FontFace === 'undefined') return;
         const jobs = Object.entries(fontAssets).map(async ([family, asset]) => {
@@ -45,7 +137,7 @@
         if (/^(symbol|zapfdingbats)/.test(compact)) return 'Arial';
         return name || 'Arial';
     }
-    function makeTextCanvas(text, fontPx, fontFamily, weight, style, rasterScale, boxWidth, boxHeight) {
+    function makeTextCanvas(text, fontPx, fontFamily, weight, style, rasterScale, boxWidth, boxHeight, textColor) {
         const canvas = document.createElement('canvas');
         const initial = canvas.getContext('2d');
         if (!initial) return null;
@@ -64,7 +156,7 @@
         canvas.height = Math.max(8, Math.ceil(targetHeight * scale));
         const ctx = canvas.getContext('2d');
         ctx.font = font;
-        ctx.fillStyle = '#ffffff';
+        ctx.fillStyle = '#' + pdfDisplayColorFromSource(pdfColorToHex(textColor)).toString(16).padStart(6, '0');
         ctx.textAlign = 'center';
         ctx.textBaseline = 'alphabetic';
         ctx.imageSmoothingEnabled = true;
@@ -88,7 +180,7 @@
         texture.needsUpdate = true;
         return texture;
     }
-    function makePdfText(item, context, targetLayer, existingSprite) {
+    function makePdfText(item, context, targetLayer, existingSprite, sourceKey) {
         const fontPx = Math.max(0.25, Math.min(512, Number(item.height) || 10));
         const font = safeFontName(item.font);
         const weight = loadedPdfFontFamilies.has(font) ? 'normal' : (item.fontWeight || ((Number(item.fontFlags) & 16) ? 'bold' : 'normal'));
@@ -96,7 +188,7 @@
         const rasterScale = 4;
         const width = Math.max(0.1, Number(item.width) || 0.1);
         const height = Math.max(0.1, Number(item.textHeight) || fontPx);
-        const rendered = makeTextCanvas(item.text, fontPx, font, weight, style, rasterScale, width, height);
+        const rendered = makeTextCanvas(item.text, fontPx, font, weight, style, rasterScale, width, height, item.color);
         if (!rendered) return null;
         const texture = makeTexture(rendered.canvas);
         const x = Number(item.x) || 0; // PDF extractor supplies bbox centre
@@ -135,8 +227,10 @@
             pdfTextBBox: Array.isArray(item.bbox) ? item.bbox.slice() : null,
             layer: targetLayer || sprite.userData.layer || getCurrentImportLayer(),
             layerName: targetLayer || sprite.userData.layerName || getCurrentImportLayer(),
-            originalColor: 0xffffff, colorMode: 'ByLayer', importedPDF: true,
-            pdfSource: true
+            originalColor: pdfColorToHex(item.color), pdfSourceColor: pdfColorToHex(item.color),
+            pdfDisplayColor: pdfDisplayColorFromSource(pdfColorToHex(item.color)),
+            colorMode: 'TrueColor', importedPDF: true, pdfSource: true,
+            pdfSourceFileKey: sourceKey || (sprite.userData && sprite.userData.pdfSourceFileKey) || null
         });
         if (!existingSprite) context.addEntity(sprite);
         if (global.CAD.Dimension && typeof global.CAD.Dimension.applyLayerState === 'function')
@@ -192,7 +286,7 @@
         const textMetricsContext = textMetricsCanvas.getContext('2d');
         textMetricsContext.font = `${data.fontStyle || 'normal'} ${data.fontWeight || 'normal'} ${fontPx * (data.pdfTextRasterScale || 4)}px "${font}"`;
         const estimatedNewWidth = Math.max(0.1, textMetricsContext.measureText(String(value)).width / (data.pdfTextRasterScale || 4));
-        const rendered = makeTextCanvas(value, fontPx, font, data.fontWeight, data.fontStyle, data.pdfTextRasterScale || 4, estimatedNewWidth || estimatedWidth, Number(data.pdfTextHeight) || fontPx);
+        const rendered = makeTextCanvas(value, fontPx, font, data.fontWeight, data.fontStyle, data.pdfTextRasterScale || 4, estimatedNewWidth || estimatedWidth, Number(data.pdfTextHeight) || fontPx, data.pdfSourceColor ?? data.originalColor);
         if (!rendered) return false;
         const texture = makeTexture(rendered.canvas);
         const oldTexture = sprite.material && sprite.material.map;
@@ -254,7 +348,7 @@
         const repairingText = !!existingTextMatches;
         const existingObjects = context.getObjects ? context.getObjects() : [];
         const existingPdfPathCount = existingObjects.filter(o => o && o.userData &&
-            o.userData.importedPDF &&
+            o.userData.pdfSource &&
             (o.userData.type === 'line' || o.userData.type === 'polyline')).length;
         const repairingExistingPdf = repairingText && existingPdfPathCount > 0;
         // Keep original CAD objects independent/editable, but suspend V8 GPU
@@ -277,56 +371,12 @@
                     if ((item.kind === 'line' || item.kind === 'polyline') &&
                         Array.isArray(item.points) && item.points.length >= 2) {
                         if (repairingExistingPdf) { pathCount++; processed++; continue; }
-                        const points = item.points.map(p => new THREE.Vector3(Number(p.x), Number(p.y), 0));
-                        const geometry = new THREE.BufferGeometry().setFromPoints(points);
-                        geometry.computeBoundingBox();
-                        geometry.computeBoundingSphere();
-
-                        const isNativeLine = item.kind === 'line' && points.length === 2;
-                        const cadObject = new THREE.Line(
-                            geometry,
-                            new THREE.LineBasicMaterial({ color: 0xffffff })
-                        );
-                        cadObject.userData = isNativeLine ? {
-                            // Match the manual LINE command's entity structure.
-                            type: 'line',
-                            workPlane: 'XY',
-                            originalColor: 0xffffff,
-                            layer: targetLayer,
-                            layerName: targetLayer,
-                            colorMode: 'ByLayer',
-                            importedPDF: true,
-                            pdfSource: true,
-                            pdfLinetype: item.linetype || 'Continuous',
-                            pdfDashPattern: Array.isArray(item.dashPattern) ? item.dashPattern.slice() : [],
-                            pdfSourceWidth: Number(item.sourceWidth) || 0
-                        } : {
-                            // Match the manual POLYLINE command's editable vertex model.
-                            type: 'polyline',
-                            entityKind: 'polyline',
-                            points: points,
-                            closed: !!item.closed,
-                            isClosed: !!item.closed,
-                            workPlane: 'XY',
-                            layer: targetLayer,
-                            layerName: targetLayer,
-                            originalColor: 0xffffff,
-                            colorMode: 'ByLayer',
-                            importedPDF: true,
-                            pdfSource: true,
-                            pdfLinetype: item.linetype || 'Continuous',
-                            pdfDashPattern: Array.isArray(item.dashPattern) ? item.dashPattern.slice() : [],
-                            pdfSourceWidth: Number(item.sourceWidth) || 0
-                        };
+                        const cadObject = makePdfPathEntity(item, targetLayer, data.sourceKey);
                         context.addEntity(cadObject);
-                        if (global.CAD.Dimension &&
-                            typeof global.CAD.Dimension.applyLayerState === 'function') {
-                            global.CAD.Dimension.applyLayerState(cadObject);
-                        }
                         pathCount++;
                     } else if (item.kind === 'text' && item.text) {
                         const existingSprite = existingTextMatches && existingTextMatches.get(item);
-                        if (makePdfText(item, context, targetLayer, existingSprite)) textCount++;
+                        if (makePdfText(item, context, targetLayer, existingSprite, data.sourceKey)) textCount++;
                     }
                     processed++;
                 }
@@ -354,6 +404,79 @@
             layer: targetLayer
         };
     }
+    async function beginStreamImport(meta, sourceKey) {
+        await loadEmbeddedPdfFonts(meta.fontAssets);
+        const context = global.CAD.createContext();
+        const existingObjects = context.getObjects ? context.getObjects() : [];
+        // Preserve the established text-repair path when this page already exists.
+        // A fresh page can be imported incrementally without retaining the entire
+        // decoded NDJSON entity array in browser memory.
+        const sameSourceExists = existingObjects.some(o => o && o.userData && o.userData.pdfSource &&
+            (!o.userData.pdfSourceFileKey || o.userData.pdfSourceFileKey === sourceKey));
+        if (sameSourceExists) return null;
+        const gpuRenderer = global.SafarEdgePdfGpuRenderer;
+        const canBatchGpu = !!(gpuRenderer && typeof gpuRenderer.beginImport === 'function' &&
+            typeof gpuRenderer.endImport === 'function');
+        if (canBatchGpu) gpuRenderer.beginImport();
+        return {
+            context, meta, sourceKey, targetLayer: getCurrentImportLayer(), gpuRenderer, canBatchGpu,
+            pathCount: 0, textCount: 0, processed: 0, addedObjects: [], finished: false
+        };
+    }
+    async function consumeStreamImportBatch(session, entities) {
+        const batchSize = 120;
+        for (let offset = 0; offset < entities.length; offset += batchSize) {
+            const end = Math.min(offset + batchSize, entities.length);
+            for (let i = offset; i < end; i++) {
+                const item = entities[i];
+                if ((item.kind === 'line' || item.kind === 'polyline') &&
+                    Array.isArray(item.points) && item.points.length >= 2) {
+                    const object = makePdfPathEntity(item, session.targetLayer, session.sourceKey);
+                    session.context.addEntity(object);
+                    session.addedObjects.push(object);
+                    session.pathCount++;
+                } else if (item.kind === 'text' && item.text) {
+                    const object = makePdfText(item, session.context, session.targetLayer, null, session.sourceKey);
+                    if (object) { session.addedObjects.push(object); session.textCount++; }
+                }
+                session.processed++;
+            }
+            setStatus('Importing large PDF page to layer "' + session.targetLayer + '"… ' +
+                session.processed.toLocaleString() + ' objects');
+            if (end < entities.length) await nextFrame();
+        }
+    }
+    function finishStreamImport(session, expectedCount) {
+        if (!session || session.finished) return null;
+        session.finished = true;
+        if (session.canBatchGpu) session.gpuRenderer.endImport();
+        if (!session.pathCount && !session.textCount)
+            throw new Error('No supported vector geometry or selectable text was found on this PDF page.');
+        if (typeof global.zoomExtents === 'function') global.zoomExtents();
+        if (typeof global.setCommandPrompt === 'function')
+            global.setCommandPrompt('PDF IMPORT — ' + session.pathCount + ' editable paths, ' + session.textCount + ' text objects.');
+        setStatus('PDF imported to layer "' + session.targetLayer + '": ' +
+            session.pathCount.toLocaleString() + ' paths, ' + session.textCount.toLocaleString() +
+            ' text objects (page ' + session.meta.page + '/' + session.meta.totalPages + ').');
+        return {
+            paths: session.pathCount, texts: session.textCount,
+            repairedExistingText: false, reusedExistingPaths: 0,
+            geometryStats: session.meta.geometryStats || null,
+            linetypeStats: session.meta.linetypeStats || null,
+            layer: session.targetLayer, streamedEntities: expectedCount,
+            importMode: 'progressive-client-stream'
+        };
+    }
+    function abortStreamImport(session) {
+        if (!session || session.finished) return;
+        try {
+            for (let i = session.addedObjects.length - 1; i >= 0; i--)
+                session.context.removeEntity(session.addedObjects[i]);
+        } catch (error) { console.warn('PDF import rollback was partial:', error); }
+        if (session.canBatchGpu) session.gpuRenderer.endImport();
+        session.finished = true;
+    }
+
     async function importPdf(file) {
         if (!file) return;
         const tools = document.querySelector('.cad-file-tools');
@@ -369,6 +492,8 @@
         if (!Number.isFinite(scale) || scale <= 0) { setStatus('Enter a positive numeric scale.', true); return; }
         setStatus('Extracting vector geometry from ' + file.name + '...');
         const body = new FormData(); body.append('file', file); body.append('page', String(page)); body.append('scale', String(scale));
+        const sourceKey = [file.name, file.size, file.lastModified || 0, page].join('|');
+        let activeStreamSession = null;
         try {
             const response = await fetch(endpoint, { method: 'POST', headers: { 'X-CSRFToken': getCookie('csrftoken') }, body });
             if (!response.ok) {
@@ -380,7 +505,8 @@
             const reader = response.body.getReader();
             const decoder = new TextDecoder();
             let buffer = '', data = null, received = 0, completed = false;
-            const entities = [];
+            const fallbackEntities = [];
+            let streamSession = null;
             while (true) {
                 const part = await reader.read();
                 if (part.done) break;
@@ -391,11 +517,15 @@
                     buffer = buffer.slice(newline + 1);
                     if (!line) continue;
                     const record = JSON.parse(line);
-                    if (record.type === 'meta') data = record.data;
-                    else if (record.type === 'entities') {
-                        entities.push(...record.data);
+                    if (record.type === 'meta') {
+                        data = record.data;
+                        streamSession = await beginStreamImport(data, sourceKey);
+                        activeStreamSession = streamSession;
+                    } else if (record.type === 'entities') {
                         received += record.data.length;
-                        setStatus('Receiving PDF geometry… ' + received.toLocaleString() + ' objects');
+                        if (streamSession) await consumeStreamImportBatch(streamSession, record.data);
+                        else fallbackEntities.push(...record.data);
+                        if (!streamSession) setStatus('Receiving PDF geometry… ' + received.toLocaleString() + ' objects');
                     } else if (record.type === 'complete') {
                         completed = true;
                         if (record.count !== received) throw new Error('PDF stream ended with an entity-count mismatch.');
@@ -405,16 +535,37 @@
             buffer += decoder.decode();
             if (buffer.trim()) throw new Error('PDF stream ended with an incomplete data record.');
             if (!data || !completed) throw new Error('PDF import stream was incomplete. Please retry.');
-            data.entities = entities;
-            const result = await renderPdfEntities(data);
-            console.info('SAFAR EDGE PDF import:', result, { receivedEntities: received, transfer: 'NDJSON chunks' });
+            const result = streamSession
+                ? finishStreamImport(streamSession, received)
+                : await renderPdfEntities(Object.assign({}, data, { entities: fallbackEntities, sourceKey }));
+            activeStreamSession = null;
+            lastImportStats = Object.assign({
+                ready: true, version: PDF_IMPORT_VERSION, status: 'complete',
+                displayMode: 'dark-background-adaptive', sourceColorPreserved: true,
+                receivedEntities: received, importedAt: new Date().toISOString()
+            }, result || {});
+            console.info('SAFAR EDGE PDF import:', result, {
+                receivedEntities: received,
+                transfer: 'NDJSON chunks',
+                clientMode: streamSession ? 'progressive-client-stream' : 'existing-page-repair-buffered'
+            });
         } catch (error) {
+            abortStreamImport(activeStreamSession);
+            lastImportStats = {
+                ready: true, version: PDF_IMPORT_VERSION, status: 'error',
+                displayMode: 'dark-background-adaptive', sourceColorPreserved: true,
+                error: String(error && error.message || error)
+            };
             console.error('SAFAR EDGE PDF import error:', error);
             setStatus(error.message || 'Unable to import PDF.', true);
             global.alert(error.message || 'Unable to import PDF.');
         }
     }
-    global.SafarEdgePdfImport = { importPdf, render: renderPdfEntities, editText, redrawText: redrawImportedText };
+    global.SafarEdgePdfImport = {
+        version: PDF_IMPORT_VERSION,
+        importPdf, render: renderPdfEntities, editText, redrawText: redrawImportedText,
+        getStats: () => Object.assign({}, lastImportStats)
+    };
     document.addEventListener('DOMContentLoaded', function () {
         const input = document.getElementById('cad-pdf-input');
         if (!input) return;

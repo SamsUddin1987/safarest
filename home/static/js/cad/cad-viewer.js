@@ -128,7 +128,7 @@ function initCADViewer() {
 
     // 1.1 Scene
     scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x181818);
+    scene.background = new THREE.Color(0x151a20);
 
     // 1.2 Camera (Orthographic 2D Drafting Setup)
     const aspect = container.clientWidth / container.clientHeight;
@@ -142,9 +142,16 @@ function initCADViewer() {
     camera.lookAt(0, 0, 0);
 
     // 1.3 WebGL Renderer
-    renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
     renderer.setSize(container.clientWidth, container.clientHeight);
-    renderer.setPixelRatio(window.devicePixelRatio);
+    if (window.SafarEdgeRenderStyle) {
+        window.SafarEdgeRenderStyle.applyRenderer(renderer, THREE);
+        window.SafarEdgeRenderStyle.applyScene(scene, THREE);
+    } else {
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+        if ('toneMapping' in renderer && THREE.NoToneMapping !== undefined) renderer.toneMapping = THREE.NoToneMapping;
+        if ('outputEncoding' in renderer && THREE.sRGBEncoding !== undefined) renderer.outputEncoding = THREE.sRGBEncoding;
+    }
     container.appendChild(renderer.domElement);
 
     // 1.4 Raycaster & Interaction Plane
@@ -2697,26 +2704,22 @@ function cadAddLine(points, color = 0xe6e6e6, closed = false) {
 
 
 function cadColorForEntity(entity) {
-
-    if (Number.isFinite(entity.trueColor)) {
-        return entity.trueColor;
+    const colourSystem = window.SafarEdgeColorSystem;
+    // DXF trueColor is a 24-bit 0xRRGGBB value; preserve it exactly.
+    if (entity && Number.isFinite(entity.trueColor)) {
+        return entity.trueColor >>> 0;
     }
-
-    if (Number.isFinite(entity.color) && entity.color > 0) {
-
-        const aci = [
-            0xffffff,
-            0xff0000,
-            0xffff00,
-            0x00ff00,
-            0x00ffff,
-            0x0000ff,
-            0xff00ff
-        ];
-
-        return aci[entity.color] || 0xe6e6e6;
+    // DXF group 62 uses ACI 1..255. Index 0 means BYBLOCK and negative
+    // values indicate layer visibility; do not treat either as a literal colour.
+    if (entity && Number.isFinite(entity.color) && entity.color > 0) {
+        if (colourSystem && typeof colourSystem.aciToHex === 'function') {
+            const hex = colourSystem.aciToHex(entity.color, 'dark');
+            if (hex) return parseInt(hex.slice(1), 16) >>> 0;
+        }
+        // Safe fallback for the six primary ACI colours.
+        const fallback = [0, 0xff0000, 0xffff00, 0x00ff00, 0x00ffff, 0x0000ff, 0xff00ff, 0xffffff, 0x808080, 0xc0c0c0];
+        return fallback[entity.color] ?? 0xe6e6e6;
     }
-
     return 0xe6e6e6;
 }
 

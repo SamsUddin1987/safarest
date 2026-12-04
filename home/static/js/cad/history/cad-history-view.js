@@ -12,6 +12,23 @@ function scheduleCadMeasurementTakeoffSync() {
     }
 }
 
+// Apply the side-panel defaults only to newly-created native entities. Imported
+// PDF/DXF entities and cloned/pasted entities keep their own stored properties.
+function applyCurrentPropertiesToNewEntity(obj) {
+    if (!obj || !obj.userData || obj.userData.importedPDF || obj.userData.importedDXF ||
+        obj.userData.isPasteClone || obj.userData.isClone || obj.userData.propertyOverrides) return;
+    const defaults = window.SafarEdgeCurrentObjectProperties;
+    if (!defaults) return;
+    const overrides = {};
+    ['color', 'lineweight', 'linetype', 'linetypeFactor'].forEach(key => {
+        const value = defaults[key];
+        if (value != null && value !== '' && value !== 'ByLayer') {
+            overrides[key] = (key === 'lineweight' || key === 'linetypeFactor') ? Number(value) : value;
+        }
+    });
+    if (Object.keys(overrides).length) obj.userData.propertyOverrides = overrides;
+}
+
 function addEntity(obj, record = true) {
     if (obj) {
         obj.userData = obj.userData || {};
@@ -19,7 +36,9 @@ function addEntity(obj, record = true) {
         // New native drawing entities use ByLayer unless a command explicitly
         // requests an explicit colour (for example, imported DXF entities).
         if (!obj.userData.colorMode && obj.userData.type !== 'dimension') obj.userData.colorMode = 'ByLayer';
+        applyCurrentPropertiesToNewEntity(obj);
         if (window.CAD && CAD.Dimension && CAD.Dimension.applyLayerState) CAD.Dimension.applyLayerState(obj);
+        if (window.SafarEdgeWideLines) window.SafarEdgeWideLines.attachTree(obj);
     }
     scene.add(obj);
     drawnObjects.push(obj);
@@ -57,9 +76,11 @@ function addEntities(objects, record = true) {
             if (!obj.userData.colorMode && obj.userData.type !== 'dimension') {
                 obj.userData.colorMode = 'ByLayer';
             }
+            applyCurrentPropertiesToNewEntity(obj);
             if (window.CAD && CAD.Dimension && CAD.Dimension.applyLayerState) {
                 CAD.Dimension.applyLayerState(obj);
             }
+            if (window.SafarEdgeWideLines) window.SafarEdgeWideLines.attachTree(obj);
             scene.add(obj);
             drawnObjects.push(obj);
             if (pdfRenderer && typeof pdfRenderer.registerEntity === 'function') {
@@ -87,6 +108,7 @@ function addEntities(objects, record = true) {
 window.addEntities = addEntities;
 
 function removeEntity(obj) {
+    if (window.SafarEdgeWideLines) window.SafarEdgeWideLines.dispose(obj);
     scene.remove(obj);
     drawnObjects = drawnObjects.filter(o => o !== obj);
     if (window.CADSnapping && typeof window.CADSnapping.remove === 'function') window.CADSnapping.remove([obj]);
@@ -112,6 +134,7 @@ function removeEntities(objects) {
 
     try {
         unique.forEach(obj => {
+            if (window.SafarEdgeWideLines) window.SafarEdgeWideLines.dispose(obj);
             let removedByRenderer = false;
             if (pdfRenderer && typeof pdfRenderer.unregisterEntity === 'function') {
                 removedByRenderer = pdfRenderer.unregisterEntity(obj) === true;

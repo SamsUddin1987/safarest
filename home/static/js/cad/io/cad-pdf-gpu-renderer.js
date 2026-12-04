@@ -56,9 +56,12 @@
         return batchGroup;
     }
 
+    // Ordinary imported PDF paths are native CAD scene entities. Keep this
+    // optional batch renderer opt-in only, so it cannot silently divert normal
+    // editable PDF LINE/POLYLINE objects away from the standard CAD pipeline.
     function isPdfLine(object) {
-        return !!(object && object.userData && object.userData.importedPDF &&
-            object.geometry && object.geometry.attributes &&
+        return !!(object && object.userData && object.userData.pdfGpuBatch === true &&
+            object.userData.importedPDF && object.geometry && object.geometry.attributes &&
             object.geometry.attributes.position && !object.isSprite);
     }
 
