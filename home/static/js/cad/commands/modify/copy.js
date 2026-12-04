@@ -353,12 +353,11 @@
 
             clearPreview(context);
 
-            const copies = sourceObjects.map(source => {
-                const copy = cloneCadObject(source);
-                context.translateObjects([copy], dx, dy, dz);
-                context.addEntity(copy, false);
-                return copy;
-            });
+            const copies = sourceObjects.map(source => cloneCadObject(source));
+            // Translate the new collection in one pass, then register all
+            // entities with the scene, GPU renderer and OSNAP index as a batch.
+            context.translateObjects(copies, dx, dy, dz);
+            context.addEntities(copies, false);
 
             if (pendingCutPaste && pendingCutObjects.length) {
                 const originals = pendingCutObjects.filter(object =>

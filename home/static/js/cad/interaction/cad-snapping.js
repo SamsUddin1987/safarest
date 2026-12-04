@@ -186,26 +186,44 @@ function cadSnapIncrementalUpdate(objects, mode) {
     if (!list.length) return;
     // If the cache/index has not been built, preserve lazy construction.
     if (!cadSnapCacheItems || !cadSnapSpatialGrid) return;
+
     const started = performance.now();
+    const liveObjects = new Set(drawnObjects);
+    const removedItems = new Set();
+    const additions = [];
+
     list.forEach(obj => {
         const previous = cadSnapItemByObject.get(obj);
         if (previous) {
             cadSnapRemoveItemFromGrid(previous);
-            const oldIndex = cadSnapCacheItems.indexOf(previous);
-            if (oldIndex >= 0) cadSnapCacheItems.splice(oldIndex, 1);
+            removedItems.add(previous);
             cadSnapItemByObject.delete(obj);
         }
-        if (mode !== 'remove' && drawnObjects.includes(obj)) {
+
+        if (mode !== 'remove' && liveObjects.has(obj)) {
             const item = getSnapData(obj);
             item.object = obj;
-            cadSnapCacheItems.push(item);
+            additions.push(item);
             cadSnapItemByObject.set(obj, item);
-            cadSnapInsertItemIntoGrid(item);
-        } else if (previous) {
+        } else if (previous && mode === 'remove') {
             cadSnapIncrementalRemoveCount++;
         }
-        if (mode !== 'remove') cadSnapIncrementalUpdateCount++;
+
+        if (mode !== 'remove' && liveObjects.has(obj)) {
+            cadSnapIncrementalUpdateCount++;
+        }
     });
+
+    // Avoid Array.indexOf + splice for every entity in a large batch. One
+    // linear compaction keeps bulk ERASE/REPLACE work O(N + K), not O(N*K).
+    if (removedItems.size) {
+        cadSnapCacheItems = cadSnapCacheItems.filter(item => !removedItems.has(item));
+    }
+    additions.forEach(item => {
+        cadSnapCacheItems.push(item);
+        cadSnapInsertItemIntoGrid(item);
+    });
+
     cadSnapCacheSource = drawnObjects;
     cadSnapCacheEntityCount = drawnObjects.length;
     cadSnapCacheEntityCountBuilt = cadSnapCacheItems.length;

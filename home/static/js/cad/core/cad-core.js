@@ -1294,6 +1294,11 @@ function createCADCommandContext() {
             return result;
         },
 
+        addEntities(objects, record) {
+            const result = addEntities(objects, record);
+            return result;
+        },
+
         removeEntity(object) {
             const result = removeEntity(object);
             // removeEntity() already updates the OSNAP cache incrementally. Do not invalidate it here.
@@ -1574,6 +1579,28 @@ function createCADCommandContext() {
             } else {
                 invalidateCadSnapGeometry('objects-restored');
             }
+        },
+        // MOVE is a pure translation. Store its delta rather than cloning
+        // every geometry/material snapshot; this keeps large multi-entity moves
+        // lightweight while preserving one-step Undo/Redo.
+        recordMove(objects, dx, dy, dz = 0) {
+            const unique = Array.from(new Set((objects || []).filter(Boolean)));
+            if (!unique.length) return false;
+            undoStack.push({
+                type: 'move',
+                objs: unique,
+                dx: Number(dx) || 0,
+                dy: Number(dy) || 0,
+                dz: Number(dz) || 0
+            });
+            redoStack = [];
+            if (window.SafarEdgePdfGpuRenderer &&
+                typeof window.SafarEdgePdfGpuRenderer.markDirty === 'function') {
+                window.SafarEdgePdfGpuRenderer.markDirty(unique);
+            }
+            if (window.SafarEdgeProjectFiles) window.SafarEdgeProjectFiles.markDirty();
+            if (window.SafarEdgeMeasurements) window.SafarEdgeMeasurements.scheduleSync();
+            return true;
         },
         recordModify(objects, before) {
             undoStack.push({ type: 'modify', before, after: this.captureObjects(objects) });

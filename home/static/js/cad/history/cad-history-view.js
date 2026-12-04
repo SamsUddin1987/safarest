@@ -32,6 +32,60 @@ function addEntity(obj, record = true) {
     }
 }
 
+// Add a collection of entities as one committed operation. This avoids
+// repeating OSNAP index updates, project dirty notifications, measurement
+// sync scheduling and PDF GPU flush scheduling for every copied entity.
+function addEntities(objects, record = true) {
+    const existing = new Set(drawnObjects);
+    const unique = Array.from(new Set((objects || []).filter(Boolean)))
+        .filter(obj => !existing.has(obj));
+    if (!unique.length) return 0;
+
+    const pdfRenderer = window.SafarEdgePdfGpuRenderer;
+    if (pdfRenderer && typeof pdfRenderer.beginImport === 'function') {
+        pdfRenderer.beginImport();
+    }
+
+    try {
+        unique.forEach(obj => {
+            obj.userData = obj.userData || {};
+            if (!obj.userData.layer) {
+                obj.userData.layer = (window.CAD && CAD.Dimension)
+                    ? CAD.Dimension.getCurrentLayer()
+                    : '0';
+            }
+            if (!obj.userData.colorMode && obj.userData.type !== 'dimension') {
+                obj.userData.colorMode = 'ByLayer';
+            }
+            if (window.CAD && CAD.Dimension && CAD.Dimension.applyLayerState) {
+                CAD.Dimension.applyLayerState(obj);
+            }
+            scene.add(obj);
+            drawnObjects.push(obj);
+            if (pdfRenderer && typeof pdfRenderer.registerEntity === 'function') {
+                pdfRenderer.registerEntity(obj);
+            }
+        });
+    } finally {
+        if (pdfRenderer && typeof pdfRenderer.endImport === 'function') {
+            pdfRenderer.endImport();
+        }
+    }
+
+    if (window.CADSnapping && typeof window.CADSnapping.add === 'function') {
+        window.CADSnapping.add(unique);
+    }
+
+    if (record) {
+        undoStack.push({ type: 'add', objs: unique.slice() });
+        redoStack = [];
+    }
+    markSafarProjectDirty();
+    scheduleCadMeasurementTakeoffSync();
+    return unique.length;
+}
+window.addEntities = addEntities;
+
 function removeEntity(obj) {
     scene.remove(obj);
     drawnObjects = drawnObjects.filter(o => o !== obj);
@@ -124,17 +178,17 @@ function undo() {
         }
 
     } else if (a.type === 'move') {
-        translateCadObjects(a.objs, -a.dx, -a.dy);
+        translateCadObjects(a.objs, -a.dx, -a.dy, -(a.dz || 0));
 
     } else if (a.type === 'modify') {
         CAD.createContext().restoreObjects(a.before);
 
     } else if (a.type === 'replace') {
         removeEntities(a.afterObjects || []);
-        (a.beforeObjects || []).forEach(o => addEntity(o, false));
+        addEntities(a.beforeObjects || [], false);
 
     } else {
-        a.objs.forEach(o => addEntity(o, false));
+        addEntities(a.objs || [], false);
     }
     redoStack.push(a);
     markSafarProjectDirty();
@@ -149,17 +203,17 @@ function redo() {
     clearHover();
     hoverObject = null;
     if (a.type === 'add') {
-        a.objs.forEach(o => addEntity(o, false));
+        addEntities(a.objs || [], false);
 
     } else if (a.type === 'move') {
-        translateCadObjects(a.objs, a.dx, a.dy);
+        translateCadObjects(a.objs, a.dx, a.dy, a.dz || 0);
 
     } else if (a.type === 'modify') {
         CAD.createContext().restoreObjects(a.after);
 
     } else if (a.type === 'replace') {
-        (a.beforeObjects || []).forEach(o => removeEntity(o));
-        (a.afterObjects || []).forEach(o => addEntity(o, false));
+        removeEntities(a.beforeObjects || []);
+        addEntities(a.afterObjects || [], false);
 
     } else {
         removeEntities(a.objs);

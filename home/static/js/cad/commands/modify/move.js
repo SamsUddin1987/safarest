@@ -65,9 +65,8 @@
                 return;
             }
 
-            const before = context.captureObjects(objects);
             context.translateObjects(objects, dx, dy, dz);
-            context.recordModify(objects, before);
+            context.recordMove(objects, dx, dy, dz);
 
             context.notify(`Moved ${objects.length} object(s).`);
             reset(context);
