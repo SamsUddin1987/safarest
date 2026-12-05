@@ -1436,13 +1436,15 @@ function createCADCommandContext() {
         applyMatrix(objects, matrix) {
             (objects || []).forEach(object => {
                 const applyChild = child => {
-                    if (child !== object && child.geometry) {
+                    // Sprite geometry is a camera-facing quad. Transform the
+                    // Sprite object position, never the quad's vertex buffer.
+                    if (child !== object && child.geometry && !child.isSprite) {
                         child.geometry.applyMatrix4(matrix);
                         child.geometry.computeBoundingSphere();
                     }
                     if (child !== object && child.isSprite) child.position.applyMatrix4(matrix);
                 };
-                if (object.geometry) {
+                if (object.geometry && !object.isSprite) {
                     object.geometry.applyMatrix4(matrix);
                     object.geometry.computeBoundingSphere();
                 }

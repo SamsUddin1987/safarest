@@ -15,6 +15,9 @@
     let currentFileHandle = null;
     let currentFileName = '';
     let currentProjectId = null;
+    let temporaryFileHandle = null;
+    let temporaryFileName = '';
+    let temporaryStorageMode = 'unavailable';
 
     function createProjectId() {
         if (global.crypto && typeof global.crypto.randomUUID === 'function') {
@@ -32,6 +35,7 @@
     const RECOVERY_KEY = 'active-project';
     const PERSISTED_FILE_HANDLE_KEY = 'active-file-handle';
     const ACTIVE_PROJECT_META_KEY = 'active-project-meta';
+    const RECENT_FILE_HANDLES_KEY = 'recent-file-handles';
     const AUTOSAVE_INTERVAL_KEY = 'safaredge.autosave.intervalSeconds';
     const DEFAULT_AUTOSAVE_SECONDS = 60;
     let autoSaveTimer = null;
@@ -42,6 +46,34 @@
     let lastAutoSavedVersion = 0;
     let recoveryNoticeShown = false;
     let recoveryDbPromise = null;
+    let startupMode = 'pending';
+    const FRESH_LAUNCH_QUERY_KEY = 'safarEdgeCadLaunch';
+
+    function consumeFreshLaunchFlag() {
+        try {
+            const currentUrl = new URL(global.location.href);
+            const isFresh = currentUrl.searchParams.get(FRESH_LAUNCH_QUERY_KEY) === 'fresh';
+            if (isFresh) {
+                // Consume the launch marker before any asynchronous startup work.
+                // Removing it from the address bar ensures Ctrl+F5 / reload
+                // follows the normal restore path instead of creating another blank drawing.
+                currentUrl.searchParams.delete(FRESH_LAUNCH_QUERY_KEY);
+                global.history.replaceState(
+                    global.history.state,
+                    '',
+                    currentUrl.pathname + currentUrl.search + currentUrl.hash
+                );
+            }
+            return isFresh;
+        } catch (error) {
+            console.warn('SAFAR EDGE: could not read/consume the CAD launch URL marker:', error);
+            return false;
+        }
+    }
+
+    // Capture the one-time launch intent synchronously, before page load handlers
+    // or recovery timers can run. A hard refresh sees the cleaned URL and restores.
+    const freshHomeLaunchRequested = consumeFreshLaunchFlag();
 
     function getContext() {
         if (!global.CAD || typeof global.CAD.createContext !== 'function') {
@@ -933,6 +965,263 @@
         }
     }
 
+    // Each CAD Workspace visit starts with a fresh, private local working file.
+    // OPFS is browser-managed disk storage: it is local to this device/profile,
+    // is never uploaded to the SAFAR EDGE server, and is not a user-visible folder.
+    async function createTemporaryWorkingFile() {
+        temporaryFileHandle = null;
+        temporaryStorageMode = 'unavailable';
+        temporaryFileName = 'SAFAR_EDGE_TEMP_' + createProjectId() + '.est';
+
+        try {
+            if (global.navigator && global.navigator.storage &&
+                typeof global.navigator.storage.getDirectory === 'function') {
+                const root = await global.navigator.storage.getDirectory();
+                temporaryFileHandle = await root.getFileHandle(temporaryFileName, { create: true });
+                temporaryStorageMode = 'OPFS';
+                console.info('SAFAR EDGE temporary working file ready:', temporaryFileName, '(OPFS/local device)');
+                return true;
+            }
+        } catch (error) {
+            console.warn('SAFAR EDGE OPFS temporary file unavailable; using IndexedDB recovery storage:', error);
+        }
+
+        // IndexedDB is the compatibility fallback. It is also local to the
+        // browser profile and is cleared when the next workspace session starts.
+        temporaryStorageMode = 'IndexedDB';
+        console.info('SAFAR EDGE temporary working file using IndexedDB fallback:', temporaryFileName);
+        return false;
+    }
+
+    async function deleteTemporaryWorkingFile() {
+        const oldHandle = temporaryFileHandle;
+        const oldName = temporaryFileName;
+        temporaryFileHandle = null;
+        temporaryFileName = '';
+        temporaryStorageMode = 'unavailable';
+
+        if (oldHandle && global.navigator && global.navigator.storage &&
+            typeof global.navigator.storage.getDirectory === 'function') {
+            try {
+                const root = await global.navigator.storage.getDirectory();
+                await root.removeEntry(oldName);
+                console.info('SAFAR EDGE temporary working file removed:', oldName);
+            } catch (error) {
+                // A missing file is already effectively cleaned up.
+                if (error && error.name !== 'NotFoundError') {
+                    console.warn('SAFAR EDGE temporary file cleanup failed:', error);
+                }
+            }
+        }
+    }
+
+    function detachTemporaryWorkingFile() {
+        // Keep the OPFS entry as a recoverable recent file; only detach it
+        // from the current session so the next AutoSave cannot overwrite it.
+        temporaryFileHandle = null;
+        temporaryFileName = '';
+        temporaryStorageMode = 'unavailable';
+    }
+
+    async function rememberRecentFileHandle(handle, fileName) {
+        if (!handle || !handle.getFile) return;
+        try {
+            const db = await openRecoveryDatabase();
+            if (!db) return;
+            const entries = await new Promise(function (resolve, reject) {
+                const tx = db.transaction(RECOVERY_STORE_NAME, 'readonly');
+                const req = tx.objectStore(RECOVERY_STORE_NAME).get(RECENT_FILE_HANDLES_KEY);
+                req.onsuccess = function () { resolve(req.result && Array.isArray(req.result.entries) ? req.result.entries : []); };
+                req.onerror = function () { reject(req.error); };
+            });
+            const name = fileName || handle.name || 'Untitled.est';
+            const next = [{ name: name, handle: handle, savedAt: new Date().toISOString() }]
+                .concat(entries.filter(function (item) { return item && item.name !== name; }))
+                .slice(0, 12);
+            await new Promise(function (resolve, reject) {
+                const tx = db.transaction(RECOVERY_STORE_NAME, 'readwrite');
+                tx.objectStore(RECOVERY_STORE_NAME).put({ id: RECENT_FILE_HANDLES_KEY, entries: next });
+                tx.oncomplete = resolve;
+                tx.onerror = function () { reject(tx.error); };
+                tx.onabort = function () { reject(tx.error); };
+            });
+        } catch (error) {
+            console.warn('SAFAR EDGE recent file list could not be updated:', error);
+        }
+    }
+
+    async function readRecentFileHandles() {
+        try {
+            const db = await openRecoveryDatabase();
+            if (!db) return [];
+            return await new Promise(function (resolve, reject) {
+                const tx = db.transaction(RECOVERY_STORE_NAME, 'readonly');
+                const req = tx.objectStore(RECOVERY_STORE_NAME).get(RECENT_FILE_HANDLES_KEY);
+                req.onsuccess = function () { resolve(req.result && Array.isArray(req.result.entries) ? req.result.entries : []); };
+                req.onerror = function () { reject(req.error); };
+            });
+        } catch (error) {
+            console.warn('SAFAR EDGE recent files could not be read:', error);
+            return [];
+        }
+    }
+
+    async function listRecentProjects() {
+        const items = [];
+        // Temporary working files are retained in OPFS between CAD sessions.
+        try {
+            if (global.navigator && global.navigator.storage && typeof global.navigator.storage.getDirectory === 'function') {
+                const root = await global.navigator.storage.getDirectory();
+                for await (const pair of root.entries()) {
+                    const name = pair[0];
+                    const handle = pair[1];
+                    if (handle.kind !== 'file' || !/^SAFAR_EDGE_TEMP_.*\.est$/i.test(name)) continue;
+                    try {
+                        const file = await handle.getFile();
+                        if (!file.size) continue;
+                        items.push({ type: 'temporary', name: name, savedAt: file.lastModified, handle: handle, size: file.size });
+                    } catch (_) {}
+                }
+            }
+        } catch (error) {
+            console.warn('SAFAR EDGE could not enumerate temporary projects:', error);
+        }
+
+        // Include the last files the user explicitly opened/saved, where the
+        // browser supports persistent FileSystemFileHandle storage.
+        const recentHandles = await readRecentFileHandles();
+        for (const entry of recentHandles) {
+            if (!entry || !entry.handle || items.some(function (item) { return item.name === entry.name; })) continue;
+            items.push({ type: 'project', name: entry.name, savedAt: entry.savedAt, handle: entry.handle });
+        }
+        const archivedRecoveries = await readRecentRecoverySnapshots();
+        for (const recovery of archivedRecoveries) {
+            items.push({
+                type: 'recovery',
+                id: recovery.id,
+                name: recovery.fileName || 'Recovered working copy',
+                savedAt: recovery.savedAt,
+                data: recovery.data
+            });
+        }
+        items.sort(function (a, b) {
+            const at = typeof a.savedAt === 'number' ? a.savedAt : Date.parse(a.savedAt || '') || 0;
+            const bt = typeof b.savedAt === 'number' ? b.savedAt : Date.parse(b.savedAt || '') || 0;
+            return bt - at;
+        });
+        return items.slice(0, 20);
+    }
+
+    async function openRecentTemporaryProject(name) {
+        const root = await global.navigator.storage.getDirectory();
+        const handle = await root.getFileHandle(name);
+        const file = await handle.getFile();
+        const data = await readProjectFile(file);
+        await loadProjectData(data);
+        currentFileHandle = null;
+        currentFileName = '';
+        currentProjectId = data.project && data.project.id ? String(data.project.id) : currentProjectId;
+        temporaryFileHandle = handle;
+        temporaryFileName = name;
+        temporaryStorageMode = 'OPFS';
+        await deletePersistedFileHandle();
+        await deleteActiveProjectMetadata();
+        isDirty = false;
+        lastAutoSavedVersion = dirtyVersion;
+        restoreCadCrosshairCursor();
+        getContext().notify('Recovered temporary working file: ' + name + '. Use Save As to keep it permanently.');
+    }
+
+    async function openRecentProject(entry) {
+        if (!entry) return;
+        if (isDirty && !global.confirm('Open this recent file? Unsaved changes in the current drawing will remain in its temporary recovery file.')) return;
+        if (entry.type === 'temporary') {
+            await openRecentTemporaryProject(entry.name);
+            return;
+        }
+        if (entry.type === 'recovery') {
+            await loadProjectData(entry.data);
+            detachTemporaryWorkingFile();
+            currentFileHandle = null;
+            currentFileName = '';
+            // loadProjectData already restores the camera embedded in this
+            // recovery snapshot; do not override it with another project's viewport key.
+            isDirty = false;
+            lastAutoSavedVersion = dirtyVersion;
+            restoreCadCrosshairCursor();
+            getContext().notify('Recovered local AutoSave copy. Use Save As to keep it permanently.');
+            return;
+        }
+        const handle = entry.handle;
+        const permission = typeof handle.queryPermission === 'function'
+            ? await handle.queryPermission({ mode: 'read' }) : 'granted';
+        if (permission !== 'granted' && typeof handle.requestPermission === 'function') {
+            const requested = await handle.requestPermission({ mode: 'read' });
+            if (requested !== 'granted') throw new Error('Read permission was not granted for ' + entry.name);
+        }
+        const file = await handle.getFile();
+        await openProjectFile(file, handle);
+    }
+
+    async function showRecentProjects() {
+        const items = await listRecentProjects();
+        const old = document.getElementById('safar-edge-recent-projects');
+        if (old) old.remove();
+        const overlay = document.createElement('div');
+        overlay.id = 'safar-edge-recent-projects';
+        overlay.style.cssText = 'position:fixed;inset:0;z-index:50000;background:rgba(0,0,0,.68);display:flex;align-items:center;justify-content:center;padding:20px;';
+        const panel = document.createElement('div');
+        panel.style.cssText = 'width:min(620px,96vw);max-height:80vh;overflow:auto;background:#20242a;color:#f4f4f4;border:1px solid #555;border-radius:10px;padding:18px;box-shadow:0 12px 40px #0009;font:14px Arial,sans-serif;';
+        const heading = document.createElement('h2');
+        heading.textContent = 'Recent CAD Files';
+        heading.style.cssText = 'margin:0 0 8px;font-size:19px;';
+        panel.appendChild(heading);
+        const note = document.createElement('p');
+        note.textContent = 'Temporary working files are stored locally in this browser. Select one to recover it. They are not uploaded to the server.';
+        note.style.cssText = 'color:#bbb;line-height:1.45;margin:0 0 14px;';
+        panel.appendChild(note);
+        if (!items.length) {
+            const empty = document.createElement('p');
+            empty.textContent = 'No recent local CAD files were found.';
+            panel.appendChild(empty);
+        }
+        items.forEach(function (entry) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.style.cssText = 'display:block;width:100%;text-align:left;margin:7px 0;padding:11px 12px;border:1px solid #555;border-radius:7px;background:#2b3139;color:#fff;cursor:pointer;';
+            const title = document.createElement('strong');
+            title.textContent = entry.name;
+            const meta = document.createElement('small');
+            const date = typeof entry.savedAt === 'number' ? new Date(entry.savedAt) : new Date(entry.savedAt || Date.now());
+            meta.textContent = (entry.type === 'temporary' ? 'Temporary local working file' : (entry.type === 'recovery' ? 'Archived AutoSave recovery copy' : 'Saved project')) + ' · ' + (isNaN(date.getTime()) ? '' : date.toLocaleString());
+            meta.style.cssText = 'display:block;color:#b9c1ca;margin-top:4px;';
+            button.appendChild(title);
+            button.appendChild(meta);
+            button.addEventListener('click', async function () {
+                button.disabled = true;
+                try {
+                    await openRecentProject(entry);
+                    overlay.remove();
+                } catch (error) {
+                    button.disabled = false;
+                    global.alert('Unable to open recent file: ' + error.message);
+                }
+            });
+            panel.appendChild(button);
+        });
+        const footer = document.createElement('div');
+        footer.style.cssText = 'display:flex;justify-content:flex-end;margin-top:14px;';
+        const close = document.createElement('button');
+        close.textContent = 'Close';
+        close.style.cssText = 'padding:8px 18px;border-radius:6px;border:1px solid #777;background:#444;color:#fff;cursor:pointer;';
+        close.addEventListener('click', function () { overlay.remove(); });
+        footer.appendChild(close);
+        panel.appendChild(footer);
+        overlay.addEventListener('click', function (event) { if (event.target === overlay) overlay.remove(); });
+        overlay.appendChild(panel);
+        document.body.appendChild(overlay);
+    }
+
     async function saveProject() {
         // Chrome / Edge: overwrite the currently selected project file.
         if (currentFileHandle) {
@@ -948,6 +1237,7 @@
             const data = buildProjectData();
             await writeToHandle(currentFileHandle, data);
             await persistFileHandle(currentFileHandle);
+            await rememberRecentFileHandle(currentFileHandle, currentFileName);
             if (global.SafarEdgeSplitView &&
                 typeof global.SafarEdgeSplitView.restoreForProject === 'function') {
                 global.SafarEdgeSplitView.restoreForProject(
@@ -1025,10 +1315,12 @@
                 currentFileHandle = handle;
                 currentFileName = handle.name;
                 await persistFileHandle(handle);
+                await rememberRecentFileHandle(handle, currentFileName);
                 await persistActiveProjectMetadata(currentFileName);
                 isDirty = false;
                 lastAutoSavedVersion = dirtyVersion;
                 await saveRecoverySnapshot(data);
+                await deleteTemporaryWorkingFile();
 
                 getContext().notify(
                     'Project saved: ' + currentFileName
@@ -1055,6 +1347,7 @@
         await deletePersistedFileHandle();
         await persistActiveProjectMetadata(currentFileName);
         await saveRecoverySnapshot(data);
+        await deleteTemporaryWorkingFile();
 
         getContext().notify(
             'Project download started: ' + currentFileName
@@ -1068,6 +1361,8 @@
 
         currentFileHandle = handle;
         currentFileName = file.name || handle?.name || 'Untitled.est';
+        detachTemporaryWorkingFile();
+        if (handle) await rememberRecentFileHandle(handle, currentFileName);
         if (global.SafarEdgeSplitView &&
             typeof global.SafarEdgeSplitView.restoreForProject === 'function') {
             global.SafarEdgeSplitView.restoreForProject(
@@ -1263,9 +1558,14 @@
         lastAutoSavedVersion = dirtyVersion;
         deletePersistedFileHandle();
         deleteActiveProjectMetadata();
-        deleteRecoverySnapshot();
 
         context.notify('New project created.');
+        // Archive the previous IndexedDB recovery copy before clearing the
+        // active slot. OPFS temporary files are retained separately as well.
+        detachTemporaryWorkingFile();
+        return archiveRecoverySnapshot()
+            .then(deleteRecoverySnapshot)
+            .then(createTemporaryWorkingFile);
     }
 
     function scheduleRecoveryAutoSave(delay = 350) {
@@ -1503,6 +1803,52 @@
         });
     }
 
+    async function archiveRecoverySnapshot() {
+        try {
+            const snapshot = await readRecoverySnapshot();
+            if (!snapshot || !snapshot.data) return false;
+            const db = await openRecoveryDatabase();
+            if (!db) return false;
+            const id = 'recent-recovery-' + Date.now();
+            await new Promise(function (resolve, reject) {
+                const tx = db.transaction(RECOVERY_STORE_NAME, 'readwrite');
+                tx.objectStore(RECOVERY_STORE_NAME).put({
+                    id: id,
+                    savedAt: snapshot.savedAt || new Date().toISOString(),
+                    fileName: snapshot.fileName || 'Recovered working copy',
+                    data: snapshot.data
+                });
+                tx.oncomplete = resolve;
+                tx.onerror = function () { reject(tx.error); };
+                tx.onabort = function () { reject(tx.error); };
+            });
+            return true;
+        } catch (error) {
+            console.warn('SAFAR EDGE could not archive the previous recovery snapshot:', error);
+            return false;
+        }
+    }
+
+    async function readRecentRecoverySnapshots() {
+        try {
+            const db = await openRecoveryDatabase();
+            if (!db) return [];
+            return await new Promise(function (resolve, reject) {
+                const tx = db.transaction(RECOVERY_STORE_NAME, 'readonly');
+                const req = tx.objectStore(RECOVERY_STORE_NAME).getAll();
+                req.onsuccess = function () {
+                    resolve((req.result || []).filter(function (item) {
+                        return item && typeof item.id === 'string' && item.id.indexOf('recent-recovery-') === 0 && item.data;
+                    }));
+                };
+                req.onerror = function () { reject(req.error); };
+            });
+        } catch (error) {
+            console.warn('SAFAR EDGE archived recovery list could not be read:', error);
+            return [];
+        }
+    }
+
     async function deleteRecoverySnapshot() {
         try {
             const db = await openRecoveryDatabase();
@@ -1527,6 +1873,17 @@
 
         try {
             const data = buildProjectData();
+
+            // Unsaved drawings are written to the private temporary local file.
+            // This file is never treated as the user's permanent project.
+            if (!currentFileHandle && temporaryFileHandle &&
+                typeof temporaryFileHandle.createWritable === 'function') {
+                await writeToHandle(temporaryFileHandle, data);
+                lastAutoSavedVersion = versionBeingSaved;
+                if (dirtyVersion === versionBeingSaved) isDirty = false;
+                getContext().notify('Temporary working copy saved locally. Use Save or Save As to choose a permanent file.');
+                return;
+            }
 
             // If a project file is open and write permission is already granted,
             // update that exact .est file. Do not trigger permission prompts in a timer.
@@ -1660,14 +2017,28 @@
         }, true);
     }
 
+    // Defaults for newly-created blank drawings. Existing saved projects
+    // retain their own dimension styles when reopened; New Project uses this
+    // fresh default profile.
     global.SAFAR_EDGE_DEFAULT_DIMENSION_SETTINGS =
         cloneJSON(global.CAD.Dimension.getSettings());
+
+    ['ISO-25', 'CIVIL-2.5'].forEach(function (styleName) {
+        const style = global.SAFAR_EDGE_DEFAULT_DIMENSION_SETTINGS.styles &&
+            global.SAFAR_EDGE_DEFAULT_DIMENSION_SETTINGS.styles[styleName];
+        if (!style) return;
+        style.textHeight = 15;
+        style.arrowSize = 3;
+    });
+    global.SAFAR_EDGE_DEFAULT_DIMENSION_SETTINGS.currentStyle = 'ISO-25';
 
     global.SafarEdgeProjectFiles = {
         newProject,
         openProject,
         saveProject,
         saveProjectAs,
+        showRecentProjects,
+        listRecentProjects,
         markDirty,
         createSpreadsheetHooks,
         getAutoSaveIntervalSeconds,
@@ -1683,6 +2054,14 @@
             return currentProjectId;
         },
 
+        getStartupMode: function () {
+            return startupMode;
+        },
+
+        getTemporaryWorkingFileInfo: function () {
+            return { name: temporaryFileName, mode: temporaryStorageMode, ready: !!temporaryFileHandle };
+        },
+
         isDirty: function () {
             return isDirty;
         }
@@ -1692,13 +2071,44 @@
     registerProjectShortcuts();
     bindViewportPersistence();
 
-    // Start AutoSave after CAD and Luckysheet have completed initialization.
+    // Startup has two deliberately separate paths:
+    // 1) A new window launched from Home carries a one-use session marker and
+    //    starts blank.
+    // 2) A reload/hard refresh has no marker, so restore the existing project,
+    //    local recovery snapshot, camera and viewport exactly as before.
     global.addEventListener('load', async function () {
-        // Restore the previously opened .est handle so Save and AutoSave keep
-        // writing to the same file after a hard refresh.
-        await restorePersistedProjectState();
-        startAutoSaveTimer();
-        await offerRecoveryOnStartup();
+        try {
+            if (freshHomeLaunchRequested) {
+                startupMode = 'fresh-home-launch';
+                // newProject() clears the prior active recovery state and
+                // creates a new temporary local working file. This branch is
+                // never run by a hard refresh because the marker is consumed
+                // on the first load of the newly opened CAD window.
+                await newProject();
+                // A fresh drawing must not inherit the previous unsaved
+                // workspace camera. The normal reload path deliberately keeps
+                // this key so camera/zoom/pan restore exactly after refresh.
+                try {
+                    global.localStorage.removeItem('safaredge.viewport.unsaved-workspace');
+                } catch (storageError) {
+                    console.warn('SAFAR EDGE: could not clear the previous blank-workspace viewport:', storageError);
+                }
+                console.info('SAFAR EDGE: new blank CAD session launched from Home.');
+            } else {
+                startupMode = 'restore-existing-session';
+                await restorePersistedProjectState();
+                startAutoSaveTimer();
+                await offerRecoveryOnStartup();
+                console.info('SAFAR EDGE: existing CAD session restored (reload/reopen).');
+            }
+        } catch (error) {
+            console.error('SAFAR EDGE CAD startup failed:', error);
+            try {
+                getContext().notify('CAD startup recovery encountered an issue: ' + error.message);
+            } catch (_) {}
+        }
+
+        if (!autoSaveTimer) startAutoSaveTimer();
     }, { once: true });
 
     // Flush pending edits when the user switches tabs or refreshes/closes.

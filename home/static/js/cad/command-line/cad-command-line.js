@@ -4,6 +4,11 @@ const RE_NUM = /^[-+]?(?:\d+\.?\d*|\.\d+)$/;
 const RE_CART = /^([-+]?(?:\d+\.?\d*|\.\d+)),([-+]?(?:\d+\.?\d*|\.\d+))$/;
 const RE_POLAR = /^([-+]?(?:\d+\.?\d*|\.\d+))<([-+]?(?:\d+\.?\d*|\.\d+))$/;
 
+// Cursor-based command autocomplete state.
+let suggestionAnchorEl = null;
+
+const CAD_RECENT_COMMANDS_KEY = 'safarEdge.recentCommands.v1';
+
 // Shared double-ENTER detector for dimension tools. Both the command-line
 // input and drawing-canvas keyboard handlers call commandEnter().
 let lastDimensionEnterAt = 0;
@@ -185,7 +190,7 @@ function setupCommandLine(container) {
     const old = document.getElementById('cad-cmd-input');
     if (old) old.remove();
 
-    textEl.style.cssText += 'white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:55%; flex-shrink:1;';
+    textEl.style.cssText += 'white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:55%; flex-shrink:1; font-family:Calibri,Arial,sans-serif; font-size:14px;';
 
     cmdInputEl = document.createElement('input');
     cmdInputEl.id = 'cad-cmd-input';
@@ -193,38 +198,127 @@ function setupCommandLine(container) {
     cmdInputEl.autocomplete = 'off';
     cmdInputEl.spellcheck = false;
     cmdInputEl.placeholder = 'Type a command (L, PL, REC, C, Z, HELP)';
-    cmdInputEl.style.cssText = `flex:1; min-width:120px; margin:0 14px; background:transparent; border:none;
-        outline:none; color:#fff; font:inherit; caret-color:#00ffcc;`;
+    cmdInputEl.style.cssText = `display:block; flex:0 0 54px; width:54px; min-width:54px; max-width:54px;
+        height:23px; min-height:23px; max-height:23px; box-sizing:border-box; margin:0;
+        padding:2px 4px; background:rgba(32,42,50,.94); border:1px solid #52616b;
+        border-radius:3px; outline:none; color:#f2f5f7; font:14px Calibri,Arial,sans-serif;
+        caret-color:#00ffcc; box-shadow:none; appearance:textfield; -webkit-appearance:none;`;
     bar.insertBefore(cmdInputEl, document.getElementById('cad-coords'));
 
     cmdOverlayEl = document.createElement('div');
     cmdOverlayEl.id = 'cad-cmd-overlay';
-    cmdOverlayEl.style.cssText = `position:absolute; left:15px; bottom:56px; max-width:60%; display:none; z-index:1000;
-        background:rgba(24,24,24,0.82); border:1px solid #333; border-radius:3px; padding:4px 8px;
-        font: 12px Consolas, 'Courier New', monospace; line-height:1.5;`;
+
+    cmdOverlayEl.style.cssText = `
+        position:absolute;
+        left:15px;
+        bottom:56px;
+        width:max-content;
+        max-width:min(560px, calc(100% - 16px));
+        max-height:260px;
+        overflow-y:auto;
+        display:none;
+        z-index:10020;
+        background:rgba(24,24,24,0.96);
+        border:1px solid #52616b;
+        border-radius:3px;
+        padding:4px 8px;
+        font:13px Calibri,Arial,sans-serif;
+        line-height:1.65;
+        box-shadow:0 3px 10px rgba(0,0,0,.35);
+    `;
+
     container.appendChild(cmdOverlayEl);
 
     cmdInputEl.addEventListener('keydown', onCmdKeyDown);
-    cmdInputEl.addEventListener('input', updateSuggestions);
-    cmdInputEl.addEventListener('blur', () => { suggestions = []; suggestIdx = -1; renderCmdOverlay(); });
+
+    cmdInputEl.addEventListener('input', () => {
+        updateSuggestions(cmdInputEl.value, cmdInputEl);
+    });
+
+    cmdInputEl.addEventListener('blur', () => {
+        if (suggestionAnchorEl === cmdInputEl) {
+            suggestions = [];
+            suggestIdx = -1;
+            suggestionAnchorEl = null;
+            renderCmdOverlay();
+        }
+    });
 }
 
 function focusCmd() { if (cmdInputEl) cmdInputEl.focus(); }
 
+
 function renderCmdOverlay() {
     if (!cmdOverlayEl) return;
+
     cmdOverlayEl.innerHTML = '';
     clearTimeout(cmdOverlayTimer);
+
+    // Automatically size popup to its longest suggestion.
+    cmdOverlayEl.style.width = 'max-content';
+    cmdOverlayEl.style.minWidth = '180px';
+    cmdOverlayEl.style.maxWidth = 'min(560px, calc(100vw - 24px))';
+    cmdOverlayEl.style.boxSizing = 'border-box';
+    cmdOverlayEl.style.whiteSpace = 'nowrap';
+
+    // Position suggestions immediately below the active input.
+    if (suggestionAnchorEl && suggestionAnchorEl.isConnected) {
+        const anchorRect = suggestionAnchorEl.getBoundingClientRect();
+        const parentRect = cmdOverlayEl.parentElement.getBoundingClientRect();
+
+        cmdOverlayEl.style.position = 'absolute';
+        cmdOverlayEl.style.left =
+            `${Math.max(0, anchorRect.left - parentRect.left)}px`;
+        cmdOverlayEl.style.top =
+            `${anchorRect.bottom - parentRect.top + 5}px`;
+        cmdOverlayEl.style.bottom = 'auto';
+        cmdOverlayEl.style.maxWidth = 'min(560px, calc(100% - 16px))';
+        cmdOverlayEl.style.maxHeight = '260px';
+        cmdOverlayEl.style.overflowY = 'auto';
+        cmdOverlayEl.style.zIndex = '10020';
+    } else {
+        // Retain the original command-history position.
+        cmdOverlayEl.style.position = 'absolute';
+        cmdOverlayEl.style.left = '15px';
+        cmdOverlayEl.style.top = 'auto';
+        cmdOverlayEl.style.bottom = '56px';
+        cmdOverlayEl.style.maxHeight = '260px';
+        cmdOverlayEl.style.overflowY = 'auto';
+    }
 
     if (suggestions.length) {
         suggestions.forEach((c, i) => {
             const row = document.createElement('div');
-            row.textContent = `${c.name}${c.aliases.length ? '  (' + c.aliases.join(', ') + ')' : ''}  —  ${c.desc}${c.run ? '' : '  [not available yet]'}`;
-            row.style.cssText = `padding:1px 6px; cursor:pointer; color:${c.run ? '#00ffcc' : '#777'};` +
-                (i === suggestIdx ? 'background:#094771;' : '');
-            row.addEventListener('mousedown', e => { e.preventDefault(); chooseSuggestion(c); });
+
+            const aliases = Array.isArray(c.aliases)
+                ? c.aliases : [];
+
+            const description = c.desc || c.description || '';
+
+            const implemented =
+                typeof c.execute === 'function' ||
+                typeof c.run === 'function';
+
+            row.textContent =
+                `${c.name}` +
+                `${aliases.length ? '  (' + aliases.join(', ') + ')' : ''}` +
+                `${implemented ? '' : '  [NOT IMPLEMENTED]'}`;
+
+            row.style.cssText =
+                `padding:4px 8px; cursor:pointer; white-space:nowrap;` +
+                `color:${implemented ? '#00ffcc' : '#999'};` +
+                (i === suggestIdx
+                    ? 'background:#094771; outline:1px solid #1675b9;'
+                    : '');
+
+            row.addEventListener('mousedown', e => {
+                e.preventDefault();
+                chooseSuggestion(c);
+            });
+
             cmdOverlayEl.appendChild(row);
         });
+
         cmdOverlayEl.style.pointerEvents = 'auto';
     } else {
         cmdLog.slice(-cmdOverlayMax).forEach(t => {
@@ -233,37 +327,421 @@ function renderCmdOverlay() {
             row.style.color = '#bbb';
             cmdOverlayEl.appendChild(row);
         });
+
         cmdOverlayEl.style.pointerEvents = 'none';
-        // history fades away after a few seconds, like AutoCAD
-        cmdOverlayTimer = setTimeout(() => { if (!suggestions.length) cmdOverlayEl.style.display = 'none'; },
-                                     cmdOverlayMax > 3 ? 20000 : 7000);
+
+        cmdOverlayTimer = setTimeout(() => {
+            if (!suggestions.length) {
+                cmdOverlayEl.style.display = 'none';
+            }
+        }, cmdOverlayMax > 3 ? 20000 : 7000);
     }
-    cmdOverlayEl.style.display = cmdOverlayEl.childNodes.length ? 'block' : 'none';
+
+    cmdOverlayEl.style.display =
+        cmdOverlayEl.childNodes.length ? 'block' : 'none';
+
+    if (suggestions.length) {
+        // Fit content, subject to viewport width.
+        cmdOverlayEl.style.width = 'max-content';
+
+        const viewportLimit = Math.max(
+            180,
+            window.innerWidth - 24
+        );
+
+        cmdOverlayEl.style.maxWidth =
+            `${Math.min(560, viewportLimit)}px`;
+
+        cmdOverlayEl.style.overflowX = 'auto';
+        cmdOverlayEl.style.overflowY = 'auto';
+    }
 }
 
-function updateSuggestions() {
-    const v = cmdInputEl.value.trim().toUpperCase();
+function getRecentCADCommands() {
+    try {
+        const data = JSON.parse(
+            localStorage.getItem(CAD_RECENT_COMMANDS_KEY) || '[]'
+        );
+        return Array.isArray(data) ? data : [];
+    } catch (error) {
+        return [];
+    }
+}
+
+function recordRecentCADCommand(commandName) {
+    try {
+        const name = String(commandName || '').toUpperCase();
+        if (!name) return;
+
+        const recent = getRecentCADCommands().filter(
+            item => item !== name
+        );
+
+        recent.unshift(name);
+
+        localStorage.setItem(
+            CAD_RECENT_COMMANDS_KEY,
+            JSON.stringify(recent.slice(0, 30))
+        );
+    } catch (error) {
+        // Suggestions continue working if browser storage is unavailable.
+    }
+}
+
+function getCADCommandMatchRank(command, query) {
+    const name = String(command.name || '').toUpperCase();
+    const aliases = (command.aliases || []).map(
+        alias => String(alias).toUpperCase()
+    );
+
+    const description = String(command.desc || '').toUpperCase();
+    const category = String(command.category || '').toUpperCase();
+
+    // Exact command name or alias.
+    if (name === query || aliases.includes(query)) return 0;
+
+    // Starts with the typed text.
+    if (name.startsWith(query) ||
+        aliases.some(alias => alias.startsWith(query))) return 1;
+
+    // Contains the typed text anywhere in the name or alias.
+    if (name.includes(query) ||
+        aliases.some(alias => alias.includes(query))) return 2;
+
+    // Search descriptive text and category.
+    if (description.includes(query) || category.includes(query)) return 3;
+
+    return 99;
+}
+
+function getCADCommandPopularity(name) {
+    const popular = {
+        LINE: 100,
+        MOVE: 95,
+        COPY: 90,
+        ERASE: 85,
+        OFFSET: 80,
+        TRIM: 75,
+        RECTANG: 70,
+        CIRCLE: 65,
+        PLINE: 60,
+        ZOOM: 55,
+        DIST: 50,
+        DIMLINEAR: 45,
+        DIMALIGNED: 44
+    };
+
+    return popular[name] || 0;
+}
+
+
+function getRecentCADCommands() {
+    try {
+        const value = JSON.parse(
+            localStorage.getItem(CAD_RECENT_COMMANDS_KEY) || '[]'
+        );
+
+        return Array.isArray(value) ? value : [];
+    } catch (_) {
+        return [];
+    }
+}
+
+function recordRecentCADCommand(name) {
+    try {
+        const key = String(name || '').toUpperCase();
+
+        const items = getRecentCADCommands()
+            .filter(item => item !== key);
+
+        items.unshift(key);
+
+        localStorage.setItem(
+            CAD_RECENT_COMMANDS_KEY,
+            JSON.stringify(items.slice(0, 30))
+        );
+    } catch (_) {
+        // Browser storage is optional.
+    }
+}
+
+function getCommandMatchRank(command, query) {
+    const name = String(command.name || '').toUpperCase();
+
+    const aliases = (command.aliases || [])
+        .map(alias => String(alias).toUpperCase());
+
+    const description = String(
+        command.desc || command.description || ''
+    ).toUpperCase();
+
+    const category = String(command.category || '').toUpperCase();
+
+    if (name === query || aliases.includes(query)) return 0;
+
+    if (
+        name.startsWith(query) ||
+        aliases.some(alias => alias.startsWith(query))
+    ) return 1;
+
+    if (
+        name.includes(query) ||
+        aliases.some(alias => alias.includes(query))
+    ) return 2;
+
+    if (
+        description.includes(query) ||
+        category.includes(query)
+    ) return 3;
+
+    return 99;
+}
+
+function isCADCommandInProgress() {
+    // Use the central CAD state API. The command-line module's legacy
+    // variables do not reliably reflect tools registered by newer modules
+    // such as ALIGN and MIRROR.
+    let activeTool = '';
+    let activePendingCommand = null;
+
+    try {
+        if (window.CAD && typeof window.CAD.getToolName === 'function') {
+            activeTool = String(window.CAD.getToolName() || '').toLowerCase();
+        }
+        if (window.CAD && typeof window.CAD.getPendingCommand === 'function') {
+            activePendingCommand = window.CAD.getPendingCommand();
+        }
+    } catch (_) {
+        // Fall back to the legacy state below if a state provider is unavailable.
+    }
+
+    const centralToolActive = !!activeTool && activeTool !== 'select';
+    const centralPromptActive = !!activePendingCommand;
+    const legacyToolActive =
+        (typeof currentTool !== 'undefined' && currentTool !== 'select') ||
+        (typeof isDrawing !== 'undefined' && !!isDrawing);
+
+    return centralToolActive || centralPromptActive ||
+        legacyToolActive || !!pendingCommand;
+}
+
+function clearCommandAutocomplete(hideOverlay = false) {
     suggestions = [];
     suggestIdx = -1;
-    if (v && !/^[-+@#.\d]/.test(v)) {
-        suggestions = CAD.getCommands()
-            .filter(c => c.name.startsWith(v) || c.aliases.some(a => a.startsWith(v)))
-            .sort((a, b) => {
-                const ea = (a.name === v || a.aliases.includes(v)) ? 0 : 1;
-                const eb = (b.name === v || b.aliases.includes(v)) ? 0 : 1;
-                if (ea !== eb) return ea - eb;
-                if (!!a.run !== !!b.run) return a.run ? -1 : 1;
-                return a.name.localeCompare(b.name);
-            })
-            .slice(0, 8);
+    suggestionAnchorEl = null;
+
+    if (hideOverlay && cmdOverlayEl) {
+        clearTimeout(cmdOverlayTimer);
+        cmdOverlayEl.innerHTML = '';
+        cmdOverlayEl.style.display = 'none';
     }
+}
+
+function updateSuggestions(value, anchorEl) {
+    // Do not show command suggestions while another command is awaiting
+    // a point, option, confirmation, or completion/cancellation.
+    if (isCADCommandInProgress()) {
+        clearCommandAutocomplete(true);
+        return;
+    }
+
+    const query = String(value || '').trim().toUpperCase();
+
+    suggestionAnchorEl = anchorEl || null;
+
+    suggestions = [];
+    suggestIdx = -1;
+
+    // Avoid treating coordinate entry as a command.
+    if (query && !/^[-+@#.,\d]/.test(query)) {
+
+        const recent = new Map(
+            getRecentCADCommands().map(
+                (name, index) => [name, index]
+            )
+        );
+
+        const popularity = {
+            LINE: 100,
+            MOVE: 95,
+            COPY: 90,
+            ERASE: 85,
+            OFFSET: 80,
+            TRIM: 75,
+            RECTANG: 70,
+            CIRCLE: 65,
+            PLINE: 60,
+            ZOOM: 55,
+            DIST: 50,
+            DIMLINEAR: 45,
+            DIMALIGNED: 44
+        };
+
+        suggestions = CAD.getCommands()
+            .map(command => ({
+                command,
+                rank: getCommandMatchRank(command, query)
+            }))
+            .filter(item => item.rank < 99)
+            .sort((a, b) => {
+                const ac = a.command;
+                const bc = b.command;
+
+                // Dimension commands receive priority for DIM searches.
+                if (query.startsWith('DIM')) {
+                    const aDim =
+                        ac.category === 'dimension' ||
+                        ac.name.startsWith('DIM');
+
+                    const bDim =
+                        bc.category === 'dimension' ||
+                        bc.name.startsWith('DIM');
+
+                    if (aDim !== bDim) {
+                        return aDim ? -1 : 1;
+                    }
+                }
+
+                if (a.rank !== b.rank) {
+                    return a.rank - b.rank;
+                }
+
+                const ar = recent.has(ac.name)
+                    ? recent.get(ac.name) : 999;
+
+                const br = recent.has(bc.name)
+                    ? recent.get(bc.name) : 999;
+
+                if (ar !== br) return ar - br;
+
+                const ap = popularity[ac.name] || 0;
+                const bp = popularity[bc.name] || 0;
+
+                if (ap !== bp) return bp - ap;
+
+                return ac.name.localeCompare(bc.name);
+            })
+            .slice(0, 12)
+            .map(item => item.command);
+    }
+
     renderCmdOverlay();
 }
 
+
+window.SafarEdgeCommandAutocomplete = {
+    update(value, anchorEl) {
+        updateSuggestions(value, anchorEl);
+    },
+
+    moveSelection(direction) {
+        if (!suggestions.length) return false;
+
+        suggestIdx =
+            (suggestIdx + direction + suggestions.length) %
+            suggestions.length;
+
+        renderCmdOverlay();
+        return true;
+    },
+
+    hasSuggestions() {
+        return suggestions.length > 0;
+    },
+
+    isCommandActive() {
+        return isCADCommandInProgress();
+    },
+
+    getCommandState() {
+        return {
+            activeTool: window.CAD && typeof window.CAD.getToolName === 'function'
+                ? window.CAD.getToolName()
+                : null,
+            hasPendingPrompt: !!(
+                window.CAD && typeof window.CAD.getPendingCommand === 'function'
+                    ? window.CAD.getPendingCommand()
+                    : pendingCommand
+            ),
+            autocompleteSuppressed: isCADCommandInProgress()
+        };
+    },
+
+    selectedName() {
+        return suggestIdx >= 0 && suggestions[suggestIdx]
+            ? suggestions[suggestIdx].name
+            : '';
+    },
+
+    accept() {
+        if (!suggestions.length) return '';
+
+        const item = suggestions[
+            suggestIdx >= 0 ? suggestIdx : 0
+        ];
+
+        recordRecentCADCommand(item.name);
+
+        suggestions = [];
+        suggestIdx = -1;
+        suggestionAnchorEl = null;
+
+        renderCmdOverlay();
+
+        return item.name;
+    },
+
+    clear() {
+        suggestions = [];
+        suggestIdx = -1;
+        suggestionAnchorEl = null;
+
+        renderCmdOverlay();
+    },
+
+    refreshPosition() {
+        if (
+            !suggestions.length ||
+            !suggestionAnchorEl ||
+            !suggestionAnchorEl.isConnected ||
+            !cmdOverlayEl
+        ) return;
+
+        const anchorRect =
+            suggestionAnchorEl.getBoundingClientRect();
+
+        const parentRect =
+            cmdOverlayEl.parentElement.getBoundingClientRect();
+
+        cmdOverlayEl.style.left =
+            `${Math.max(0, anchorRect.left - parentRect.left)}px`;
+
+        cmdOverlayEl.style.top =
+            `${anchorRect.bottom - parentRect.top + 5}px`;
+    }
+};
+
 function chooseSuggestion(c) {
+    if (!c) return;
+    recordRecentCADCommand(c.name);
+
+    // Do not execute planned commands that have no implementation.
+    if (!c.run && !c.execute) {
+        notify(c.name + ' is recognised but is not implemented yet.');
+        cmdInputEl.value = '';
+        suggestions = [];
+        suggestIdx = -1;
+        renderCmdOverlay();
+        return;
+    }
+
+    recordRecentCADCommand(c.name);
+
     cmdInputEl.value = '';
     suggestions = [];
     suggestIdx = -1;
+
+    renderCmdOverlay();
     processCommandText(c.name);
 }
 
@@ -380,6 +858,7 @@ function processCommandText(raw) {
 }
 
 function runCommand(cmd) {
+    clearCommandAutocomplete(true);
     lastDimensionEnterAt = 0;
     lastDimensionEnterTool = null;
     // typing a new command ends the one in progress (a polyline in progress is kept)
@@ -513,6 +992,7 @@ function commandEnter() {
 }
 
 function cancelCommand() {
+    clearCommandAutocomplete(true);
     const wasActive = currentTool !== 'select' || isDrawing || !!pendingCommand;
     const activeTool = CAD.getTool(currentTool);
     if (
@@ -532,6 +1012,7 @@ function cancelCommand() {
 
 // --- individual commands ---
 function startPending(p) {
+    clearCommandAutocomplete(true);
     pendingCommand = p;
     setCommandPrompt(p.prompt);
     logHistory(p.prompt);

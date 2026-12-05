@@ -207,10 +207,9 @@ function setupDynamicInputUI(container) {
     dynamicInputHUD.id = 'cad-hud-container';
     dynamicInputHUD.style.cssText = `
         position: absolute; display: none; z-index: 1000; pointer-events: none;
-        font-family: 'Consolas', 'Courier New', monospace; font-size: 11px;
-        background: rgba(30, 30, 30, 0.95); border: 1px solid #007acc;
-        padding: 3px 6px; border-radius: 3px; color: #00ffcc;
-        box-shadow: 0px 2px 6px rgba(0,0,0,0.5);
+        font-family: Calibri, Arial, sans-serif; font-size: 14px;
+        background: transparent; border: 0; padding: 0; margin: 0;
+        border-radius: 0; color: #f2f5f7; box-shadow: none;
     `;
 
     dynamicInputBox = document.createElement('input');
@@ -221,34 +220,15 @@ function setupDynamicInputUI(container) {
     dynamicInputBox.placeholder = 'Command / Value';
 
     dynamicInputBox.style.cssText = `
-        background: #202020;
-        border: none;
-        outline: none;
-        color: #ffffff;
-        font-family: inherit;
-        font-size: 12px;
-        width: 10px;
-        min-width: 10px;
-        box-sizing: content-box;
-        padding: 3px 5px;
-        pointer-events: auto;
-        caret-color: #00ffcc;
+        display:block; width:54px; min-width:54px; max-width:54px;
+        height:23px; min-height:23px; max-height:23px; box-sizing:border-box;
+        background:rgba(32,42,50,.94); border:1px solid #52616b; border-radius:3px;
+        outline:none; color:#f2f5f7; font:14px Calibri,Arial,sans-serif;
+        padding:2px 4px; margin:0; pointer-events:auto; caret-color:#00ffcc;
+        box-shadow:none; appearance:textfield; -webkit-appearance:none;
     `;
 
     dynamicInputHUD.appendChild(dynamicInputBox);
-
-    // Automatically expand the input box according to typed content
-    dynamicInputBox.addEventListener('input', function () {
-
-        const textLength = this.value.length;
-
-        // Consolas monospace font: approximately 7.2px per character
-        const requiredWidth = Math.ceil(textLength * 7.2 + 14);
-
-        // Minimum width remains 60px
-        this.style.width = Math.max(60, requiredWidth) + 'px';
-
-    });
 
     container.appendChild(dynamicInputHUD);
 

@@ -17,7 +17,7 @@
             'ISO-25': {
                 name: 'ISO-25', linearFormat: 'Decimal', displayUnit: 'mm',
                 precision: 0, angularFormat: 'Decimal Degrees', angularPrecision: 0,
-                scale: 1, dimensionScale: 1, prefix: '', suffix: '', textHeight: 200, arrowSize: 100,
+                scale: 1, dimensionScale: 1, prefix: '', suffix: '', textHeight: 15, arrowSize: 3,
                 textGap: 0.8, extensionOffset: 1.25, extensionOvershoot: 1.25,
                 dimensionColor: 'ByLayer', extensionColor: 'ByLayer', textColor: 'ByLayer',
                 layer: 'DIMENSION', lineweight: 0.18, linetype: 'Continuous',
@@ -28,7 +28,7 @@
             'CIVIL-2.5': {
                 name: 'CIVIL-2.5', linearFormat: 'Decimal', displayUnit: 'mm',
                 precision: 0, angularFormat: 'Decimal Degrees', angularPrecision: 0,
-                scale: 1, dimensionScale: 1, prefix: '', suffix: ' mm', textHeight: 200, arrowSize: 100,
+                scale: 1, dimensionScale: 1, prefix: '', suffix: ' mm', textHeight: 15, arrowSize: 3,
                 textGap: 0.8, extensionOffset: 1.25, extensionOvershoot: 1.25,
                 dimensionColor: 'ByLayer', extensionColor: 'ByLayer', textColor: 'ByLayer',
                 layer: 'DIMENSION', lineweight: 0.18, linetype: 'Continuous',

@@ -146,7 +146,21 @@
             const url = event.currentTarget.href;
             const existingWindow = toolWindows[toolName];
 
-            if (existingWindow && !existingWindow.closed) {
+            if (toolName === 'cad_workspace') {
+                // Every deliberate Home-page CAD launch is a fresh workspace.
+                // Use a unique target so a named, previously-used browser window
+                // cannot silently reuse the old CAD page without the launch flag.
+                let launchUrl = url;
+                try {
+                    const target = new URL(url, window.location.href);
+                    target.searchParams.set('safarEdgeCadLaunch', 'fresh');
+                    launchUrl = target.toString();
+                } catch (urlError) {
+                    console.warn('SAFAR EDGE: could not mark fresh CAD launch URL:', urlError);
+                }
+                const freshTarget = 'cad_workspace_' + Date.now();
+                toolWindows[toolName] = window.open(launchUrl, freshTarget);
+            } else if (existingWindow && !existingWindow.closed) {
                 existingWindow.focus();
             } else {
                 toolWindows[toolName] = window.open(url, toolName);

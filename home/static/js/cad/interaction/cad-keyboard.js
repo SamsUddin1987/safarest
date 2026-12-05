@@ -12,6 +12,27 @@ function isCadVisible() {
 function onKeyDown(event) {
     if (!isCadVisible()) return;   // the Estimation tab is showing: leave the keyboard alone
 
+    // RECTANG owns free typing after the first corner. Do not open the generic
+    // cursor HUD behind the Length/Width fields if focus is temporarily lost.
+    if (window.__SAFAR_RECT_DIM_INPUT_ACTIVE &&
+        event.key && event.key.length === 1 &&
+        !event.ctrlKey && !event.metaKey && !event.altKey &&
+        event.target !== cmdInputEl &&
+        !isTextEntryElement(event.target)) {
+        const lengthField = document.querySelector(
+            '.safar-rect-dimensions-cursor input[aria-label="Length"]'
+        );
+        const hud = document.getElementById('cad-hud-container');
+        if (hud) hud.style.display = 'none';
+        if (lengthField) {
+            lengthField.focus({ preventScroll: true });
+            lengthField.value += event.key;
+            lengthField.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        event.preventDefault();
+        return;
+    }
+
     const typingInCmd = (event.target === cmdInputEl);
     const typingElsewhere = !typingInCmd && isTextEntryElement(event.target);
     const isFKey = /^F\d+$/.test(event.key);

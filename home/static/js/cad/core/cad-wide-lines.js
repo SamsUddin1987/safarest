@@ -13,9 +13,9 @@
     'use strict';
 
     const VERSION = '20261204-wide-lines-1.1';
-    const DEFAULT_SCREEN_WIDTH = 2;
-    const MIN_SCREEN_WIDTH = 1;
-    const MAX_SCREEN_WIDTH = 6;
+    const DEFAULT_SCREEN_WIDTH = 0.25;
+    const MIN_SCREEN_WIDTH = 0.25;
+    const MAX_SCREEN_WIDTH = 4;
     const OVERLAY_KEY = '__safarEdgeWideLineOverlay';
 
     let enabled = true;
@@ -40,7 +40,7 @@
         }
         let mm = Number(overrides.lineweight != null ? overrides.lineweight : data.lineweight);
         if (!Number.isFinite(mm) || mm <= 0) mm = 0.25;
-        return Math.max(MIN_SCREEN_WIDTH, Math.min(MAX_SCREEN_WIDTH, mm * 8));
+        return Math.max(MIN_SCREEN_WIDTH, Math.min(MAX_SCREEN_WIDTH, mm * 0.1));
     }
 
     function getPattern(source) {

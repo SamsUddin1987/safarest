@@ -126,14 +126,18 @@ function setTool(toolName, toolOptions = null) {
 function translateCadObjects(objects, dx, dy, dz = 0) {
     const changedObjects = Array.from(new Set((objects || []).filter(Boolean)));
     changedObjects.forEach(obj => {
-        if (obj.geometry) {
+        // THREE.Sprite uses a camera-facing quad geometry. In Three.js that
+        // quad may be shared by many Sprite instances, so translating its
+        // vertices corrupts the text geometry for every Sprite that shares it.
+        // Sprites must be moved only through Object3D.position.
+        if (obj.geometry && !obj.isSprite) {
             obj.geometry.translate(dx, dy, dz);
             obj.geometry.computeBoundingSphere();
             obj.geometry.computeBoundingBox();
         }
         if (obj.traverse) {
             obj.traverse(child => {
-                if (child !== obj && child.geometry) {
+                if (child !== obj && child.geometry && !child.isSprite) {
                     child.geometry.translate(dx, dy, dz);
                     child.geometry.computeBoundingSphere();
                     child.geometry.computeBoundingBox();

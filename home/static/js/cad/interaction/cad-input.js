@@ -1,16 +1,19 @@
 // 2. DYNAMIC INPUT (Hidden Until Typing)
 // ==========================================
+
 function setupDynamicInputUI(container) {
     if (document.getElementById('cad-hud-container')) return;
 
     dynamicInputHUD = document.createElement('div');
     dynamicInputHUD.id = 'cad-hud-container';
+
     dynamicInputHUD.style.cssText = `
-        position: absolute; display: none; z-index: 1000; pointer-events: none;
-        font-family: 'Consolas', 'Courier New', monospace; font-size: 11px;
-        background: rgba(30, 30, 30, 0.95); border: 1px solid #007acc;
-        padding: 3px 6px; border-radius: 3px; color: #00ffcc;
-        box-shadow: 0px 2px 6px rgba(0,0,0,0.5);
+        position:absolute;
+        display:none;
+        z-index:1000;
+        pointer-events:none;
+        font-family:Calibri,Arial,sans-serif;
+        font-size:14px;
     `;
 
     dynamicInputBox = document.createElement('input');
@@ -21,45 +24,99 @@ function setupDynamicInputUI(container) {
     dynamicInputBox.placeholder = 'Command / Value';
 
     dynamicInputBox.style.cssText = `
-        background: #202020;
-        border: none;
-        outline: none;
-        color: #ffffff;
-        font-family: inherit;
-        font-size: 12px;
-        width: 10px;
-        min-width: 10px;
-        box-sizing: content-box;
-        padding: 3px 5px;
-        pointer-events: auto;
-        caret-color: #00ffcc;
+        background:rgba(32,42,50,.94);
+        border:1px solid #52616b;
+        border-radius:3px;
+        outline:none;
+        color:#f2f5f7;
+        font:14px Calibri,Arial,sans-serif;
+        width:60px;
+        min-width:60px;
+        box-sizing:border-box;
+        height:23px;
+        padding:2px 4px;
+        pointer-events:auto;
+        caret-color:#00ffcc;
+        appearance:none;
+        -webkit-appearance:none;
     `;
 
     dynamicInputHUD.appendChild(dynamicInputBox);
 
-    // Automatically expand the input box according to typed content
+    // Expand the input horizontally as the user types.
     dynamicInputBox.addEventListener('input', function () {
+        const requiredWidth = Math.ceil(
+            this.value.length * 7.5 + 14
+        );
 
-        const textLength = this.value.length;
+        this.style.width =
+            Math.max(60, requiredWidth) + 'px';
+    });
 
-        // Consolas monospace font: approximately 7.2px per character
-        const requiredWidth = Math.ceil(textLength * 7.2 + 14);
+    // Send typed text to the shared command suggestion system.
+    dynamicInputBox.addEventListener('input', function () {
+        const autocomplete =
+            window.SafarEdgeCommandAutocomplete;
 
-        // Minimum width remains 60px
-        this.style.width = Math.max(60, requiredWidth) + 'px';
-
+        if (autocomplete) {
+            autocomplete.update(this.value, dynamicInputHUD);
+        }
     });
 
     container.appendChild(dynamicInputHUD);
 
-    dynamicInputBox.addEventListener('keydown', function (e) {
+    // Keep the suggestion panel below the cursor input.
+    window.addEventListener('mousemove', function () {
+        const autocomplete =
+            window.SafarEdgeCommandAutocomplete;
 
-        // ENTER or SPACE = execute command / accept typed value
+        if (autocomplete) {
+            autocomplete.refreshPosition();
+        }
+    }, { passive: true });
+
+    dynamicInputBox.addEventListener('keydown', function (e) {
+        const autocomplete =
+            window.SafarEdgeCommandAutocomplete;
+
+        if (
+            (e.key === 'ArrowDown' || e.key === 'ArrowUp') &&
+            autocomplete &&
+            autocomplete.hasSuggestions()
+        ) {
+            e.preventDefault();
+            e.stopPropagation();
+
+            autocomplete.moveSelection(
+                e.key === 'ArrowDown' ? 1 : -1
+            );
+
+            return;
+        }
+
+        if (
+            e.key === 'Tab' &&
+            autocomplete &&
+            autocomplete.hasSuggestions()
+        ) {
+            e.preventDefault();
+            e.stopPropagation();
+
+            autocomplete.moveSelection(1);
+            return;
+        }
+
         if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
             e.stopPropagation();
 
-            const value = this.value.trim();
+            let value = this.value.trim();
+
+            if (autocomplete && autocomplete.hasSuggestions()) {
+                value = autocomplete.accept() || value;
+            } else if (autocomplete) {
+                autocomplete.clear();
+            }
 
             hideDynamicInput();
 
@@ -68,12 +125,15 @@ function setupDynamicInputUI(container) {
             } else {
                 commandEnter();
             }
+
+            return;
         }
 
-        // ESC = cancel current command
-        else if (e.key === 'Escape') {
+        if (e.key === 'Escape') {
             e.preventDefault();
             e.stopPropagation();
+
+            if (autocomplete) autocomplete.clear();
 
             cancelCommand();
         }
@@ -85,6 +145,9 @@ function showDynamicInput() {
 }
 
 function hideDynamicInput() {
+    if (window.SafarEdgeCommandAutocomplete) {
+        window.SafarEdgeCommandAutocomplete.clear();
+    }
 
     if (dynamicInputHUD) {
         dynamicInputHUD.style.display = 'none';

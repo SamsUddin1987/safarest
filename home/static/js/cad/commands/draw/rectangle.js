@@ -1,181 +1,337 @@
-
 /**
- * SAFAR EDGE CAD
- * Independent RECTANGLE Command
- *
- * Features:
- * - First corner
- * - Opposite corner
- * - Dynamic preview
- * - Width and height display
- * - Zero dimension validation
+ * SAFAR EDGE CAD — RECTANG / RECTANGLE
+ * Supports mouse-defined rectangles and numeric Width × Height input.
+ * Numeric input is deliberately scoped to this command only.
  */
-
 (function (global) {
     'use strict';
 
     const CAD = global.CAD;
     const THREE = global.THREE;
+    if (!CAD || !THREE) throw new Error('RECTANGLE: CAD Registry or Three.js unavailable.');
 
-    if (!CAD || !THREE) {
-        throw new Error('RECTANGLE: CAD Registry or Three.js unavailable.');
+    let commandUI = null;
+    let cursorUI = null;
+    let activeContext = null;
+    let pointer = { x: 24, y: 24 };
+    let syncing = false;
+    let lastDirectionPoint = null;
+
+    function axes() {
+        const frame = global.SafarEdge3D && typeof global.SafarEdge3D.getDrawingFrame === 'function'
+            ? global.SafarEdge3D.getDrawingFrame() : null;
+        return frame || { u: new THREE.Vector3(1, 0, 0), v: new THREE.Vector3(0, 1, 0) };
     }
 
-    function getDrawingAxes() {
-        const frame = global.SafarEdge3D &&
-            typeof global.SafarEdge3D.getDrawingFrame === 'function'
-            ? global.SafarEdge3D.getDrawingFrame() : null;
-        return frame || {
-            u: new THREE.Vector3(1, 0, 0),
-            v: new THREE.Vector3(0, 1, 0)
-        };
+    function readDimensions() {
+        if (!commandUI) return null;
+        const width = Number(commandUI.width.value);
+        const height = Number(commandUI.height.value);
+        if (!commandUI.width.value.trim() || !commandUI.height.value.trim() ||
+            !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null;
+        return { width, height };
     }
 
     function rectanglePoints(p1, p2) {
-        const axes = getDrawingAxes();
+        const frame = axes();
         const delta = p2.clone().sub(p1);
-        const width = delta.dot(axes.u);
-        const height = delta.dot(axes.v);
-        const p2u = p1.clone().addScaledVector(axes.u, width);
-        const p2v = p1.clone().addScaledVector(axes.v, height);
-
-        return [
-            p1.clone(),
-            p2u,
-            p1.clone().addScaledVector(axes.u, width).addScaledVector(axes.v, height),
-            p2v,
-            p1.clone()
-        ];
+        const w = delta.dot(frame.u), h = delta.dot(frame.v);
+        return [p1.clone(), p1.clone().addScaledVector(frame.u, w),
+            p1.clone().addScaledVector(frame.u, w).addScaledVector(frame.v, h),
+            p1.clone().addScaledVector(frame.v, h), p1.clone()];
     }
 
-    function commit(p1, p2, context) {
+    function pointFromDimensions(basePoint, dimensions, directionPoint) {
+        const frame = axes();
+        // Numeric dimensions keep the quadrant indicated by the live cursor.
+        // If the cursor has not moved from the first point, use +X/+Y.
+        const delta = directionPoint ? directionPoint.clone().sub(basePoint) : new THREE.Vector3(1, 1, 0);
+        const sx = delta.dot(frame.u) < 0 ? -1 : 1;
+        const sy = delta.dot(frame.v) < 0 ? -1 : 1;
+        return basePoint.clone()
+            .addScaledVector(frame.u, dimensions.width * sx)
+            .addScaledVector(frame.v, dimensions.height * sy);
+    }
 
-        const axes = getDrawingAxes();
+    function parseDimensionPair(raw) {
+        const value = String(raw || '').trim().replace(/\s+/g, '');
+        const match = value.match(/^([+]?(?:\d+\.?\d*|\.\d+))[xX×*]([+]?(?:\d+\.?\d*|\.\d+))$/);
+        if (!match) return null;
+        const width = Number(match[1]);
+        const height = Number(match[2]);
+        return Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0
+            ? { width, height } : null;
+    }
+
+    function setDimensionValues(dimensions) {
+        if (!commandUI || !cursorUI) return;
+        syncing = true;
+        commandUI.width.value = cursorUI.width.value = String(dimensions.width);
+        commandUI.height.value = cursorUI.height.value = String(dimensions.height);
+        syncing = false;
+    }
+
+    function setPrompt(context, width, height) {
+        const fmt = value => context.formatValue ? context.formatValue(value) : Number(value).toFixed(2);
+        context.setPrompt(`RECTANG — Length: ${fmt(width)}   Width: ${fmt(height)}   | Enter values in W × H and press Enter, or click the opposite corner.`);
+    }
+
+    function disposePreview(context) {
+        if (context && typeof context.clearPreview === 'function') context.clearPreview();
+    }
+
+    function drawPreview(p1, p2, context) {
+        disposePreview(context);
+        const pts = rectanglePoints(p1, p2);
+        const geometry = new THREE.BufferGeometry().setFromPoints(pts);
+        const material = new THREE.LineBasicMaterial({ color: 0x00ffff, linewidth: 1.5 });
+        const preview = new THREE.Line(geometry, material);
+        context.setPreview(preview);
+        const frame = axes();
         const delta = p2.clone().sub(p1);
-        const width = delta.dot(axes.u);
-        const height = delta.dot(axes.v);
+        setPrompt(context, Math.abs(delta.dot(frame.u)), Math.abs(delta.dot(frame.v)));
+    }
+
+    function createEntity(p1, p2, context) {
+        const pts = rectanglePoints(p1, p2);
+        const frame = axes();
+        const delta = p2.clone().sub(p1);
+        const width = delta.dot(frame.u), height = delta.dot(frame.v);
         if (Math.abs(width) < 1e-9 || Math.abs(height) < 1e-9) {
-
-            context.setPrompt(
-                'RECTANG — Zero width or height, rectangle not created.'
-            );
-
+            context.setPrompt('RECTANG — Width and height must be greater than zero.');
             return false;
         }
-
-        const points = rectanglePoints(p1, p2);
-
-        const geometry =
-            new THREE.BufferGeometry().setFromPoints(points);
-
-        const material =
-            new THREE.LineBasicMaterial({
-                color: 0xff9900,
-                linewidth: 2
-            });
-
-        const rectangle = new THREE.Line(geometry, material);
-
-        rectangle.userData = {
-            type: 'rect',
-            points: points,
-            workPlane: getDrawingAxes().name || 'XY',
-            originalColor: 0xff9900
+        const geometry = new THREE.BufferGeometry().setFromPoints(pts);
+        const material = new THREE.LineBasicMaterial({ color: 0xff9900, linewidth: 2 });
+        const entity = new THREE.Line(geometry, material);
+        entity.userData = {
+            type: 'rect', points: pts, workPlane: frame.name || 'XY', originalColor: 0xff9900,
+            rectangleWidth: Math.abs(width), rectangleHeight: Math.abs(height)
         };
-
-        context.addEntity(rectangle);
-
+        context.addEntity(entity);
+        disposePreview(context);
         return true;
     }
 
+    function makeInput(placeholder) {
+        // Compact field: the hint is inside the box; no external L/W caption.
+        const wrap = document.createElement('label');
+        wrap.style.cssText = 'display:inline-flex;align-items:center;margin:0;padding:0;border:0;background:transparent;box-shadow:none;';
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.inputMode = 'decimal';
+        input.autocomplete = 'off';
+        input.spellcheck = false;
+        input.placeholder = placeholder;
+        input.setAttribute('aria-label', placeholder);
+        input.style.cssText = 'display:block;width:54px;min-width:54px;max-width:54px;height:23px;box-sizing:border-box;background:rgba(32,42,50,.94);border:1px solid #52616b;border-radius:3px;padding:2px 4px;color:#f2f5f7;font:14px Calibri,Arial,sans-serif;outline:none;box-shadow:none;';
+        input.addEventListener('focus', () => { input.style.borderColor = '#8b9aa5'; });
+        input.addEventListener('blur', () => { input.style.borderColor = '#52616b'; });
+        wrap.appendChild(input);
+        return { wrap, input };
+    }
+
+    function updateFromInputs() {
+        if (syncing || !activeContext) return;
+        const state = activeContext.getState();
+        if (!state.isDrawing || !state.basePoint) return;
+        const dims = readDimensions();
+        if (!dims) return;
+        const p2 = pointFromDimensions(state.basePoint, dims, lastDirectionPoint);
+        drawPreview(state.basePoint, p2, activeContext);
+        if (cursorUI && cursorUI.root) cursorUI.root.style.display = 'block';
+    }
+
+    function syncInputs(source) {
+        if (!commandUI || !cursorUI) return;
+        syncing = true;
+        const value = source.value;
+        const target = source === commandUI.width ? cursorUI.width :
+            source === commandUI.height ? cursorUI.height :
+            source === cursorUI.width ? commandUI.width : commandUI.height;
+        target.value = value;
+        syncing = false;
+        updateFromInputs();
+    }
+
+    function commitNumeric() {
+        if (!activeContext) return false;
+        const state = activeContext.getState();
+        const dims = readDimensions();
+        if (!state.isDrawing || !state.basePoint || !dims) return false;
+        const result = createEntity(state.basePoint, pointFromDimensions(state.basePoint, dims, lastDirectionPoint), activeContext);
+        if (result) {
+            const contextToFinish = activeContext;
+            removeInputs();
+            contextToFinish.setTool('rect');
+        }
+        return result;
+    }
+
+    function onInputKey(event) {
+        if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault(); event.stopPropagation();
+            commitNumeric();
+        } else if (event.key === 'Escape') {
+            event.preventDefault(); event.stopPropagation();
+            if (activeContext) {
+                disposePreview(activeContext);
+                activeContext.setTool('select');
+            }
+        }
+    }
+
+    function removeInputs() {
+        if (commandUI && commandUI.root) commandUI.root.remove();
+        if (cursorUI && cursorUI.panel) cursorUI.panel.remove();
+        else if (cursorUI && cursorUI.root) cursorUI.root.remove();
+        commandUI = null; cursorUI = null; activeContext = null;
+        global.__SAFAR_RECT_DIM_INPUT_ACTIVE = false;
+        const hud = document.getElementById('cad-hud-container');
+        if (hud) hud.style.display = 'none';
+        const container = document.getElementById('cad-canvas-container');
+        if (container) container.removeEventListener('mousemove', onCanvasMove);
+    }
+
+    function onCanvasMove(event) {
+        if (!cursorUI || !cursorUI.panel) return;
+        const container = document.getElementById('cad-canvas-container');
+        if (!container) return;
+        const rect = container.getBoundingClientRect();
+        pointer = { x: event.clientX - rect.left + 16, y: event.clientY - rect.top + 16 };
+        cursorUI.panel.style.left = Math.max(4, Math.min(pointer.x, rect.width - cursorUI.panel.offsetWidth - 4)) + 'px';
+        cursorUI.panel.style.top = Math.max(4, Math.min(pointer.y, rect.height - cursorUI.panel.offsetHeight - 4)) + 'px';
+    }
+
+    function showInputs(context) {
+        removeInputs();
+        activeContext = context;
+        const bar = document.querySelector('.cad-command-bar');
+        const container = document.getElementById('cad-canvas-container');
+        if (!bar || !container) return;
+
+        // RECTANG owns cursor typing while active. Hide the generic dynamic
+        // input HUD so it cannot sit behind the two dimension fields.
+        global.__SAFAR_RECT_DIM_INPUT_ACTIVE = true;
+        if (typeof global.hideDynamicInput === 'function') global.hideDynamicInput();
+        const genericHud = document.getElementById('cad-hud-container');
+        if (genericHud) genericHud.style.display = 'none';
+
+        const buildPair = (parent, className) => {
+            const root = document.createElement('div');
+            root.className = className;
+            root.style.cssText = 'display:flex;align-items:center;gap:7px;';
+            const w = makeInput('Length');
+            const h = makeInput('Width');
+            root.style.cssText = 'display:inline-flex;align-items:center;gap:4px;margin:0;padding:0;border:0;background:transparent;box-shadow:none;white-space:nowrap;';
+            root.append(w.wrap, h.wrap);
+            parent.appendChild(root);
+            w.input.addEventListener('input', () => syncInputs(w.input));
+            h.input.addEventListener('input', () => syncInputs(h.input));
+            [w.input, h.input].forEach(input => input.addEventListener('keydown', onInputKey));
+            return { root, width: w.input, height: h.input };
+        };
+
+        commandUI = buildPair(bar, 'safar-rect-dimensions-command');
+        commandUI.root.style.margin = '0 12px';
+        commandUI.root.style.flex = '0 0 auto';
+        commandUI.root.style.visibility = 'visible';
+        commandUI.root.style.position = 'relative';
+        commandUI.root.style.zIndex = '1001';
+        const coords = document.getElementById('cad-coords');
+        if (coords && coords.parentNode === bar) bar.insertBefore(commandUI.root, coords);
+
+        const floating = document.createElement('div');
+        floating.className = 'safar-rect-dimensions-cursor-panel';
+        floating.style.cssText = 'position:absolute;left:24px;top:24px;display:inline-flex;align-items:center;z-index:1200;pointer-events:auto;width:max-content;max-width:120px;margin:0;padding:0;border:0;border-radius:0;background:transparent;box-shadow:none;';
+        container.appendChild(floating);
+        const cursorPair = buildPair(floating, 'safar-rect-dimensions-cursor');
+        cursorUI = cursorPair;
+        cursorUI.root.style.gap = '4px';
+        cursorUI.root.style.display = 'inline-flex';
+        cursorUI.root.style.flexWrap = 'nowrap';
+        // Keep both compact fields on one row; never grow vertically for long values.
+        cursorUI.root.querySelectorAll('input').forEach(input => {
+            input.style.width = '54px';
+            input.style.minWidth = '54px';
+            input.style.maxWidth = '54px';
+        });
+        floating.style.display = 'inline-flex';
+        floating.setAttribute('aria-label', 'Rectangle length and width');
+        cursorUI.panel = floating;
+        container.addEventListener('mousemove', onCanvasMove);
+
+        // Start all free typing in Length automatically; no Tab is required.
+        // The command-line input remains available when the user deliberately
+        // clicks it to enter a pair such as 4000x3000.
+        requestAnimationFrame(() => {
+            if (cursorUI && cursorUI.width && cursorUI.width.isConnected) {
+                cursorUI.width.focus({ preventScroll: true });
+                cursorUI.width.select();
+            }
+        });
+    }
+
     function onClick(point, context) {
-
-        context.clearPreview();
-
         const state = context.getState();
-
-        // First corner
         if (!state.isDrawing) {
-
-            context.updateState({
-                basePoint: point,
-                currentPoints: [point],
-                isDrawing: true,
-                toolStep: 1
-            });
-
-            context.setPrompt(
-                'RECTANG — Pick opposite corner:'
-            );
-
+            context.updateState({ basePoint: point, currentPoints: [point], isDrawing: true, toolStep: 1 });
+            showInputs(context);
+            context.setPrompt('RECTANG: Click opposite corner or enter Length × Width.');
             return;
         }
-
-        // Opposite corner
-        commit(state.basePoint, point, context);
-
-        // Keep RECTANGLE command active
-        context.setTool('rect');
+        lastDirectionPoint = point.clone();
+        // A real second-corner click always takes precedence over typed dimensions.
+        if (createEntity(state.basePoint, point, context)) {
+            removeInputs();
+            context.setTool('rect');
+        }
     }
 
     function onPreview(point, context) {
-
         const state = context.getState();
-
         if (!state.isDrawing || !state.basePoint) return;
+        lastDirectionPoint = point.clone();
+        const dims = readDimensions();
+        drawPreview(state.basePoint, dims ? pointFromDimensions(state.basePoint, dims, point) : point, context);
+    }
 
-        const points =
-            rectanglePoints(state.basePoint, point);
-
-        const geometry =
-            new THREE.BufferGeometry().setFromPoints(points);
-
-        const material =
-            new THREE.LineBasicMaterial({
-                color: 0x00ffff,
-                linewidth: 1.5
-            });
-
-        const preview = new THREE.Line(geometry, material);
-
-        context.setPreview(preview);
-
-        const axes = getDrawingAxes();
-        const delta = point.clone().sub(state.basePoint);
-        const width = Math.abs(delta.dot(axes.u));
-        const height = Math.abs(delta.dot(axes.v));
-
-        context.setPrompt(
-            `RECTANG — W: ${context.formatValue(width)}  H: ${context.formatValue(height)}`
-        );
+    function onText(raw, context) {
+        const state = context.getState();
+        if (!state.isDrawing || !state.basePoint) return false;
+        const dims = parseDimensionPair(raw);
+        if (!dims) return false;
+        setDimensionValues(dims);
+        const target = pointFromDimensions(state.basePoint, dims, lastDirectionPoint);
+        drawPreview(state.basePoint, target, context);
+        if (createEntity(state.basePoint, target, context)) {
+            removeInputs();
+            context.setTool('rect');
+        }
+        return true;
     }
 
     function onEnter(context) {
-
         const state = context.getState();
-
         if (state.isDrawing) {
-            context.setTool('rect');
-        } else {
-            context.finishCurrentTool();
+            if (commitNumeric()) return;
+            context.setPrompt('RECTANG: Click opposite corner or enter Length x Width.');
+            return;
         }
+        removeInputs();
+        context.finishCurrentTool();
     }
 
     CAD.registerTool('rect', {
-        onClick: onClick,
-        onPreview: onPreview,
-        onEnter: onEnter
+        onClick,
+        onPreview,
+        onEnter,
+        onText,
+        onFinish() { removeInputs(); }
     });
 
     CAD.registerCommand({
-        name: 'RECTANG',
-        aliases: ['REC', 'RECTANGLE'],
-        desc: 'Draw a rectangle',
-        category: 'draw',
-
-        execute(context) {
-            context.setTool('rect');
-        }
+        name: 'RECTANG', aliases: ['REC', 'RECTANGLE'], desc: 'Draw a rectangle with optional numeric width and height', category: 'draw',
+        execute(context) { context.setTool('rect'); }
     });
-
 })(window);

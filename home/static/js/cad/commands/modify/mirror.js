@@ -40,9 +40,28 @@
         );
 
         // Create all mirrored copies before modifying the originals.
+        const mirrorAngle = Math.atan2(
+            secondPoint.y - firstPoint.y,
+            secondPoint.x - firstPoint.x
+        );
         const mirroredObjects = sourceObjects.map(source => {
             const copy = context.cloneObject(source);
             context.applyMatrix([copy], matrix);
+
+            // Reflect the Sprite glyph itself as well as its anchor position.
+            // Do not transform the Sprite's camera-facing quad geometry.
+            const visitedSprites = new Set();
+            const reflectSprite = sprite => {
+                if (!sprite || !sprite.isSprite || visitedSprites.has(sprite)) return;
+                visitedSprites.add(sprite);
+                const oldRotation = Number(sprite.rotation?.z) || 0;
+                sprite.scale.x *= -1;
+                sprite.rotation.z = 2 * mirrorAngle - oldRotation - Math.PI;
+                sprite.updateMatrix?.();
+                sprite.updateMatrixWorld?.(true);
+            };
+            reflectSprite(copy);
+            copy.traverse?.(reflectSprite);
             return copy;
         });
 

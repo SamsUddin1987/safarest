@@ -67,8 +67,15 @@
 
     function getObjectColor(object) {
         const material = Array.isArray(object.material) ? object.material[0] : object.material;
-        return material && material.color && material.color.isColor
+        const source = material && material.color && material.color.isColor
             ? material.color.clone() : new THREE.Color(0xffffff);
+        // PDF GPU batches store colour in per-vertex buffers, not material uniforms.
+        // Apply the same drawing-only appearance transform while building batch data.
+        const appearance = global.SafarEdgeDrawingAppearance;
+        if (appearance && typeof appearance.adjustColor === 'function') {
+            return appearance.adjustColor(source);
+        }
+        return source;
     }
 
     function disposeMesh(mesh) {
