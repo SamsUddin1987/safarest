@@ -1,5 +1,5 @@
 from django.contrib import admin
-from django.urls import path
+from django.urls import path, include
 from home import views
 
 urlpatterns = [
@@ -18,6 +18,14 @@ urlpatterns = [
     path("", views.home, name="home"),
     path("about/", views.about, name="about"),
     path("assistant/", views.assistant, name="assistant"),
+
+    # =========================
+    # INTELLIGENCE
+    # =========================
+    path(
+        "api/intelligence/",
+        include("home.intelligence.urls")
+    ),
 
     # =========================
     # QA/QC

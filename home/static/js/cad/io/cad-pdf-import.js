@@ -54,7 +54,26 @@
         return material;
     }
     function makePdfPathEntity(item, targetLayer, sourceKey) {
-        const points = item.points.map(p => new THREE.Vector3(Number(p.x), Number(p.y), 0));
+        const isCircle = item.kind === 'circle';
+        const isArc = item.kind === 'arc';
+        let points;
+        if (isCircle || isArc) {
+            const center = item.center || { x: 0, y: 0, z: 0 };
+            const radius = Math.max(0, Number(item.radius) || 0);
+            const start = isArc ? Number(item.startAngle) || 0 : 0;
+            const sweep = isArc ? Math.max(0, Math.min(Math.PI * 2, Number(item.sweep) || 0)) : Math.PI * 2;
+            const direction = isArc && Number(item.direction) < 0 ? -1 : 1;
+            const segments = Math.max(isCircle ? 64 : 8, Math.ceil(sweep / (Math.PI * 2) * 96));
+            points = [];
+            for (let i = 0; i <= segments; i++) {
+                const angle = start + direction * sweep * (i / segments);
+                points.push(new THREE.Vector3(
+                    Number(center.x) + Math.cos(angle) * radius,
+                    Number(center.y) + Math.sin(angle) * radius, 0));
+            }
+        } else {
+            points = (item.points || []).map(p => new THREE.Vector3(Number(p.x), Number(p.y), 0));
+        }
         const geometry = new THREE.BufferGeometry().setFromPoints(points);
         geometry.computeBoundingBox();
         geometry.computeBoundingSphere();
@@ -62,32 +81,37 @@
         const displayColor = pdfDisplayColorFromSource(color);
         const isNativeLine = item.kind === 'line' && points.length === 2;
         const cadObject = new THREE.Line(geometry, pdfLineMaterial(item));
+        const centerVector = (isCircle || isArc)
+            ? new THREE.Vector3(Number(item.center.x), Number(item.center.y), Number(item.center.z) || 0) : null;
         cadObject.userData = {
-            type: isNativeLine ? 'line' : 'polyline',
-            entityKind: isNativeLine ? 'line' : 'polyline',
+            type: isCircle ? 'circle' : (isNativeLine ? 'line' : 'polyline'),
+            entityKind: isCircle ? 'circle' : (isNativeLine ? 'line' : 'polyline'),
+            curveType: isArc ? 'arc' : undefined,
             workPlane: 'XY',
-            points: isNativeLine ? undefined : points,
-            closed: !!item.closed,
-            isClosed: !!item.closed,
-            originalColor: color,
-            pdfSourceColor: color,
-            pdfDisplayColor: displayColor,
-            colorMode: 'TrueColor',
-            layer: targetLayer,
-            layerName: targetLayer,
-            pdfSource: true,
-            importedPDF: true,
+            points: (isNativeLine || isCircle) ? undefined : points.map(p => ({ x: p.x, y: p.y, z: p.z })),
+            closed: isCircle || !!item.closed,
+            isClosed: isCircle || !!item.closed,
+            center: centerVector || undefined,
+            radius: (isCircle || isArc) ? Number(item.radius) : undefined,
+            arcData: isArc ? { center: { x: centerVector.x, y: centerVector.y, z: centerVector.z },
+                radius: Number(item.radius), startAngle: Number(item.startAngle) || 0,
+                sweep: Number(item.sweep) || 0, direction: Number(item.direction) < 0 ? -1 : 1,
+                axesU: { x: 1, y: 0, z: 0 }, axesV: { x: 0, y: 1, z: 0 },
+                workPlane: 'XY', sourceType: 'arc' } : undefined,
+            originalColor: color, pdfSourceColor: color, pdfDisplayColor: displayColor,
+            colorMode: 'TrueColor', layer: targetLayer, layerName: targetLayer,
+            pdfSource: true, importedPDF: true,
             pdfLinetype: item.linetype || 'Continuous',
             pdfDashPattern: Array.isArray(item.dashPattern) ? item.dashPattern.slice() : [],
-            pdfSourceWidth: Number(item.sourceWidth) || 0
+            pdfSourceWidth: Number(item.sourceWidth) || 0,
+            pdfSourcePoints: Array.isArray(item.sourcePoints) ? item.sourcePoints.map(p => ({ x: Number(p.x), y: Number(p.y), z: Number(p.z) || 0 })) : undefined,
+            pdfSourceFileKey: sourceKey || null, pdfRecognition: isCircle ? 'circle-fit' : (isArc ? 'arc-fit' : 'unchanged')
         };
         if (cadObject.material && cadObject.material.isLineDashedMaterial &&
-            typeof cadObject.computeLineDistances === 'function') {
-            cadObject.computeLineDistances();
-        }
+            typeof cadObject.computeLineDistances === 'function') cadObject.computeLineDistances();
         return cadObject;
     }
-    const PDF_IMPORT_VERSION = '20261204-pdf-color-progressive-1';
+    const PDF_IMPORT_VERSION = '20261205-pdf03c-progressive-path-tracing-1';
     const loadedPdfFontFamilies = new Set();
     let lastImportStats = { ready: true, version: PDF_IMPORT_VERSION, status: 'idle', displayMode: 'dark-background-adaptive', sourceColorPreserved: true };
     function pdfDisplayColorFromSource(sourceHex) {
@@ -349,7 +373,7 @@
         const existingObjects = context.getObjects ? context.getObjects() : [];
         const existingPdfPathCount = existingObjects.filter(o => o && o.userData &&
             o.userData.pdfSource &&
-            (o.userData.type === 'line' || o.userData.type === 'polyline')).length;
+            (['line', 'polyline', 'circle', 'arc'].includes(o.userData.type))).length;
         const repairingExistingPdf = repairingText && existingPdfPathCount > 0;
         // Keep original CAD objects independent/editable, but suspend V8 GPU
         // cell rebuilds while importing. The renderer will build its spatial
@@ -368,8 +392,9 @@
                 const batchEnd = Math.min(offset + batchSize, entities.length);
                 for (let i = offset; i < batchEnd; i++) {
                     const item = entities[i];
-                    if ((item.kind === 'line' || item.kind === 'polyline') &&
-                        Array.isArray(item.points) && item.points.length >= 2) {
+                    if (['line', 'polyline', 'circle', 'arc'].includes(item.kind) &&
+                        ((Array.isArray(item.points) && item.points.length >= 2) ||
+                         ((item.kind === 'circle' || item.kind === 'arc') && item.center && Number(item.radius) > 0))) {
                         if (repairingExistingPdf) { pathCount++; processed++; continue; }
                         const cadObject = makePdfPathEntity(item, targetLayer, data.sourceKey);
                         context.addEntity(cadObject);
@@ -429,8 +454,9 @@
             const end = Math.min(offset + batchSize, entities.length);
             for (let i = offset; i < end; i++) {
                 const item = entities[i];
-                if ((item.kind === 'line' || item.kind === 'polyline') &&
-                    Array.isArray(item.points) && item.points.length >= 2) {
+                if (['line', 'polyline', 'circle', 'arc'].includes(item.kind) &&
+                    ((Array.isArray(item.points) && item.points.length >= 2) ||
+                     ((item.kind === 'circle' || item.kind === 'arc') && item.center && Number(item.radius) > 0))) {
                     const object = makePdfPathEntity(item, session.targetLayer, session.sourceKey);
                     session.context.addEntity(object);
                     session.addedObjects.push(object);
@@ -564,6 +590,21 @@
                 transfer: 'NDJSON chunks',
                 clientMode: streamSession ? 'progressive-client-stream' : 'existing-page-repair-buffered'
             });
+            if (global.SAFARESTCadFeedback) {
+                const stats = lastImportStats || {};
+                global.SAFARESTCadFeedback.record('pdf_import', {
+                    entity_count: Number(stats.paths || 0) + Number(stats.texts || 0),
+                    metadata: {
+                        import_version: String(stats.version || PDF_IMPORT_VERSION),
+                        status: String(stats.status || 'complete'),
+                        paths: Number(stats.paths || 0),
+                        texts: Number(stats.texts || 0),
+                        received_entities: Number(stats.receivedEntities || 0),
+                        recognition: stats.geometryStats && stats.geometryStats.recognition
+                            ? stats.geometryStats.recognition : {}
+                    }
+                });
+            }
         } catch (error) {
             abortStreamImport(activeStreamSession);
             lastImportStats = {

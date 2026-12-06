@@ -395,6 +395,13 @@
             } else {
                 undoStack.push({ type: 'add', objs: copies });
                 redoStack = [];
+                if (global.SAFARESTCadFeedback) {
+                    global.SAFARESTCadFeedback.record('copy', {
+                        entity_count: copies.length,
+                        entity_types: global.SAFARESTCadFeedback.summarizeEntities(copies),
+                        metadata: { displacement: { x: dx, y: dy, z: dz } }
+                    });
+                }
                 context.notify(
                     `COPY — ${copies.length} object(s) placed. Pick next destination or press ENTER.`
                 );

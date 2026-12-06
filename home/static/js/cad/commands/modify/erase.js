@@ -37,6 +37,13 @@
         undoStack.push({ type: 'delete', objs: objects });
         redoStack = [];
 
+        if (global.SAFARESTCadFeedback) {
+            global.SAFARESTCadFeedback.record('erase', {
+                entity_count: objects.length,
+                entity_types: global.SAFARESTCadFeedback.summarizeEntities(objects)
+            });
+        }
+
         notify(`Erased ${objects.length} object(s). (Ctrl+Z to undo)`);
     }
 

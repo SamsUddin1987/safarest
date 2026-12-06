@@ -68,6 +68,14 @@
             context.translateObjects(objects, dx, dy, dz);
             context.recordMove(objects, dx, dy, dz);
 
+            if (global.SAFARESTCadFeedback) {
+                global.SAFARESTCadFeedback.record('move', {
+                    entity_count: objects.length,
+                    entity_types: global.SAFARESTCadFeedback.summarizeEntities(objects),
+                    metadata: { dx: dx, dy: dy, dz: dz }
+                });
+            }
+
             context.notify(`Moved ${objects.length} object(s).`);
             reset(context);
             context.finishCurrentTool();

@@ -140,6 +140,354 @@ def _merge_connected_paths(source_paths, tolerance=0.05):
 
 
 
+
+def _solve_3x3(matrix, vector):
+    """Solve a 3x3 linear system with pivoting; return None if singular."""
+    a = [list(map(float, row)) + [float(vector[i])] for i, row in enumerate(matrix)]
+    for col in range(3):
+        pivot = max(range(col, 3), key=lambda row: abs(a[row][col]))
+        if abs(a[pivot][col]) < 1e-12:
+            return None
+        a[col], a[pivot] = a[pivot], a[col]
+        divisor = a[col][col]
+        for j in range(col, 4):
+            a[col][j] /= divisor
+        for row in range(3):
+            if row == col:
+                continue
+            factor = a[row][col]
+            for j in range(col, 4):
+                a[row][j] -= factor * a[col][j]
+    return [a[i][3] for i in range(3)]
+
+
+def _recognize_circular_path(points, closed, min_arc_degrees=12.0):
+    """Fit a circle to sampled PDF geometry; conservative to avoid false positives."""
+    pts = list(points or [])
+    if len(pts) > 2 and math.dist(pts[0], pts[-1]) <= 1e-5:
+        pts = pts[:-1]
+    # A short PDF cubic fragment may be represented by only three sampled
+    # points after path simplification. Permit a 3-point fit only for the
+    # dedicated fragment pass (min_arc_degrees <= 5); normal whole-path
+    # recognition remains deliberately conservative.
+    min_points = 3 if min_arc_degrees <= 5.0 else 7
+    if len(pts) < min_points:
+        return None
+    # Remove consecutive duplicate samples before fitting.
+    clean = []
+    for point in pts:
+        if not clean or math.dist(point, clean[-1]) > 1e-7:
+            clean.append(point)
+    if len(clean) < min_points:
+        return None
+    # Algebraic least-squares fit: x^2+y^2 + D*x + E*y + F = 0.
+    rows = [(x, y, 1.0) for x, y in clean]
+    rhs = [-(x*x + y*y) for x, y in clean]
+    matrix = [[sum(row[i]*row[j] for row in rows) for j in range(3)] for i in range(3)]
+    vector = [sum(row[i]*v for row, v in zip(rows, rhs)) for i in range(3)]
+    solution = _solve_3x3(matrix, vector)
+    if not solution:
+        return None
+    d, e, f = solution
+    cx, cy = -d/2.0, -e/2.0
+    radius_sq = cx*cx + cy*cy - f
+    if radius_sq <= 1e-12:
+        return None
+    radius = math.sqrt(radius_sq)
+    residuals = [abs(math.hypot(x-cx, y-cy)-radius) for x, y in clean]
+    # Tolerance is tight enough to reject ordinary polygonal loops, but allows
+    # PDF cubic-curve approximation and coordinate quantisation.
+    tolerance = max(0.025, radius * 0.0015)
+    if max(residuals) > tolerance:
+        return None
+    angles = [math.atan2(y-cy, x-cx) for x, y in clean]
+    unwrapped = [angles[0]]
+    for angle in angles[1:]:
+        delta = angle - (unwrapped[-1] % (2*math.pi))
+        while delta > math.pi: delta -= 2*math.pi
+        while delta < -math.pi: delta += 2*math.pi
+        unwrapped.append(unwrapped[-1] + delta)
+    deltas = [b-a for a, b in zip(unwrapped, unwrapped[1:]) if abs(b-a) > 1e-5]
+    min_deltas = 2 if min_arc_degrees <= 5.0 else 5
+    if len(deltas) < min_deltas:
+        return None
+    positive = sum(1 for value in deltas if value > 0)
+    negative = sum(1 for value in deltas if value < 0)
+    direction = 1 if positive >= negative else -1
+    consistent = sum(1 for value in deltas if value * direction > 0) / len(deltas)
+    if consistent < 0.92:
+        return None
+    sweep = abs(unwrapped[-1] - unwrapped[0])
+    # Some PDF producers emit a complete circular stroke as an open path:
+    # closePath=False and no repeated first point. Do not trust the PDF closure
+    # flag alone. Infer a full circle only when angular coverage is near 360°
+    # AND the two endpoints are geometrically close on the fitted circle.
+    endpoint_gap = math.dist(clean[0], clean[-1])
+    inferred_closed = (
+        sweep >= math.radians(330.0) and
+        endpoint_gap <= max(0.5, radius * 0.12)
+    )
+    if closed or inferred_closed:
+        if sweep < math.radians(300):
+            return None
+        return {"kind": "circle", "center": (cx, cy), "radius": radius}
+    if sweep < math.radians(min_arc_degrees) or sweep > math.radians(330):
+        return None
+    return {"kind": "arc", "center": (cx, cy), "radius": radius,
+            "startAngle": unwrapped[0] % (2*math.pi),
+            "sweep": min(sweep, 2*math.pi), "direction": direction}
+
+
+
+def _group_fragmented_circular_paths(paths, center_tolerance=0.08, radius_relative_tolerance=0.003):
+    """Combine separate short PDF arc fragments that lie on the same circle.
+
+    This handles dashed/dotted circular geometry exported as many disconnected
+    cubic-curve strokes. Groups are style-aware and require a consistent fitted
+    centre/radius; ordinary polygons and unrelated crossings are not joined.
+    Returns (reconstructed_groups, consumed_path_indices).
+    """
+    candidates = []
+    for index, path in enumerate(paths):
+        if path.get("closed"):
+            continue
+        fit = _recognize_circular_path(path.get("points", []), False, min_arc_degrees=3.0)
+        if fit and fit.get("kind") == "arc":
+            style = (path.get("color"), path.get("layer"), path.get("linetype", "Continuous"),
+                     tuple(path.get("dash_pattern", ())), path.get("width", 0.0))
+            candidates.append({"index": index, "path": path, "fit": fit, "style": style})
+
+    groups = []
+    for candidate in candidates:
+        fit = candidate["fit"]
+        match = None
+        for group in groups:
+            first = group[0]["fit"]
+            if candidate["style"] != group[0]["style"]:
+                continue
+            radius_tol = max(0.035, ((fit["radius"] + first["radius"]) * 0.5) * radius_relative_tolerance)
+            if (math.dist(fit["center"], first["center"]) <= max(center_tolerance, radius_tol) and
+                    abs(fit["radius"] - first["radius"]) <= radius_tol):
+                match = group
+                break
+        if match is None:
+            groups.append([candidate])
+        else:
+            match.append(candidate)
+
+    reconstructed, consumed = [], set()
+    for group in groups:
+        if len(group) < 2:
+            continue
+        # Average fitted centre/radius; reject a group whose aggregate residual
+        # is inconsistent, preventing nearby concentric/parallel geometry joins.
+        cx = sum(g["fit"]["center"][0] for g in group) / len(group)
+        cy = sum(g["fit"]["center"][1] for g in group) / len(group)
+        radius = sum(g["fit"]["radius"] for g in group) / len(group)
+        all_points = [p for g in group for p in g["path"].get("points", [])]
+        tolerance = max(0.04, radius * 0.0025)
+        if any(abs(math.hypot(p[0]-cx, p[1]-cy)-radius) > tolerance for p in all_points):
+            continue
+        angles = sorted((math.atan2(p[1]-cy, p[0]-cx) % (2*math.pi)) for p in all_points)
+        # Tiny dash fragments may contribute only three reliable samples.
+        # Six aggregate angular samples are sufficient for a group-level
+        # coverage estimate; the radial residual check above remains strict.
+        if len(angles) < 6:
+            continue
+        gaps = [(angles[(i+1) % len(angles)] - angles[i]) % (2*math.pi) for i in range(len(angles))]
+        gap_index = max(range(len(gaps)), key=lambda i: gaps[i])
+        start = angles[(gap_index + 1) % len(angles)]
+        coverage = max(0.0, 2*math.pi - gaps[gap_index])
+        if coverage < math.radians(8):
+            continue
+        # For dashed rings, the source strokes may leave small gaps. A coverage
+        # above 330 degrees is a full circle; otherwise preserve one analytic arc.
+        if coverage >= math.radians(325):
+            kind = "circle"
+            sweep = 2*math.pi
+        else:
+            kind = "arc"
+            sweep = coverage
+        source = group[0]["path"]
+        reconstructed.append({
+            "kind": kind, "center": (cx, cy), "radius": radius,
+            "startAngle": start, "sweep": sweep, "direction": 1,
+            "path": source, "sourcePoints": all_points,
+            # Separate same-radius strokes grouped along one curve are treated
+            # as one logical dashed entity. The CAD renderer applies the dash
+            # pattern to the reconstructed analytic path.
+            "linetype": ("Dashed" if len(group) >= 2 else source.get("linetype", "Continuous")),
+            "dash_pattern": source.get("dash_pattern", []),
+            "fragmentCount": len(group), "indices": [g["index"] for g in group]
+        })
+        consumed.update(g["index"] for g in group)
+    return reconstructed, consumed
+
+
+
+def _group_progressive_chord_arcs(paths):
+    """Reconstruct dashed arcs made from disconnected short chord fragments.
+
+    First form local endpoint-neighbour components, then merge independently
+    fitted components only when their circle centres/radii agree. This permits
+    a genuine arc to contain a larger visual gap without joining crossings or
+    unrelated nearby strokes.
+    """
+    style_groups = {}
+    for index, path in enumerate(paths):
+        if path.get("closed"):
+            continue
+        pts = path.get("points", [])
+        if len(pts) < 2:
+            continue
+        length = sum(math.dist(a, b) for a, b in zip(pts, pts[1:]))
+        if length <= 1e-5:
+            continue
+        style = (path.get("color"), path.get("layer"))
+        style_groups.setdefault(style, []).append((index, path, length))
+
+    fitted_components = []
+    for _style, entries in style_groups.items():
+        if len(entries) < 4:
+            continue
+        lengths = sorted(e[2] for e in entries)
+        median_len = lengths[len(lengths) // 2]
+        link_gap = max(1.0, median_len * 5.0)
+        remaining = set(range(len(entries)))
+        while remaining:
+            seed = remaining.pop()
+            component = {seed}
+            stack = [seed]
+            while stack:
+                cur = stack.pop()
+                pcur = entries[cur][1]["points"]
+                ends_cur = (pcur[0], pcur[-1])
+                neighbours = []
+                for j in list(remaining):
+                    pj = entries[j][1]["points"]
+                    ends_j = (pj[0], pj[-1])
+                    if min(math.dist(a, b) for a in ends_cur for b in ends_j) <= link_gap:
+                        neighbours.append(j)
+                for j in neighbours:
+                    remaining.remove(j)
+                    component.add(j)
+                    stack.append(j)
+
+            if len(component) < 4:
+                continue
+            selected = [entries[i] for i in component]
+            selected = [e for e in selected
+                        if 0.25 * median_len <= e[2] <= 3.5 * median_len]
+            if len(selected) < 4:
+                continue
+            points = [p for _, item, _ in selected for p in item["points"]]
+            unique = []
+            for point in points:
+                if not any(math.dist(point, old) < 1e-5 for old in unique):
+                    unique.append(point)
+            if len(unique) < 8:
+                continue
+
+            rows = [(x, y, 1.0) for x, y in unique]
+            rhs = [-(x*x + y*y) for x, y in unique]
+            matrix = [[sum(row[i]*row[j] for row in rows) for j in range(3)]
+                      for i in range(3)]
+            vector = [sum(row[i]*value for row, value in zip(rows, rhs))
+                      for i in range(3)]
+            solution = _solve_3x3(matrix, vector)
+            if not solution:
+                continue
+            d, e, f = solution
+            cx, cy = -d / 2.0, -e / 2.0
+            radius_sq = cx*cx + cy*cy - f
+            if radius_sq <= 1e-10:
+                continue
+            radius = math.sqrt(radius_sq)
+            tolerance = max(0.04, radius * 0.0025)
+            residuals = [abs(math.hypot(x-cx, y-cy)-radius) for x, y in unique]
+            if max(residuals) > tolerance:
+                continue
+
+            angles = sorted(math.atan2(y-cy, x-cx) % (2*math.pi)
+                            for x, y in unique)
+            gaps = [((angles[(i+1) % len(angles)] - angles[i]) % (2*math.pi), i)
+                    for i in range(len(angles))]
+            largest_gap, gap_i = max(gaps)
+            sweep = 2*math.pi - largest_gap
+            if sweep < math.radians(8) or sweep > math.radians(350):
+                continue
+
+            tangent_scores = []
+            for _, item, _ in selected:
+                a, b = item["points"][0], item["points"][-1]
+                mx, my = (a[0]+b[0])/2, (a[1]+b[1])/2
+                vx, vy = b[0]-a[0], b[1]-a[1]
+                rx, ry = mx-cx, my-cy
+                denom = max(1e-12, math.hypot(vx, vy)*math.hypot(rx, ry))
+                tangent_scores.append(abs((vx*rx+vy*ry)/denom))
+            if sum(score <= 0.55 for score in tangent_scores) / len(tangent_scores) < 0.70:
+                continue
+
+            fitted_components.append({
+                "center": (cx, cy), "radius": radius, "points": points,
+                "selected": selected, "indices": [item[0] for item in selected],
+                "medianLength": median_len
+            })
+
+    # Merge separated local components only when their fitted circles match.
+    # This is what joins the two runs of the supplied door-swing arc.
+    merged = []
+    for component in fitted_components:
+        target = None
+        for group in merged:
+            ref = group[0]
+            radius_tol = max(0.08, 0.003 * (component["radius"] + ref["radius"]) / 2)
+            center_tol = max(0.12, radius_tol * 2.0)
+            if (math.dist(component["center"], ref["center"]) <= center_tol and
+                    abs(component["radius"] - ref["radius"]) <= radius_tol):
+                target = group
+                break
+        if target is None:
+            merged.append([component])
+        else:
+            target.append(component)
+
+    output, consumed = [], set()
+    for group in merged:
+        selected = [entry for component in group for entry in component["selected"]]
+        indices = [entry[0] for entry in selected]
+        if len(indices) < 4:
+            continue
+        cx = sum(c["center"][0] * len(c["selected"]) for c in group) / sum(len(c["selected"]) for c in group)
+        cy = sum(c["center"][1] * len(c["selected"]) for c in group) / sum(len(c["selected"]) for c in group)
+        radius = sum(c["radius"] * len(c["selected"]) for c in group) / sum(len(c["selected"]) for c in group)
+        points = [point for _, item, _ in selected for point in item["points"]]
+        radial_error = max(abs(math.hypot(p[0]-cx, p[1]-cy)-radius) for p in points)
+        if radial_error > max(0.05, radius * 0.003):
+            continue
+
+        angles = sorted(math.atan2(y-cy, x-cx) % (2*math.pi) for x, y in points)
+        gaps = [((angles[(i+1) % len(angles)] - angles[i]) % (2*math.pi), i)
+                for i in range(len(angles))]
+        largest_gap, gap_i = max(gaps)
+        sweep = 2*math.pi - largest_gap
+        if sweep < math.radians(8) or sweep > math.radians(350):
+            continue
+        start_angle = angles[(gap_i+1) % len(angles)]
+        kind = "circle" if sweep >= math.radians(330) else "arc"
+        first = selected[0][1]
+        output.append({
+            "kind": kind, "center": (cx, cy), "radius": radius,
+            "startAngle": start_angle,
+            "sweep": 2*math.pi if kind == "circle" else sweep,
+            "direction": 1, "path": first, "sourcePoints": points,
+            "fragmentCount": len(selected), "indices": indices,
+            "linetype": "Dashed", "dash_pattern": [group[0]["medianLength"]] * 2
+        })
+        consumed.update(indices)
+    return output, consumed
+
+
 def extract_pdf_page(pdf_bytes, page_number=1, scale=1.0):
     # Large Django uploads are disk-backed TemporaryUploadedFile instances.
     # Accept their path directly to avoid copying the entire PDF into a second
@@ -245,22 +593,81 @@ def extract_pdf_page(pdf_bytes, page_number=1, scale=1.0):
         merged_paths = _merge_connected_paths(raw_paths)
         regular_line_count = sum(1 for path in merged_paths if len(path["points"]) == 2)
         polyline_count = sum(1 for path in merged_paths if len(path["points"]) > 2)
-        for path in merged_paths:
+        recognition_stats = {"circles": 0, "arcs": 0, "fragmentedCircles": 0,
+                             "fragmentedArcs": 0, "fragmentGroups": 0,
+                             "fragmentCandidates": 0, "unchangedPaths": 0}
+        fragmented, consumed_fragment_indices = _group_fragmented_circular_paths(merged_paths)
+        progressive, consumed_progressive_indices = _group_progressive_chord_arcs(merged_paths)
+        # The progressive pass handles short straight chord strokes that cannot
+        # individually pass an arc fit. Do not double-consume an existing group.
+        progressive = [item for item in progressive
+                       if not any(i in consumed_fragment_indices for i in item["indices"])]
+        consumed_progressive_indices = {i for item in progressive for i in item["indices"]}
+        fragmented.extend(progressive)
+        consumed_fragment_indices.update(consumed_progressive_indices)
+        recognition_stats["progressiveArcGroups"] = len(progressive)
+        recognition_stats["fragmentCandidates"] = sum(
+            1 for candidate_path in merged_paths
+            if not candidate_path.get("closed") and
+            _recognize_circular_path(candidate_path.get("points", []), False, min_arc_degrees=3.0)
+        )
+        fragmented_by_index = {min(item["indices"]): item for item in fragmented}
+        for path_index, path in enumerate(merged_paths):
+            if path_index in consumed_fragment_indices and path_index not in fragmented_by_index:
+                continue
+            if path_index in fragmented_by_index:
+                grouped = fragmented_by_index[path_index]
+                center = _convert_xy(grouped["center"], page_height, scale)
+                source_points = [_convert_xy(point, page_height, scale) for point in grouped["sourcePoints"]]
+                common = {"color": path["color"], "layer": path["layer"],
+                          "linetype": grouped.get("linetype", path.get("linetype", "Continuous")),
+                          "dashPattern": grouped.get("dash_pattern", path.get("dash_pattern", [])),
+                          "sourceWidth": path.get("width", 0.0),
+                          "sourcePoints": source_points, "closed": grouped["kind"] == "circle",
+                          "sourceFragmentCount": grouped["fragmentCount"]}
+                if grouped["kind"] == "circle":
+                    entities.append(dict(common, kind="circle", center=center,
+                                         radius=round(grouped["radius"] * scale, 6)))
+                    recognition_stats["circles"] += 1
+                    recognition_stats["fragmentedCircles"] += 1
+                else:
+                    entities.append(dict(common, kind="arc", center=center,
+                        radius=round(grouped["radius"] * scale, 6),
+                        startAngle=round((-grouped["startAngle"]) % (2*math.pi), 10),
+                        sweep=round(grouped["sweep"], 10), direction=-1))
+                    recognition_stats["arcs"] += 1
+                    recognition_stats["fragmentedArcs"] += 1
+                recognition_stats["fragmentGroups"] += 1
+                continue
             points = path["points"]
             converted = [_convert_xy(point, page_height, scale) for point in points]
-            # A two-vertex path is a native LINE entity. Three or more connected
-            # vertices are one native POLYLINE entity.
-            kind = "line" if len(converted) == 2 else "polyline"
-            entities.append({
-                "kind": kind,
-                "points": converted,
-                "closed": bool(path["closed"]),
-                "color": path["color"],
-                "layer": path["layer"],
+            circular = _recognize_circular_path(points, bool(path["closed"]))
+            common = {
+                "color": path["color"], "layer": path["layer"],
                 "linetype": path.get("linetype", "Continuous"),
                 "dashPattern": path.get("dash_pattern", []),
-                "sourceWidth": path.get("width", 0.0)
-            })
+                "sourceWidth": path.get("width", 0.0),
+                "sourcePoints": converted, "closed": bool(path["closed"])
+            }
+            if circular:
+                center = _convert_xy(circular["center"], page_height, scale)
+                if circular["kind"] == "circle":
+                    entities.append(dict(common, kind="circle", center=center,
+                                         radius=round(circular["radius"] * scale, 6)))
+                    recognition_stats["circles"] += 1
+                else:
+                    # Convert the PDF's downward-positive Y angles into CAD's
+                    # upward-positive XY plane and reverse sweep direction.
+                    entities.append(dict(common, kind="arc", center=center,
+                        radius=round(circular["radius"] * scale, 6),
+                        startAngle=round((-circular["startAngle"]) % (2*math.pi), 10),
+                        sweep=round(circular["sweep"], 10),
+                        direction=-int(circular["direction"])))
+                    recognition_stats["arcs"] += 1
+                continue
+            kind = "line" if len(converted) == 2 else "polyline"
+            entities.append(dict(common, kind=kind, points=converted))
+            recognition_stats["unchangedPaths"] += 1
 
         # Preserve selectable/editable text as SAFAR EDGE TEXT sprite entities.
         text_dict = page.get_text("dict")
@@ -319,7 +726,7 @@ def extract_pdf_page(pdf_bytes, page_number=1, scale=1.0):
 
         linetype_stats = {}
         for entity in entities:
-            if entity.get("kind") in ("line", "polyline"):
+            if entity.get("kind") in ("line", "polyline", "arc", "circle"):
                 name = entity.get("linetype", "Continuous")
                 linetype_stats[name] = linetype_stats.get(name, 0) + 1
 
@@ -332,6 +739,7 @@ def extract_pdf_page(pdf_bytes, page_number=1, scale=1.0):
                     "mergedPathCount": len(merged_paths),
                     "regularLineCount": regular_line_count,
                     "polylineCount": polyline_count,
+                    "recognition": recognition_stats,
                     "reductionPercent": round(
                         (1 - (len(merged_paths) / max(1, len(raw_paths)))) * 100, 2
                     )
