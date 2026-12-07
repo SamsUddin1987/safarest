@@ -1,0 +1,140 @@
+--- a/home/static/js/cad/interaction/cad-snapping.js
++++ b/home/static/js/cad/interaction/cad-snapping.js
+@@ -316,6 +316,9 @@
+         lastBuildMs: Number(cadSnapLastBuildMs.toFixed(3)),
+         invalidationReason: cadSnapInvalidationReason,
+         moveNodeCacheBuilt: !!cadMoveNodeCache,
++        moveNodeCount: cadMoveNodeCache ? cadMoveNodeCache.length : 0,
++        moveNodeEndpointCount: cadMoveNodeCache ? cadMoveNodeCache.filter(node => node.type === 'endpoint').length : 0,
++        moveNodeMidpointCount: cadMoveNodeCache ? cadMoveNodeCache.filter(node => node.type === 'midpoint').length : 0,
+         moveNodeBuildCount: cadMoveNodeBuildCount,
+         incrementalUpdateCount: cadSnapIncrementalUpdateCount,
+         incrementalRemoveCount: cadSnapIncrementalRemoveCount,
+@@ -608,6 +611,12 @@
+ // therefore examines nearby screen cells instead of all 10k+ CAD entities.
+ function buildMoveNodeCache() {
+     const nodes = [];
++    const isSolidEdgeSnap = object => {
++        const type = String(object?.userData?.type || '').toLowerCase();
++        return type === 'solid' || type === 'extrusion' ||
++            object?.userData?.representation === 'mesh';
++    };
++
+     drawnObjects.forEach(object => {
+         if (!object || !object.visible || !object.geometry) return;
+         object.updateWorldMatrix(true, false);
+@@ -616,6 +625,7 @@
+             if (!point || ![point.x, point.y, point.z].every(Number.isFinite)) return;
+             nodes.push({ point: object.localToWorld(point.clone()), type });
+         };
++
+         if (String(ud.type || '').toLowerCase() === 'circle' && ud.center) {
+             const c = ud.center.isVector3 ? ud.center : new THREE.Vector3(
+                 Number(ud.center.x), Number(ud.center.y), Number(ud.center.z || 0)
+@@ -629,23 +639,93 @@
+             );
+             addLocal(c, 'node');
+         }
++
+         const type = String(ud.type || '').toLowerCase();
+-        const linear = ['line', 'polyline', 'rect', 'rectangle'].includes(type);
+-        if (!linear) return;
+         const attr = object.geometry.getAttribute && object.geometry.getAttribute('position');
+         if (!attr || attr.count < 2) return;
+-        const local = new THREE.Vector3();
+-        let previous = null;
+-        for (let i = 0; i < attr.count; i++) {
+-            local.fromBufferAttribute(attr, i);
+-            const current = local.clone();
+-            if (previous) {
+-                addLocal(previous.clone().add(current).multiplyScalar(0.5), 'midpoint');
++
++        // Extruded CAD solids are indexed triangle meshes, not LINE/POLYLINE
++        // entities. Derive their real visible model edges so triangulation
++        // diagonals do not become false OSNAP candidates.
++        if (isSolidEdgeSnap(object) && THREE.EdgesGeometry) {
++            const nodeCountBeforeEdges = nodes.length;
++            let edgeGeometry = null;
++            try {
++                edgeGeometry = new THREE.EdgesGeometry(object.geometry, 1);
++                const edgeAttr = edgeGeometry.getAttribute('position');
++                if (edgeAttr && edgeAttr.count >= 2) {
++                    const seenEndpoints = new Set();
++                    const seenMidpoints = new Set();
++                    const localA = new THREE.Vector3();
++                    const localB = new THREE.Vector3();
++                    const keyOf = p =>
++                        `${Math.round(p.x * 1e6)},${Math.round(p.y * 1e6)},${Math.round(p.z * 1e6)}`;
++
++                    for (let i = 0; i + 1 < edgeAttr.count; i += 2) {
++                        localA.fromBufferAttribute(edgeAttr, i);
++                        localB.fromBufferAttribute(edgeAttr, i + 1);
++                        const a = localA.clone();
++                        const b = localB.clone();
++                        const ka = keyOf(a), kb = keyOf(b);
++                        if (!seenEndpoints.has(ka)) {
++                            seenEndpoints.add(ka);
++                            addLocal(a, 'endpoint');
++                        }
++                        if (!seenEndpoints.has(kb)) {
++                            seenEndpoints.add(kb);
++                            addLocal(b, 'endpoint');
++                        }
++                        const midpoint = a.clone().add(b).multiplyScalar(0.5);
++                        const km = keyOf(midpoint);
++                        if (!seenMidpoints.has(km)) {
++                            seenMidpoints.add(km);
++                            addLocal(midpoint, 'midpoint');
++                        }
++                    }
++                }
++            } catch (error) {
++                console.warn('SAFAR EDGE OSNAP: Solid edge extraction failed; using mesh vertices.', error);
++                // Fall through to the geometry-vertex fallback below.
++            } finally {
++                if (edgeGeometry) edgeGeometry.dispose();
+             }
+-            addLocal(current, 'endpoint');
+-            previous = current;
+-        }
+-    });
++
++            // A successful edge extraction is authoritative for a solid.
++            // If EdgesGeometry is unavailable/empty, fall back to mesh vertices.
++            if (nodes.length > nodeCountBeforeEdges) return;
++        }
++
++        // Existing 2D line/polyline/rectangle behaviour.
++        const linear = ['line', 'polyline', 'rect', 'rectangle'].includes(type);
++        if (linear) {
++            const local = new THREE.Vector3();
++            let previous = null;
++            for (let i = 0; i < attr.count; i++) {
++                local.fromBufferAttribute(attr, i);
++                const current = local.clone();
++                if (previous) {
++                    addLocal(previous.clone().add(current).multiplyScalar(0.5), 'midpoint');
++                }
++                addLocal(current, 'endpoint');
++                previous = current;
++            }
++            return;
++        }
++
++        // Fallback for solid meshes when EdgesGeometry is not available.
++        if (isSolidEdgeSnap(object)) {
++            const local = new THREE.Vector3();
++            const seen = new Set();
++            for (let i = 0; i < attr.count; i++) {
++                local.fromBufferAttribute(attr, i);
++                const key = `${Math.round(local.x * 1e6)},${Math.round(local.y * 1e6)},${Math.round(local.z * 1e6)}`;
++                if (seen.has(key)) continue;
++                seen.add(key);
++                addLocal(local, 'endpoint');
++            }
++        }
++    });
++
+     cadMoveNodeCache = nodes;
+     cadMoveNodeBuildCount += 1;
+     cadMoveScreenIndex = null;

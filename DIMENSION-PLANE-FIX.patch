@@ -1,0 +1,352 @@
+--- a/home/static/js/cad/core/cad-dimension-engine.js
++++ b/home/static/js/cad/core/cad-dimension-engine.js
+@@ -171,6 +171,49 @@
+         if (Array.isArray(p)) return new THREE.Vector3(Number(p[0]) || 0, Number(p[1]) || 0, Number(p[2]) || 0);
+         if (p && typeof p === 'object') return new THREE.Vector3(Number(p.x) || 0, Number(p.y) || 0, Number(p.z) || 0);
+         throw new TypeError('Invalid dimension point. Expected Vector3, [x,y,z], or {x,y,z}.');
++    }
++    // Plane-aware dimension coordinates. All dimension construction is performed
++    // in a local 2D basis, then mapped back to world space for Three.js rendering.
++    function getDimensionFrame(name) {
++        let active = null;
++        try {
++            const api = global.SafarEdge3D;
++            if (api && typeof api.getDrawingFrame === 'function') active = api.getDrawingFrame();
++        } catch (_) {}
++        const planeName = String(name || (active && active.name) || 'XY').toUpperCase();
++        if (active && active.name === planeName && active.origin && active.u && active.v) {
++            return { name: planeName, origin: vec(active.origin), u: vec(active.u).normalize(), v: vec(active.v).normalize() };
++        }
++        const axes = {
++            XY: [ [1,0,0], [0,1,0], [0,0,1] ],
++            XZ: [ [1,0,0], [0,0,1], [0,-1,0] ],
++            YZ: [ [0,1,0], [0,0,1], [1,0,0] ]
++        }[planeName] || [ [1,0,0], [0,1,0], [0,0,1] ];
++        return {
++            name: planeName,
++            origin: new THREE.Vector3(),
++            u: new THREE.Vector3().fromArray(axes[0]),
++            v: new THREE.Vector3().fromArray(axes[1])
++        };
++    }
++    function toDimensionPlane(point, frame) {
++        const offset = vec(point).sub(frame.origin);
++        return new THREE.Vector3(offset.dot(frame.u), offset.dot(frame.v), 0);
++    }
++    function fromDimensionPlane(point, frame) {
++        return frame.origin.clone()
++            .addScaledVector(frame.u, point.x)
++            .addScaledVector(frame.v, point.y);
++    }
++    function mapDimensionGeometryToWorld(segments, textPoint, arrowFaces, frame) {
++        segments.forEach(segment => {
++            segment[0] = fromDimensionPlane(segment[0], frame);
++            segment[1] = fromDimensionPlane(segment[1], frame);
++        });
++        if (textPoint) textPoint.copy(fromDimensionPlane(textPoint, frame));
++        if (arrowFaces) arrowFaces.forEach(face => {
++            for (let i = 0; i < face.length; i++) face[i] = fromDimensionPlane(face[i], frame);
++        });
+     }
+     // All dimension segments use the same [start, end] pair structure.
+     // The previous flattened-vector structure broke DIMANGULAR rendering.
+@@ -298,6 +341,21 @@
+         while (rotation <= -Math.PI / 2 + 1e-9) rotation += Math.PI;
+         return rotation;
+     }
++    function getScreenTextRotation(style, meta, frame) {
++        const planeRotation = getDimensionTextRotation(style, meta);
++        const localDirection = new THREE.Vector3(Math.cos(planeRotation), Math.sin(planeRotation), 0);
++        const worldDirection = frame.u.clone().multiplyScalar(localDirection.x)
++            .addScaledVector(frame.v, localDirection.y);
++        let cam = null;
++        try { if (typeof camera !== 'undefined' && camera && camera.quaternion) cam = camera; } catch (_) {}
++        if (!cam && global.camera && global.camera.quaternion) cam = global.camera;
++        if (!cam) return planeRotation;
++        const screenDirection = worldDirection.applyQuaternion(cam.quaternion.clone().invert());
++        let rotation = Math.atan2(screenDirection.y, screenDirection.x);
++        while (rotation > Math.PI / 2 + 1e-9) rotation -= Math.PI;
++        while (rotation <= -Math.PI / 2 + 1e-9) rotation += Math.PI;
++        return rotation;
++    }
+ 
+     function makeEntity(segments, text, textPoint, meta, styleOverride, arrowFaces) {
+         const authoredStyle = Object.assign(currentStyle(), styleOverride || {});
+@@ -326,56 +384,61 @@
+         // line can be interrupted precisely beneath the text. The gap is
+         // measured along each segment using the rotated text bounding box.
+         const sprite = makeTextSprite(text, vec(textPoint), style, textColor);
+-        sprite.material.rotation = getDimensionTextRotation(style, meta);
++        const dimensionFrame = getDimensionFrame(meta && meta.workPlane);
++        const planeTextRotation = getDimensionTextRotation(style, meta);
++        // Sprite text faces the camera, so its rotation must be calculated in
++        // camera/screen coordinates, not raw world X/Y.
++        sprite.material.rotation = getScreenTextRotation(style, meta, dimensionFrame);
+         const textCenter = vec(textPoint);
++        const textCenter2 = toDimensionPlane(textCenter, dimensionFrame);
+         const hasVisibleText = String(text || '').length > 0;
+-        const textRotation = sprite.material.rotation || 0;
++        const textRotation = planeTextRotation || 0;
+         const halfWidth = sprite.scale.x * 0.5;
+         const halfHeight = sprite.scale.y * 0.5;
+         const textPadding = Math.max(0.5, (Number(style.textGap) || 0.8) * (Number(style.dimensionScale) || 1));
+ 
+         const mainSegments = [];
+         segments.slice(extensionCount).forEach(segment => {
++            // Do all text-gap and angle calculations in the active plane.
++            // World X/Y calculations are incorrect for Front (XZ) and Side (YZ).
+             const a = vec(segment[0]);
+             const b = vec(segment[1]);
+-            const delta = b.clone().sub(a);
+-            const length = delta.length();
+-            if (length < 1e-9) return;
+-            const direction = delta.clone().normalize();
+-            const fromA = textCenter.clone().sub(a);
+-            const along = fromA.dot(direction);
+-            const closest = a.clone().addScaledVector(direction, Math.max(0, Math.min(length, along)));
+-            const perpendicularDistance = closest.distanceTo(textCenter);
+-            const segmentAngle = Math.atan2(direction.y, direction.x);
++            const a2 = toDimensionPlane(a, dimensionFrame);
++            const b2 = toDimensionPlane(b, dimensionFrame);
++            const delta2 = b2.clone().sub(a2);
++            const length2 = delta2.length();
++            if (length2 < 1e-9) return;
++            const direction2 = delta2.clone().normalize();
++            const fromA2 = textCenter2.clone().sub(a2);
++            const along = fromA2.dot(direction2);
++            const closest2 = a2.clone().addScaledVector(direction2, Math.max(0, Math.min(length2, along)));
++            const perpendicularDistance = closest2.distanceTo(textCenter2);
++            const segmentAngle = Math.atan2(direction2.y, direction2.x);
+             const angleToText = segmentAngle - textRotation;
+             const projectedHalf = Math.abs(Math.cos(angleToText)) * halfWidth +
+                 Math.abs(Math.sin(angleToText)) * halfHeight + textPadding;
+             const projectedPerpendicularHalf =
+                 Math.abs(Math.sin(angleToText)) * halfWidth +
+                 Math.abs(Math.cos(angleToText)) * halfHeight + textPadding;
+-            // Treat the text gap as an interval on the segment. Dimension
+-            // lines are often already split into two pieces that meet exactly
+-            // at the text midpoint (along === 0 or along === length). The old
+-            // strict interior test skipped both pieces, leaving the line
+-            // visible through the text. Clip each piece independently so the
+-            // gap is removed even when the text centre is a shared endpoint.
+             const gapStart = along - projectedHalf;
+             const gapEnd = along + projectedHalf;
+             const intersectsText = hasVisibleText &&
+                 perpendicularDistance <= Math.max(0.75, projectedPerpendicularHalf) &&
+                 projectedHalf > 0 &&
+-                gapEnd > 0 && gapStart < length;
++                gapEnd > 0 && gapStart < length2;
+             if (!intersectsText) {
+                 mainSegments.push([a, b]);
+                 return;
+             }
+             const keptStart = Math.max(0, gapStart);
+-            const keptEnd = Math.min(length, gapEnd);
++            const keptEnd = Math.min(length2, gapEnd);
++            // Interpolate on the original world-space segment using local-plane
++            // distances, retaining the exact X/Y/Z orientation of the entity.
+             if (keptStart > 0.01) {
+-                mainSegments.push([a, a.clone().addScaledVector(direction, keptStart)]);
+-            }
+-            if (keptEnd < length - 0.01) {
+-                mainSegments.push([a.clone().addScaledVector(direction, keptEnd), b]);
++                mainSegments.push([a, a.clone().lerp(b, keptStart / length2)]);
++            }
++            if (keptEnd < length2 - 0.01) {
++                mainSegments.push([a.clone().lerp(b, keptEnd / length2), b]);
+             }
+         });
+         const vertices = [];
+@@ -445,7 +508,11 @@
+         return entity;
+     }
+     function createLinear(p1, p2, location, aligned, styleOverride) {
+-        p1=vec(p1); p2=vec(p2); location=vec(location);
++        const worldPoints = { p1: vec(p1), p2: vec(p2), location: vec(location) };
++        const dimensionFrame = getDimensionFrame(styleOverride && styleOverride.workPlane);
++        p1=toDimensionPlane(worldPoints.p1,dimensionFrame);
++        p2=toDimensionPlane(worldPoints.p2,dimensionFrame);
++        location=toDimensionPlane(worldPoints.location,dimensionFrame);
+         const style=Object.assign(currentStyle(),styleOverride||{});
+         const delta=p2.clone().sub(p1);
+         const length=delta.length();
+@@ -536,7 +603,8 @@
+         } else if (!textFits) {
+             textPoint.copy(q2).addScaledVector(u, arrowClearance + fitMargin + estimatedTextWidth * 0.5);
+         }
+-        const meta={type:aligned?'aligned':'linear',p1:p1.toArray(),p2:p2.toArray(),location:location.toArray(),aligned:!!aligned,measured:measured,extensionCount:2,textRotation:Math.atan2(u.y,u.x)};
++        mapDimensionGeometryToWorld(segs,textPoint,arrowFaces,dimensionFrame);
++        const meta={type:aligned?'aligned':'linear',p1:worldPoints.p1.toArray(),p2:worldPoints.p2.toArray(),location:worldPoints.location.toArray(),aligned:!!aligned,measured:measured,extensionCount:2,textRotation:Math.atan2(u.y,u.x),workPlane:dimensionFrame.name};
+         return makeEntity(
+             segs,
+             text,
+@@ -547,7 +615,12 @@
+         );
+     }
+     function createAngular(vertex, ray1, ray2, arcPoint, styleOverride) {
+-        vertex=vec(vertex); ray1=vec(ray1); ray2=vec(ray2); arcPoint=vec(arcPoint);
++        const worldPoints = { vertex:vec(vertex), ray1:vec(ray1), ray2:vec(ray2), arcPoint:vec(arcPoint) };
++        const dimensionFrame = getDimensionFrame(styleOverride && styleOverride.workPlane);
++        vertex=toDimensionPlane(worldPoints.vertex,dimensionFrame);
++        ray1=toDimensionPlane(worldPoints.ray1,dimensionFrame);
++        ray2=toDimensionPlane(worldPoints.ray2,dimensionFrame);
++        arcPoint=toDimensionPlane(worldPoints.arcPoint,dimensionFrame);
+         const style=Object.assign(currentStyle(),styleOverride||{});
+         const v1=ray1.clone().sub(vertex).normalize(), v2=ray2.clone().sub(vertex).normalize();
+         let a1=Math.atan2(v1.y,v1.x), a2=Math.atan2(v2.y,v2.x);
+@@ -575,11 +648,16 @@
+         arrowSegments(segments,t2,new THREE.Vector3(Math.sin(a1+sweep),-Math.cos(a1+sweep),0),visualArrowSize(style)*(Number(style.dimensionScale)||1),style.arrowType,arrowFaces);
+         const angle=Math.min(sweep,Math.PI*2-sweep);
+         const textPoint=new THREE.Vector3(vertex.x+Math.cos(a1+sweep/2)*(radius+visualTextHeight(style)*(Number(style.dimensionScale)||1)),vertex.y+Math.sin(a1+sweep/2)*(radius+visualTextHeight(style)*(Number(style.dimensionScale)||1)),vertex.z);
++        mapDimensionGeometryToWorld(segments,textPoint,arrowFaces,dimensionFrame);
+         return makeEntity(segments,style.textOverride || formatAngle(angle,style),textPoint,
+-            {type:'angular',vertex:vertex.toArray(),ray1:ray1.toArray(),ray2:ray2.toArray(),arcPoint:arcPoint.toArray(),radians:angle,textRotation:a1+sweep/2+Math.PI/2},style,arrowFaces);
++            {type:'angular',vertex:worldPoints.vertex.toArray(),ray1:worldPoints.ray1.toArray(),ray2:worldPoints.ray2.toArray(),arcPoint:worldPoints.arcPoint.toArray(),radians:angle,textRotation:a1+sweep/2+Math.PI/2,workPlane:dimensionFrame.name},style,arrowFaces);
+     }
+     function createRadial(center, radius, location, diameter, styleOverride) {
+-        center=vec(center); location=vec(location); radius=Math.abs(Number(radius));
++        const worldPoints = { center:vec(center), location:vec(location) };
++        const dimensionFrame = getDimensionFrame(styleOverride && styleOverride.workPlane);
++        center=toDimensionPlane(worldPoints.center,dimensionFrame);
++        location=toDimensionPlane(worldPoints.location,dimensionFrame);
++        radius=Math.abs(Number(radius));
+         const style=Object.assign(currentStyle(),styleOverride||{});
+         if (!Number.isFinite(radius)||radius<1e-9) return null;
+         const dir=location.clone().sub(center);
+@@ -621,11 +699,15 @@
+         if (estimatedTextWidth + 2 * (fitMargin + arrowClearance) > lineLength) {
+             textPoint.copy(lineEnd).addScaledVector(dir, arrowClearance + fitMargin + estimatedTextWidth * 0.5);
+         }
++        mapDimensionGeometryToWorld(segs,textPoint,arrowFaces,dimensionFrame);
+         return makeEntity(segs,text,textPoint,
+-            {type:diameter?'diameter':'radius',center:center.toArray(),radius:radius,location:location.toArray(),textRotation:Math.atan2(dir.y,dir.x)},style,arrowFaces);
++            {type:diameter?'diameter':'radius',center:worldPoints.center.toArray(),radius:radius,location:worldPoints.location.toArray(),textRotation:Math.atan2(dir.y,dir.x),workPlane:dimensionFrame.name},style,arrowFaces);
+     }
+     function createOrdinate(point, location, axis, styleOverride) {
+-        point=vec(point); location=vec(location);
++        const worldPoints = { point:vec(point), location:vec(location) };
++        const dimensionFrame = getDimensionFrame(styleOverride && styleOverride.workPlane);
++        point=toDimensionPlane(worldPoints.point,dimensionFrame);
++        location=toDimensionPlane(worldPoints.location,dimensionFrame);
+         const style=Object.assign(currentStyle(),styleOverride||{});
+         const elbow=new THREE.Vector3(location.x,point.y,point.z);
+         const end=location.clone();
+@@ -633,16 +715,21 @@
+         const val=axis==='Y'?point.y:point.x;
+         const text=style.textOverride || `${axis}=${formatLinear(val,style)}`;
+         const textPoint=end.clone().add(new THREE.Vector3(0,visualTextHeight(style)*(Number(style.dimensionScale)||1),0));
+-        return makeEntity(segs,text,textPoint,{type:'ordinate',point:point.toArray(),location:location.toArray(),axis:axis,textRotation:Math.atan2(end.y-elbow.y,end.x-elbow.x)},style);
++        mapDimensionGeometryToWorld(segs,textPoint,null,dimensionFrame);
++        return makeEntity(segs,text,textPoint,{type:'ordinate',point:worldPoints.point.toArray(),location:worldPoints.location.toArray(),axis:axis,textRotation:Math.atan2(end.y-elbow.y,end.x-elbow.x),workPlane:dimensionFrame.name},style);
+     }
+     function createCenterMark(center, radius) {
+-        center=vec(center); radius=Math.abs(Number(radius)||5);
++        const worldCenter=vec(center);
++        const dimensionFrame=getDimensionFrame();
++        center=toDimensionPlane(worldCenter,dimensionFrame);
++        radius=Math.abs(Number(radius)||5);
+         const size=Math.max(radius*0.18,(Number(currentStyle().textHeight)||2.5)*(Number(currentStyle().dimensionScale)||1));
+         const segs=[
+             [new THREE.Vector3(center.x-size,center.y,center.z),new THREE.Vector3(center.x+size,center.y,center.z)],
+             [new THREE.Vector3(center.x,center.y-size,center.z),new THREE.Vector3(center.x,center.y+size,center.z)]
+         ];
+-        const entity=makeEntity(segs,'',center,{type:'center',center:center.toArray(),radius:radius});
++        mapDimensionGeometryToWorld(segs,center,null,dimensionFrame);
++        const entity=makeEntity(segs,'',center,{type:'center',center:worldCenter.toArray(),radius:radius,workPlane:dimensionFrame.name});
+         const child=entity.children[0]; if(child){entity.remove(child);child.material.map.dispose();child.material.dispose();}
+         entity.userData.dimensionText='';
+         return entity;
+@@ -912,8 +999,9 @@
+     function refreshEntity(entity, useCurrent) {
+         if(!entity||!entity.userData||entity.userData.type!=='dimension')return;
+         const data=entity.userData.dimensionData||{};
+-        const style=useCurrent?currentStyle():(settings.styles[entity.userData.styleName]||entity.userData.styleSnapshot||currentStyle());
++        const style=Object.assign({},useCurrent?currentStyle():(settings.styles[entity.userData.styleName]||entity.userData.styleSnapshot||currentStyle()));
+         style.textOverride = entity.userData.textOverride || '';
++        style.workPlane = (entity.userData.dimensionData && entity.userData.dimensionData.workPlane) || 'XY';
+         let fresh=null;
+         if(data.type==='linear'||data.type==='aligned')fresh=createLinear(vec(data.p1),vec(data.p2),vec(data.location),data.type==='aligned',style);
+         else if(data.type==='angular')fresh=createAngular(vec(data.vertex),vec(data.ray1),vec(data.ray2),vec(data.arcPoint),style);
+--- a/home/static/js/cad/commands/dimension/dimension-tools-common.js
++++ b/home/static/js/cad/commands/dimension/dimension-tools-common.js
+@@ -31,6 +31,21 @@
+         // Keep hit order first, then include all entities as a reliable fallback.
+         return [...new Set([...hitObjects,...all])];
+     }
++    function getActiveDimensionAxes(){
++        try {
++            const frame=global.SafarEdge3D&&typeof global.SafarEdge3D.getDrawingFrame==='function'
++                ? global.SafarEdge3D.getDrawingFrame() : null;
++            if(frame&&frame.origin&&frame.u&&frame.v) return {
++                name:frame.name||'XY', origin:point(frame.origin),
++                u:point(frame.u).normalize(), v:point(frame.v).normalize()
++            };
++        } catch (_) {}
++        return {name:'XY',origin:new THREE.Vector3(),u:new THREE.Vector3(1,0,0),v:new THREE.Vector3(0,1,0)};
++    }
++    function toActiveDimensionPlane(p,axes){
++        const d=point(p).sub(axes.origin);
++        return new THREE.Vector3(d.dot(axes.u),d.dot(axes.v),0);
++    }
+     function distancePointSegmentXY(p,a,b){
+         const dx=b.x-a.x,dy=b.y-a.y,len2=dx*dx+dy*dy;
+         if(len2<1e-16)return Math.hypot(p.x-a.x,p.y-a.y);
+@@ -41,6 +56,8 @@
+         const tolerance=ctx.getPickTolerance?ctx.getPickTolerance(20):1;
+         const allowCurves=options.allowCurves!==false;
+         const candidates=pointerCandidates(ctx);
++        const axes=getActiveDimensionAxes();
++        const pickPoint=toActiveDimensionPlane(p,axes);
+         let best=null,bestDistance=Infinity,bestHitOrder=Infinity;
+         candidates.forEach((object,hitOrder)=>{
+             if(!object||!object.geometry||!object.userData||object.userData.layerLocked)return;
+@@ -52,15 +69,16 @@
+             object.updateMatrixWorld&&object.updateMatrixWorld(true);
+             const pts=[];
+             for(let i=0;i<attr.count;i++)pts.push(new THREE.Vector3().fromBufferAttribute(attr,i).applyMatrix4(object.matrixWorld));
++            const planePts=pts.map(value=>toActiveDimensionPlane(value,axes));
+             for(let i=0;i<pts.length-1;i++){
+                 const a=pts[i],b=pts[i+1];
+-                const d=distancePointSegmentXY(p,a,b);
++                const d=distancePointSegmentXY(pickPoint,planePts[i],planePts[i+1]);
+                 if(d<bestDistance-1e-10||(Math.abs(d-bestDistance)<=1e-10&&hitOrder<bestHitOrder)){
+                     bestDistance=d;bestHitOrder=hitOrder;best={a:a.clone(),b:b.clone(),object,segmentIndex:i,distance:d};
+                 }
+             }
+             if((object.userData.closed||object.userData.isClosed)&&pts.length>2){
+-                const a=pts[pts.length-1],b=pts[0],d=distancePointSegmentXY(p,a,b);
++                const a=pts[pts.length-1],b=pts[0],d=distancePointSegmentXY(pickPoint,planePts[pts.length-1],planePts[0]);
+                 if(d<bestDistance){bestDistance=d;bestHitOrder=hitOrder;best={a:a.clone(),b:b.clone(),object,segmentIndex:pts.length-1,distance:d};}
+             }
+         });
+@@ -71,7 +89,9 @@
+         let best=null,bestError=Infinity;
+         pointerCandidates(ctx).forEach(object=>{
+             const info=circleInfo(object);if(!info||object.userData.layerLocked)return;
+-            const radial=Math.hypot(p.x-info.center.x,p.y-info.center.y);
++            const axes=getActiveDimensionAxes();
++            const pick=toActiveDimensionPlane(p,axes), center=toActiveDimensionPlane(info.center,axes);
++            const radial=Math.hypot(pick.x-center.x,pick.y-center.y);
+             const error=Math.abs(radial-info.radius);
+             if(error<bestError){bestError=error;best=info;}
+         });
+@@ -82,14 +102,17 @@
+         return selected.map(circleInfo).find(Boolean)||null;
+     }
+     function defaultDimensionLocation(a,b,ctx){
+-        const delta=b.clone().sub(a),length=delta.length();
++        const axes=getActiveDimensionAxes();
++        const a2=toActiveDimensionPlane(a,axes),b2=toActiveDimensionPlane(b,axes);
++        const delta=b2.clone().sub(a2),length=delta.length();
+         if(length<1e-9)return a.clone();
+         const u=delta.clone().normalize();
+         let normal=new THREE.Vector3(-u.y,u.x,0);
+         if(Math.abs(delta.x)>=Math.abs(delta.y)){if(normal.y<0)normal.negate();}
+         else if(normal.x>0)normal.negate();
+         const tolerance=ctx.getPickTolerance?ctx.getPickTolerance(32):1;
+-        return a.clone().add(b).multiplyScalar(0.5).addScaledVector(normal,Math.max(tolerance*3,length*0.08,1));
++        const local=a2.clone().add(b2).multiplyScalar(0.5).addScaledVector(normal,Math.max(tolerance*3,length*0.08,1));
++        return axes.origin.clone().addScaledVector(axes.u,local.x).addScaledVector(axes.v,local.y);
+     }
+     function registerLinearTool(toolName,commandName,alias,aligned){
+         let pts=[],mode='normal',pickedSegment=null;

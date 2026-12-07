@@ -71,6 +71,8 @@ let cadSnapLastBuildMs = 0;
 let cadSnapInvalidationReason = 'initial';
 let cadMoveNodeCache = null;
 let cadMoveNodeBuildCount = 0;
+let cadMoveNodeLastBuildMs = 0;
+let cadMoveNodeSolidCount = 0;
 let cadMoveScreenIndex = null;
 let cadMoveScreenSignature = '';
 let cadSnapItemByObject = new Map();
@@ -316,6 +318,11 @@ window.CADSnapping.getStats = function () {
         lastBuildMs: Number(cadSnapLastBuildMs.toFixed(3)),
         invalidationReason: cadSnapInvalidationReason,
         moveNodeCacheBuilt: !!cadMoveNodeCache,
+        moveNodeCount: cadMoveNodeCache ? cadMoveNodeCache.length : 0,
+        moveNodeEndpointCount: cadMoveNodeCache ? cadMoveNodeCache.filter(node => node.type === 'endpoint').length : 0,
+        moveNodeMidpointCount: cadMoveNodeCache ? cadMoveNodeCache.filter(node => node.type === 'midpoint').length : 0,
+        moveNodeSolidCount: cadMoveNodeSolidCount,
+        moveNodeLastBuildMs: Number(cadMoveNodeLastBuildMs.toFixed(3)),
         moveNodeBuildCount: cadMoveNodeBuildCount,
         incrementalUpdateCount: cadSnapIncrementalUpdateCount,
         incrementalRemoveCount: cadSnapIncrementalRemoveCount,
@@ -587,14 +594,27 @@ function worldToScreen(x, y, z = 0) {
 function constrainPointToOrtho(point, origin) {
     if (!orthoOn || !point || !origin) return point;
 
+    const frame = window.SafarEdge3D &&
+        typeof window.SafarEdge3D.getDrawingFrame === 'function'
+        ? window.SafarEdge3D.getDrawingFrame() : null;
+    if (frame && frame.origin && frame.u && frame.v) {
+        const delta = point.clone().sub(origin);
+        const dx = delta.dot(frame.u);
+        const dy = delta.dot(frame.v);
+        const constrained = origin.clone();
+        if (Math.abs(dx) >= Math.abs(dy)) {
+            constrained.addScaledVector(frame.u, dx);
+        } else {
+            constrained.addScaledVector(frame.v, dy);
+        }
+        point.copy(constrained);
+        return point;
+    }
+
     const dx = point.x - origin.x;
     const dy = point.y - origin.y;
-
-    if (Math.abs(dx) >= Math.abs(dy)) {
-        point.y = origin.y;
-    } else {
-        point.x = origin.x;
-    }
+    if (Math.abs(dx) >= Math.abs(dy)) point.y = origin.y;
+    else point.x = origin.x;
     return point;
 }
 
@@ -603,11 +623,31 @@ function shouldApplyPointOrtho() {
         ['line', 'polyline', 'move', 'copy'].includes(currentTool);
 }
 
+function getActiveOsnapWorkPlane() {
+    try {
+        const name = window.SafarEdge3D &&
+            typeof window.SafarEdge3D.getWorkPlane === 'function'
+            ? String(window.SafarEdge3D.getWorkPlane() || 'XY').toUpperCase()
+            : 'XY';
+        return ['XY', 'XZ', 'YZ'].includes(name) ? name : 'XY';
+    } catch (_) {
+        return 'XY';
+    }
+}
+
 // MOVE/COPY node candidates are cached in world space, then projected into a
 // screen-space grid only when the camera/viewport changes. Cursor movement
 // therefore examines nearby screen cells instead of all 10k+ CAD entities.
 function buildMoveNodeCache() {
+    const startedAt = performance.now();
     const nodes = [];
+    let solidObjectCount = 0;
+    const isSolidEdgeSnap = object => {
+        const type = String(object?.userData?.type || '').toLowerCase();
+        return type === 'solid' || type === 'extrusion' ||
+            object?.userData?.representation === 'mesh';
+    };
+
     drawnObjects.forEach(object => {
         if (!object || !object.visible || !object.geometry) return;
         object.updateWorldMatrix(true, false);
@@ -616,6 +656,7 @@ function buildMoveNodeCache() {
             if (!point || ![point.x, point.y, point.z].every(Number.isFinite)) return;
             nodes.push({ point: object.localToWorld(point.clone()), type });
         };
+
         if (String(ud.type || '').toLowerCase() === 'circle' && ud.center) {
             const c = ud.center.isVector3 ? ud.center : new THREE.Vector3(
                 Number(ud.center.x), Number(ud.center.y), Number(ud.center.z || 0)
@@ -629,24 +670,104 @@ function buildMoveNodeCache() {
             );
             addLocal(c, 'node');
         }
+
         const type = String(ud.type || '').toLowerCase();
-        const linear = ['line', 'polyline', 'rect', 'rectangle'].includes(type);
-        if (!linear) return;
         const attr = object.geometry.getAttribute && object.geometry.getAttribute('position');
         if (!attr || attr.count < 2) return;
-        const local = new THREE.Vector3();
-        let previous = null;
-        for (let i = 0; i < attr.count; i++) {
-            local.fromBufferAttribute(attr, i);
-            const current = local.clone();
-            if (previous) {
-                addLocal(previous.clone().add(current).multiplyScalar(0.5), 'midpoint');
+
+        // Extruded CAD solids are indexed triangle meshes, not LINE/POLYLINE
+        // entities. Derive their real visible model edges so triangulation
+        // diagonals do not become false OSNAP candidates.
+        if (isSolidEdgeSnap(object)) solidObjectCount++;
+        if (isSolidEdgeSnap(object) && THREE.EdgesGeometry) {
+            const nodeCountBeforeEdges = nodes.length;
+            let edgeGeometry = null;
+            // Avoid a long synchronous stall on unusually dense imported meshes.
+            // Large meshes use a bounded vertex fallback below.
+            const MAX_EDGE_SOURCE_VERTICES = 180000;
+            try {
+                if (attr.count <= MAX_EDGE_SOURCE_VERTICES) {
+                    edgeGeometry = new THREE.EdgesGeometry(object.geometry, 1);
+                }
+                const edgeAttr = edgeGeometry && edgeGeometry.getAttribute('position');
+                if (edgeAttr && edgeAttr.count >= 2) {
+                    const seenEndpoints = new Set();
+                    const seenMidpoints = new Set();
+                    const localA = new THREE.Vector3();
+                    const localB = new THREE.Vector3();
+                    const keyOf = p =>
+                        `${Math.round(p.x * 1e6)},${Math.round(p.y * 1e6)},${Math.round(p.z * 1e6)}`;
+
+                    for (let i = 0; i + 1 < edgeAttr.count; i += 2) {
+                        localA.fromBufferAttribute(edgeAttr, i);
+                        localB.fromBufferAttribute(edgeAttr, i + 1);
+                        const a = localA.clone();
+                        const b = localB.clone();
+                        const ka = keyOf(a), kb = keyOf(b);
+                        if (!seenEndpoints.has(ka)) {
+                            seenEndpoints.add(ka);
+                            addLocal(a, 'endpoint');
+                        }
+                        if (!seenEndpoints.has(kb)) {
+                            seenEndpoints.add(kb);
+                            addLocal(b, 'endpoint');
+                        }
+                        const midpoint = a.clone().add(b).multiplyScalar(0.5);
+                        const km = keyOf(midpoint);
+                        if (!seenMidpoints.has(km)) {
+                            seenMidpoints.add(km);
+                            addLocal(midpoint, 'midpoint');
+                        }
+                    }
+                }
+            } catch (error) {
+                console.warn('SAFAR EDGE OSNAP: Solid edge extraction failed; using mesh vertices.', error);
+                // Fall through to the geometry-vertex fallback below.
+            } finally {
+                if (edgeGeometry) edgeGeometry.dispose();
             }
-            addLocal(current, 'endpoint');
-            previous = current;
+
+            // A successful edge extraction is authoritative for a solid.
+            // If EdgesGeometry is unavailable/empty, fall back to mesh vertices.
+            if (nodes.length > nodeCountBeforeEdges) return;
+        }
+
+        // Existing 2D line/polyline/rectangle behaviour.
+        const linear = ['line', 'polyline', 'rect', 'rectangle'].includes(type);
+        if (linear) {
+            const local = new THREE.Vector3();
+            let previous = null;
+            for (let i = 0; i < attr.count; i++) {
+                local.fromBufferAttribute(attr, i);
+                const current = local.clone();
+                if (previous) {
+                    addLocal(previous.clone().add(current).multiplyScalar(0.5), 'midpoint');
+                }
+                addLocal(current, 'endpoint');
+                previous = current;
+            }
+            return;
+        }
+
+        // Fallback for solid meshes when EdgesGeometry is not available.
+        if (isSolidEdgeSnap(object)) {
+            const local = new THREE.Vector3();
+            const seen = new Set();
+            const maxFallbackVertices = 60000;
+            const stride = Math.max(1, Math.ceil(attr.count / maxFallbackVertices));
+            for (let i = 0; i < attr.count; i += stride) {
+                local.fromBufferAttribute(attr, i);
+                const key = `${Math.round(local.x * 1e6)},${Math.round(local.y * 1e6)},${Math.round(local.z * 1e6)}`;
+                if (seen.has(key)) continue;
+                seen.add(key);
+                addLocal(local, 'endpoint');
+            }
         }
     });
+
     cadMoveNodeCache = nodes;
+    cadMoveNodeSolidCount = solidObjectCount;
+    cadMoveNodeLastBuildMs = performance.now() - startedAt;
     cadMoveNodeBuildCount += 1;
     cadMoveScreenIndex = null;
     cadMoveScreenSignature = '';
@@ -767,6 +888,30 @@ function getDrawPoint() {
         cancelOtrackAcquisition();
         if (shouldApplyPointOrtho()) constrainPointToOrtho(pt, basePoint);
         return pt;
+    }
+
+    // Acquire exact 3D endpoint/midpoint/node snaps for all drawing commands.
+    // The legacy spatial index stores only world X/Y and cannot represent XZ/YZ
+    // views or elevated vertices on extruded solids.
+    if (osnapOn) {
+        const projectedSnap = findMoveNodeSnap();
+        if (projectedSnap) {
+            currentSnap = projectedSnap;
+            showSnapMarker(projectedSnap);
+            const snapped = new THREE.Vector3(
+                projectedSnap.x, projectedSnap.y, projectedSnap.z
+            );
+            if (shouldApplyPointOrtho() && getActiveOsnapWorkPlane() === 'XY') {
+                constrainPointToOrtho(snapped, basePoint);
+            }
+            return snapped;
+        }
+        // Do not fall through to the legacy XY-only snap calculation in XZ/YZ.
+        if (getActiveOsnapWorkPlane() !== 'XY') {
+            hideSnapMarker();
+            cancelOtrackAcquisition();
+            return pt;
+        }
     }
 
     // OTRACK construction guides are intentionally disabled in EXTEND and

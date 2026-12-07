@@ -1,0 +1,112 @@
+--- a/home/static/js/cad/core/cad-dimension-engine.js
++++ b/home/static/js/cad/core/cad-dimension-engine.js
+@@ -464,6 +464,9 @@
+         }
+         entity.userData = {
+             type: 'dimension', dimensionType: meta.type, dimensionData: clone(meta),
++            // Keep the authoring plane at the entity root for fast visibility
++            // filtering; dimensionData remains the authoritative saved record.
++            workPlane: String(meta && meta.workPlane || 'XY').toUpperCase(),
+             dimensionText: text, textOverride: style.textOverride || '', styleName: settings.currentStyle,
+             styleSnapshot: clone(authoredStyle), layer: layer, originalColor: new THREE.Color(dimColor).getHex(),
+             properties: { dimensionColor: style.dimensionColor, extensionColor: style.extensionColor,
+@@ -871,6 +874,37 @@
+         ui.button('Set Current & Apply',true,()=>{saveVisibleToStyle();settings.currentStyle=activeName;save();markProjectDirty();ui.close();refreshAll();if(global.notify)global.notify(`Dimension style ${activeName} is current.`);});
+         renderTabs();renderStyleList();renderFields();
+     }
++    function getActiveDimensionWorkPlane() {
++        try {
++            const plane = global.SafarEdge3D &&
++                typeof global.SafarEdge3D.getWorkPlane === 'function'
++                ? String(global.SafarEdge3D.getWorkPlane() || 'XY').toUpperCase()
++                : 'XY';
++            return ['XY', 'XZ', 'YZ'].includes(plane) ? plane : 'XY';
++        } catch (_) { return 'XY'; }
++    }
++
++    function setActiveWorkPlane(plane) {
++        const next = String(plane || getActiveDimensionWorkPlane()).toUpperCase();
++        if (!['XY', 'XZ', 'YZ'].includes(next)) return false;
++        try {
++            CAD.createContext().getObjects().forEach(object => {
++                if (!object || !object.userData || object.userData.type !== 'dimension') return;
++                const data = object.userData.dimensionData || {};
++                const dimensionPlane = String(
++                    data.workPlane || object.userData.workPlane || 'XY'
++                ).toUpperCase();
++                const layer = getLayer(object.userData.layer || 'DIMENSION');
++                object.userData.workPlane = dimensionPlane;
++                object.visible = layer.visible !== false && layer.frozen !== true && dimensionPlane === next;
++            });
++            return true;
++        } catch (error) {
++            console.warn('SAFAR EDGE: dimension plane visibility update failed.', error);
++            return false;
++        }
++    }
++
+     function applyLayerState(entity) {
+         if (!entity) return;
+         entity.userData = entity.userData || {};
+@@ -1023,6 +1057,8 @@
+         while(fresh.children.length){const c=fresh.children[0];fresh.remove(c);entity.add(c);}
+         if(parent)parent.add(entity);
+         fresh.geometry=null;fresh.material=null;
++        // Re-apply both layer state and active-plane visibility after rebuilding.
++        applyLayerState(entity);
+     }
+     function refreshAll() {
+         const ctx=CAD.createContext();
+@@ -1109,6 +1145,8 @@
+ 
+         currentStyle,
+         getLayer,
++        setActiveWorkPlane,
++        getActiveWorkPlane: getActiveDimensionWorkPlane,
+         saveSettings: save,
+         getCurrentLayer:()=>settings.currentLayer||'0', getUnits:()=>clone(settings.units||defaults.units), applyLayerState, applyLayerStates,
+         formatLinear, formatAngle, createLinear, createAngular, createRadial, createOrdinate, createCenterMark,
+--- a/home/static/js/cad/interaction/cad-3d-modeling.js
++++ b/home/static/js/cad/interaction/cad-3d-modeling.js
+@@ -1574,6 +1574,11 @@
+             else if (view === 'bottom') setCameraPose(new THREE.Vector3(0, 0, -1), yUp);
+             else if (view === 'iso' || view === 'home') setCameraPose(new THREE.Vector3(1, -1, 0.85), zUp);
+         }
++        // Dimensions are visible only in the plane in which they were created.
++        // Keep the entities in the drawing; this changes visibility only.
++        if (CAD.Dimension && typeof CAD.Dimension.setActiveWorkPlane === 'function') {
++            CAD.Dimension.setActiveWorkPlane(activeWorkPlane);
++        }
+         updateViewButtonStates();
+     }
+ 
+@@ -3490,6 +3495,9 @@
+         rebuildSolidEdgesAfterRestore();
+         applySolidDisplay();
+         updateButton();
++        if (CAD.Dimension && typeof CAD.Dimension.setActiveWorkPlane === 'function') {
++            CAD.Dimension.setActiveWorkPlane(activeWorkPlane);
++        }
+     }
+ 
+     if (typeof CAD.registerCommand === 'function' && !CAD.getCommand('EXTRUDE')) {
+--- a/home/templates/cad_workspace.html
++++ b/home/templates/cad_workspace.html
+@@ -887,7 +887,7 @@
+ <script src="{% static 'js/cad/commands/modify/explode.js' %}?v=20261123-5"></script>
+ 
+ <!-- DIMENSION ENGINE & STYLES -->
+-<script src="{% static 'js/cad/core/cad-dimension-engine.js' %}?v=20261207-dimension-plane-2"></script>
++<script src="{% static 'js/cad/core/cad-dimension-engine.js' %}?v=20261207-plane-visibility-1"></script>
+ <script src="{% static 'js/cad/commands/dimension/dimension-tools-common.js' %}?v=20261207-dimension-plane-2"></script>
+ <script src="{% static 'js/cad/commands/dimension/dim-linear.js' %}?v=20261123-5"></script>
+ <script src="{% static 'js/cad/commands/dimension/dim-aligned.js' %}?v=20261123-5"></script>
+@@ -941,7 +941,7 @@
+ <!-- CAD CLOSED-POLYLINE MEASUREMENT TAKEOFF -->
+ <script src="{% static 'js/cad/io/cad-measurement-takeoff.js' %}?v=20261127-measurement-audit-1"></script>
+ <script src="{% static 'js/cad/interaction/cad-split-view.js' %}?v=20261126-split-2"></script>
+-<script src="{% static 'js/cad/interaction/cad-3d-modeling.js' %}?v=20261207-drawing-plane-origin-1"></script>
++<script src="{% static 'js/cad/interaction/cad-3d-modeling.js' %}?v=20261207-plane-visibility-1"></script>
+ 
+ <script>
+ // ============================================

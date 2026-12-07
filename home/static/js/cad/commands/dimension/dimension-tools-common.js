@@ -31,6 +31,21 @@
         // Keep hit order first, then include all entities as a reliable fallback.
         return [...new Set([...hitObjects,...all])];
     }
+    function getActiveDimensionAxes(){
+        try {
+            const frame=global.SafarEdge3D&&typeof global.SafarEdge3D.getDrawingFrame==='function'
+                ? global.SafarEdge3D.getDrawingFrame() : null;
+            if(frame&&frame.origin&&frame.u&&frame.v) return {
+                name:frame.name||'XY', origin:point(frame.origin),
+                u:point(frame.u).normalize(), v:point(frame.v).normalize()
+            };
+        } catch (_) {}
+        return {name:'XY',origin:new THREE.Vector3(),u:new THREE.Vector3(1,0,0),v:new THREE.Vector3(0,1,0)};
+    }
+    function toActiveDimensionPlane(p,axes){
+        const d=point(p).sub(axes.origin);
+        return new THREE.Vector3(d.dot(axes.u),d.dot(axes.v),0);
+    }
     function distancePointSegmentXY(p,a,b){
         const dx=b.x-a.x,dy=b.y-a.y,len2=dx*dx+dy*dy;
         if(len2<1e-16)return Math.hypot(p.x-a.x,p.y-a.y);
@@ -41,6 +56,8 @@
         const tolerance=ctx.getPickTolerance?ctx.getPickTolerance(20):1;
         const allowCurves=options.allowCurves!==false;
         const candidates=pointerCandidates(ctx);
+        const axes=getActiveDimensionAxes();
+        const pickPoint=toActiveDimensionPlane(p,axes);
         let best=null,bestDistance=Infinity,bestHitOrder=Infinity;
         candidates.forEach((object,hitOrder)=>{
             if(!object||!object.geometry||!object.userData||object.userData.layerLocked)return;
@@ -52,15 +69,16 @@
             object.updateMatrixWorld&&object.updateMatrixWorld(true);
             const pts=[];
             for(let i=0;i<attr.count;i++)pts.push(new THREE.Vector3().fromBufferAttribute(attr,i).applyMatrix4(object.matrixWorld));
+            const planePts=pts.map(value=>toActiveDimensionPlane(value,axes));
             for(let i=0;i<pts.length-1;i++){
                 const a=pts[i],b=pts[i+1];
-                const d=distancePointSegmentXY(p,a,b);
+                const d=distancePointSegmentXY(pickPoint,planePts[i],planePts[i+1]);
                 if(d<bestDistance-1e-10||(Math.abs(d-bestDistance)<=1e-10&&hitOrder<bestHitOrder)){
                     bestDistance=d;bestHitOrder=hitOrder;best={a:a.clone(),b:b.clone(),object,segmentIndex:i,distance:d};
                 }
             }
             if((object.userData.closed||object.userData.isClosed)&&pts.length>2){
-                const a=pts[pts.length-1],b=pts[0],d=distancePointSegmentXY(p,a,b);
+                const a=pts[pts.length-1],b=pts[0],d=distancePointSegmentXY(pickPoint,planePts[pts.length-1],planePts[0]);
                 if(d<bestDistance){bestDistance=d;bestHitOrder=hitOrder;best={a:a.clone(),b:b.clone(),object,segmentIndex:pts.length-1,distance:d};}
             }
         });
@@ -71,7 +89,9 @@
         let best=null,bestError=Infinity;
         pointerCandidates(ctx).forEach(object=>{
             const info=circleInfo(object);if(!info||object.userData.layerLocked)return;
-            const radial=Math.hypot(p.x-info.center.x,p.y-info.center.y);
+            const axes=getActiveDimensionAxes();
+            const pick=toActiveDimensionPlane(p,axes), center=toActiveDimensionPlane(info.center,axes);
+            const radial=Math.hypot(pick.x-center.x,pick.y-center.y);
             const error=Math.abs(radial-info.radius);
             if(error<bestError){bestError=error;best=info;}
         });
@@ -82,14 +102,17 @@
         return selected.map(circleInfo).find(Boolean)||null;
     }
     function defaultDimensionLocation(a,b,ctx){
-        const delta=b.clone().sub(a),length=delta.length();
+        const axes=getActiveDimensionAxes();
+        const a2=toActiveDimensionPlane(a,axes),b2=toActiveDimensionPlane(b,axes);
+        const delta=b2.clone().sub(a2),length=delta.length();
         if(length<1e-9)return a.clone();
         const u=delta.clone().normalize();
         let normal=new THREE.Vector3(-u.y,u.x,0);
         if(Math.abs(delta.x)>=Math.abs(delta.y)){if(normal.y<0)normal.negate();}
         else if(normal.x>0)normal.negate();
         const tolerance=ctx.getPickTolerance?ctx.getPickTolerance(32):1;
-        return a.clone().add(b).multiplyScalar(0.5).addScaledVector(normal,Math.max(tolerance*3,length*0.08,1));
+        const local=a2.clone().add(b2).multiplyScalar(0.5).addScaledVector(normal,Math.max(tolerance*3,length*0.08,1));
+        return axes.origin.clone().addScaledVector(axes.u,local.x).addScaledVector(axes.v,local.y);
     }
     function registerLinearTool(toolName,commandName,alias,aligned){
         let pts=[],mode='normal',pickedSegment=null;

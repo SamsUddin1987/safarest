@@ -1,0 +1,347 @@
+--- a/home/static/js/cad/core/cad-dimension-engine.js
++++ b/home/static/js/cad/core/cad-dimension-engine.js
+@@ -174,7 +174,7 @@
+     }
+     // Plane-aware dimension coordinates. All dimension construction is performed
+     // in a local 2D basis, then mapped back to world space for Three.js rendering.
+-    function getDimensionFrame(name) {
++    function getDimensionFrame(name, originOverride) {
+         let active = null;
+         try {
+             const api = global.SafarEdge3D;
+@@ -182,7 +182,12 @@
+         } catch (_) {}
+         const planeName = String(name || (active && active.name) || 'XY').toUpperCase();
+         if (active && active.name === planeName && active.origin && active.u && active.v) {
+-            return { name: planeName, origin: vec(active.origin), u: vec(active.u).normalize(), v: vec(active.v).normalize() };
++            return {
++                name: planeName,
++                origin: originOverride ? vec(originOverride) : vec(active.origin),
++                u: vec(active.u).normalize(),
++                v: vec(active.v).normalize()
++            };
+         }
+         const axes = {
+             XY: [ [1,0,0], [0,1,0], [0,0,1] ],
+@@ -191,7 +196,7 @@
+         }[planeName] || [ [1,0,0], [0,1,0], [0,0,1] ];
+         return {
+             name: planeName,
+-            origin: new THREE.Vector3(),
++            origin: originOverride ? vec(originOverride) : new THREE.Vector3(),
+             u: new THREE.Vector3().fromArray(axes[0]),
+             v: new THREE.Vector3().fromArray(axes[1])
+         };
+@@ -384,7 +389,7 @@
+         // line can be interrupted precisely beneath the text. The gap is
+         // measured along each segment using the rotated text bounding box.
+         const sprite = makeTextSprite(text, vec(textPoint), style, textColor);
+-        const dimensionFrame = getDimensionFrame(meta && meta.workPlane);
++        const dimensionFrame = getDimensionFrame(meta && meta.workPlane, meta && meta.workPlaneOrigin);
+         const planeTextRotation = getDimensionTextRotation(style, meta);
+         // Sprite text faces the camera, so its rotation must be calculated in
+         // camera/screen coordinates, not raw world X/Y.
+@@ -509,7 +514,7 @@
+     }
+     function createLinear(p1, p2, location, aligned, styleOverride) {
+         const worldPoints = { p1: vec(p1), p2: vec(p2), location: vec(location) };
+-        const dimensionFrame = getDimensionFrame(styleOverride && styleOverride.workPlane);
++        const dimensionFrame = getDimensionFrame(styleOverride && styleOverride.workPlane, styleOverride && styleOverride.workPlaneOrigin);
+         p1=toDimensionPlane(worldPoints.p1,dimensionFrame);
+         p2=toDimensionPlane(worldPoints.p2,dimensionFrame);
+         location=toDimensionPlane(worldPoints.location,dimensionFrame);
+@@ -604,7 +609,7 @@
+             textPoint.copy(q2).addScaledVector(u, arrowClearance + fitMargin + estimatedTextWidth * 0.5);
+         }
+         mapDimensionGeometryToWorld(segs,textPoint,arrowFaces,dimensionFrame);
+-        const meta={type:aligned?'aligned':'linear',p1:worldPoints.p1.toArray(),p2:worldPoints.p2.toArray(),location:worldPoints.location.toArray(),aligned:!!aligned,measured:measured,extensionCount:2,textRotation:Math.atan2(u.y,u.x),workPlane:dimensionFrame.name};
++        const meta={type:aligned?'aligned':'linear',p1:worldPoints.p1.toArray(),p2:worldPoints.p2.toArray(),location:worldPoints.location.toArray(),aligned:!!aligned,measured:measured,extensionCount:2,textRotation:Math.atan2(u.y,u.x),workPlane:dimensionFrame.name,workPlaneOrigin:dimensionFrame.origin.toArray()};
+         return makeEntity(
+             segs,
+             text,
+@@ -616,7 +621,7 @@
+     }
+     function createAngular(vertex, ray1, ray2, arcPoint, styleOverride) {
+         const worldPoints = { vertex:vec(vertex), ray1:vec(ray1), ray2:vec(ray2), arcPoint:vec(arcPoint) };
+-        const dimensionFrame = getDimensionFrame(styleOverride && styleOverride.workPlane);
++        const dimensionFrame = getDimensionFrame(styleOverride && styleOverride.workPlane, styleOverride && styleOverride.workPlaneOrigin);
+         vertex=toDimensionPlane(worldPoints.vertex,dimensionFrame);
+         ray1=toDimensionPlane(worldPoints.ray1,dimensionFrame);
+         ray2=toDimensionPlane(worldPoints.ray2,dimensionFrame);
+@@ -650,11 +655,11 @@
+         const textPoint=new THREE.Vector3(vertex.x+Math.cos(a1+sweep/2)*(radius+visualTextHeight(style)*(Number(style.dimensionScale)||1)),vertex.y+Math.sin(a1+sweep/2)*(radius+visualTextHeight(style)*(Number(style.dimensionScale)||1)),vertex.z);
+         mapDimensionGeometryToWorld(segments,textPoint,arrowFaces,dimensionFrame);
+         return makeEntity(segments,style.textOverride || formatAngle(angle,style),textPoint,
+-            {type:'angular',vertex:worldPoints.vertex.toArray(),ray1:worldPoints.ray1.toArray(),ray2:worldPoints.ray2.toArray(),arcPoint:worldPoints.arcPoint.toArray(),radians:angle,textRotation:a1+sweep/2+Math.PI/2,workPlane:dimensionFrame.name},style,arrowFaces);
++            {type:'angular',vertex:worldPoints.vertex.toArray(),ray1:worldPoints.ray1.toArray(),ray2:worldPoints.ray2.toArray(),arcPoint:worldPoints.arcPoint.toArray(),radians:angle,textRotation:a1+sweep/2+Math.PI/2,workPlane:dimensionFrame.name,workPlaneOrigin:dimensionFrame.origin.toArray()},style,arrowFaces);
+     }
+     function createRadial(center, radius, location, diameter, styleOverride) {
+         const worldPoints = { center:vec(center), location:vec(location) };
+-        const dimensionFrame = getDimensionFrame(styleOverride && styleOverride.workPlane);
++        const dimensionFrame = getDimensionFrame(styleOverride && styleOverride.workPlane, styleOverride && styleOverride.workPlaneOrigin);
+         center=toDimensionPlane(worldPoints.center,dimensionFrame);
+         location=toDimensionPlane(worldPoints.location,dimensionFrame);
+         radius=Math.abs(Number(radius));
+@@ -701,11 +706,11 @@
+         }
+         mapDimensionGeometryToWorld(segs,textPoint,arrowFaces,dimensionFrame);
+         return makeEntity(segs,text,textPoint,
+-            {type:diameter?'diameter':'radius',center:worldPoints.center.toArray(),radius:radius,location:worldPoints.location.toArray(),textRotation:Math.atan2(dir.y,dir.x),workPlane:dimensionFrame.name},style,arrowFaces);
++            {type:diameter?'diameter':'radius',center:worldPoints.center.toArray(),radius:radius,location:worldPoints.location.toArray(),textRotation:Math.atan2(dir.y,dir.x),workPlane:dimensionFrame.name,workPlaneOrigin:dimensionFrame.origin.toArray()},style,arrowFaces);
+     }
+     function createOrdinate(point, location, axis, styleOverride) {
+         const worldPoints = { point:vec(point), location:vec(location) };
+-        const dimensionFrame = getDimensionFrame(styleOverride && styleOverride.workPlane);
++        const dimensionFrame = getDimensionFrame(styleOverride && styleOverride.workPlane, styleOverride && styleOverride.workPlaneOrigin);
+         point=toDimensionPlane(worldPoints.point,dimensionFrame);
+         location=toDimensionPlane(worldPoints.location,dimensionFrame);
+         const style=Object.assign(currentStyle(),styleOverride||{});
+@@ -716,7 +721,7 @@
+         const text=style.textOverride || `${axis}=${formatLinear(val,style)}`;
+         const textPoint=end.clone().add(new THREE.Vector3(0,visualTextHeight(style)*(Number(style.dimensionScale)||1),0));
+         mapDimensionGeometryToWorld(segs,textPoint,null,dimensionFrame);
+-        return makeEntity(segs,text,textPoint,{type:'ordinate',point:worldPoints.point.toArray(),location:worldPoints.location.toArray(),axis:axis,textRotation:Math.atan2(end.y-elbow.y,end.x-elbow.x),workPlane:dimensionFrame.name},style);
++        return makeEntity(segs,text,textPoint,{type:'ordinate',point:worldPoints.point.toArray(),location:worldPoints.location.toArray(),axis:axis,textRotation:Math.atan2(end.y-elbow.y,end.x-elbow.x),workPlane:dimensionFrame.name,workPlaneOrigin:dimensionFrame.origin.toArray()},style);
+     }
+     function createCenterMark(center, radius) {
+         const worldCenter=vec(center);
+@@ -729,7 +734,7 @@
+             [new THREE.Vector3(center.x,center.y-size,center.z),new THREE.Vector3(center.x,center.y+size,center.z)]
+         ];
+         mapDimensionGeometryToWorld(segs,center,null,dimensionFrame);
+-        const entity=makeEntity(segs,'',center,{type:'center',center:worldCenter.toArray(),radius:radius,workPlane:dimensionFrame.name});
++        const entity=makeEntity(segs,'',center,{type:'center',center:worldCenter.toArray(),radius:radius,workPlane:dimensionFrame.name,workPlaneOrigin:dimensionFrame.origin.toArray()});
+         const child=entity.children[0]; if(child){entity.remove(child);child.material.map.dispose();child.material.dispose();}
+         entity.userData.dimensionText='';
+         return entity;
+@@ -1001,7 +1006,9 @@
+         const data=entity.userData.dimensionData||{};
+         const style=Object.assign({},useCurrent?currentStyle():(settings.styles[entity.userData.styleName]||entity.userData.styleSnapshot||currentStyle()));
+         style.textOverride = entity.userData.textOverride || '';
+-        style.workPlane = (entity.userData.dimensionData && entity.userData.dimensionData.workPlane) || 'XY';
++        style.workPlane = (data && data.workPlane) || 'XY';
++        style.workPlaneOrigin = (data && Array.isArray(data.workPlaneOrigin))
++            ? data.workPlaneOrigin.slice() : undefined;
+         let fresh=null;
+         if(data.type==='linear'||data.type==='aligned')fresh=createLinear(vec(data.p1),vec(data.p2),vec(data.location),data.type==='aligned',style);
+         else if(data.type==='angular')fresh=createAngular(vec(data.vertex),vec(data.ray1),vec(data.ray2),vec(data.arcPoint),style);
+--- a/home/static/js/cad/interaction/cad-snapping.js
++++ b/home/static/js/cad/interaction/cad-snapping.js
+@@ -71,6 +71,8 @@
+ let cadSnapInvalidationReason = 'initial';
+ let cadMoveNodeCache = null;
+ let cadMoveNodeBuildCount = 0;
++let cadMoveNodeLastBuildMs = 0;
++let cadMoveNodeSolidCount = 0;
+ let cadMoveScreenIndex = null;
+ let cadMoveScreenSignature = '';
+ let cadSnapItemByObject = new Map();
+@@ -319,6 +321,8 @@
+         moveNodeCount: cadMoveNodeCache ? cadMoveNodeCache.length : 0,
+         moveNodeEndpointCount: cadMoveNodeCache ? cadMoveNodeCache.filter(node => node.type === 'endpoint').length : 0,
+         moveNodeMidpointCount: cadMoveNodeCache ? cadMoveNodeCache.filter(node => node.type === 'midpoint').length : 0,
++        moveNodeSolidCount: cadMoveNodeSolidCount,
++        moveNodeLastBuildMs: Number(cadMoveNodeLastBuildMs.toFixed(3)),
+         moveNodeBuildCount: cadMoveNodeBuildCount,
+         incrementalUpdateCount: cadSnapIncrementalUpdateCount,
+         incrementalRemoveCount: cadSnapIncrementalRemoveCount,
+@@ -590,27 +594,54 @@
+ function constrainPointToOrtho(point, origin) {
+     if (!orthoOn || !point || !origin) return point;
+ 
++    const frame = window.SafarEdge3D &&
++        typeof window.SafarEdge3D.getDrawingFrame === 'function'
++        ? window.SafarEdge3D.getDrawingFrame() : null;
++    if (frame && frame.origin && frame.u && frame.v) {
++        const delta = point.clone().sub(origin);
++        const dx = delta.dot(frame.u);
++        const dy = delta.dot(frame.v);
++        const constrained = origin.clone();
++        if (Math.abs(dx) >= Math.abs(dy)) {
++            constrained.addScaledVector(frame.u, dx);
++        } else {
++            constrained.addScaledVector(frame.v, dy);
++        }
++        point.copy(constrained);
++        return point;
++    }
++
+     const dx = point.x - origin.x;
+     const dy = point.y - origin.y;
+-
+-    if (Math.abs(dx) >= Math.abs(dy)) {
+-        point.y = origin.y;
+-    } else {
+-        point.x = origin.x;
+-    }
++    if (Math.abs(dx) >= Math.abs(dy)) point.y = origin.y;
++    else point.x = origin.x;
+     return point;
+ }
+ 
+ function shouldApplyPointOrtho() {
+     return orthoOn && isDrawing && basePoint &&
+         ['line', 'polyline', 'move', 'copy'].includes(currentTool);
++}
++
++function getActiveOsnapWorkPlane() {
++    try {
++        const name = window.SafarEdge3D &&
++            typeof window.SafarEdge3D.getWorkPlane === 'function'
++            ? String(window.SafarEdge3D.getWorkPlane() || 'XY').toUpperCase()
++            : 'XY';
++        return ['XY', 'XZ', 'YZ'].includes(name) ? name : 'XY';
++    } catch (_) {
++        return 'XY';
++    }
+ }
+ 
+ // MOVE/COPY node candidates are cached in world space, then projected into a
+ // screen-space grid only when the camera/viewport changes. Cursor movement
+ // therefore examines nearby screen cells instead of all 10k+ CAD entities.
+ function buildMoveNodeCache() {
++    const startedAt = performance.now();
+     const nodes = [];
++    let solidObjectCount = 0;
+     const isSolidEdgeSnap = object => {
+         const type = String(object?.userData?.type || '').toLowerCase();
+         return type === 'solid' || type === 'extrusion' ||
+@@ -647,12 +678,18 @@
+         // Extruded CAD solids are indexed triangle meshes, not LINE/POLYLINE
+         // entities. Derive their real visible model edges so triangulation
+         // diagonals do not become false OSNAP candidates.
++        if (isSolidEdgeSnap(object)) solidObjectCount++;
+         if (isSolidEdgeSnap(object) && THREE.EdgesGeometry) {
+             const nodeCountBeforeEdges = nodes.length;
+             let edgeGeometry = null;
++            // Avoid a long synchronous stall on unusually dense imported meshes.
++            // Large meshes use a bounded vertex fallback below.
++            const MAX_EDGE_SOURCE_VERTICES = 180000;
+             try {
+-                edgeGeometry = new THREE.EdgesGeometry(object.geometry, 1);
+-                const edgeAttr = edgeGeometry.getAttribute('position');
++                if (attr.count <= MAX_EDGE_SOURCE_VERTICES) {
++                    edgeGeometry = new THREE.EdgesGeometry(object.geometry, 1);
++                }
++                const edgeAttr = edgeGeometry && edgeGeometry.getAttribute('position');
+                 if (edgeAttr && edgeAttr.count >= 2) {
+                     const seenEndpoints = new Set();
+                     const seenMidpoints = new Set();
+@@ -716,7 +753,9 @@
+         if (isSolidEdgeSnap(object)) {
+             const local = new THREE.Vector3();
+             const seen = new Set();
+-            for (let i = 0; i < attr.count; i++) {
++            const maxFallbackVertices = 60000;
++            const stride = Math.max(1, Math.ceil(attr.count / maxFallbackVertices));
++            for (let i = 0; i < attr.count; i += stride) {
+                 local.fromBufferAttribute(attr, i);
+                 const key = `${Math.round(local.x * 1e6)},${Math.round(local.y * 1e6)},${Math.round(local.z * 1e6)}`;
+                 if (seen.has(key)) continue;
+@@ -727,6 +766,8 @@
+     });
+ 
+     cadMoveNodeCache = nodes;
++    cadMoveNodeSolidCount = solidObjectCount;
++    cadMoveNodeLastBuildMs = performance.now() - startedAt;
+     cadMoveNodeBuildCount += 1;
+     cadMoveScreenIndex = null;
+     cadMoveScreenSignature = '';
+@@ -849,6 +890,30 @@
+         return pt;
+     }
+ 
++    // Acquire exact 3D endpoint/midpoint/node snaps for all drawing commands.
++    // The legacy spatial index stores only world X/Y and cannot represent XZ/YZ
++    // views or elevated vertices on extruded solids.
++    if (osnapOn) {
++        const projectedSnap = findMoveNodeSnap();
++        if (projectedSnap) {
++            currentSnap = projectedSnap;
++            showSnapMarker(projectedSnap);
++            const snapped = new THREE.Vector3(
++                projectedSnap.x, projectedSnap.y, projectedSnap.z
++            );
++            if (shouldApplyPointOrtho() && getActiveOsnapWorkPlane() === 'XY') {
++                constrainPointToOrtho(snapped, basePoint);
++            }
++            return snapped;
++        }
++        // Do not fall through to the legacy XY-only snap calculation in XZ/YZ.
++        if (getActiveOsnapWorkPlane() !== 'XY') {
++            hideSnapMarker();
++            cancelOtrackAcquisition();
++            return pt;
++        }
++    }
++
+     // OTRACK construction guides are intentionally disabled in EXTEND and
+     // TRIM. These commands use boundary geometry rather than tracking guides.
+     const suppressOtrackGuides = currentTool === 'extend' || currentTool === 'trim';
+--- a/home/static/js/cad/interaction/cad-3d-modeling.js
++++ b/home/static/js/cad/interaction/cad-3d-modeling.js
+@@ -1644,21 +1644,16 @@
+     function getDrawingFrame() {
+         const definitions = {
+             XY: {
+-                origin: new THREE.Vector3(0, 0, 0),
+                 u: new THREE.Vector3(1, 0, 0),
+                 v: new THREE.Vector3(0, 1, 0),
+                 normal: new THREE.Vector3(0, 0, 1)
+             },
+-
+             XZ: {
+-                origin: new THREE.Vector3(0, 0, 0),
+                 u: new THREE.Vector3(1, 0, 0),
+                 v: new THREE.Vector3(0, 0, 1),
+                 normal: new THREE.Vector3(0, -1, 0)
+             },
+-
+             YZ: {
+-                origin: new THREE.Vector3(0, 0, 0),
+                 u: new THREE.Vector3(0, 1, 0),
+                 v: new THREE.Vector3(0, 0, 1),
+                 normal: new THREE.Vector3(1, 0, 0)
+@@ -1667,7 +1662,10 @@
+ 
+         const frame = definitions[activeWorkPlane] || definitions.XY;
+ 
+-        const origin = frame.origin.clone();
++        // The working plane must pass through the current view target.
++        // A fixed world-origin plane makes Front/Back/Left/Right cursors
++        // intersect behind or in front of the model when it is offset.
++        const origin = target.clone();
+         const u = frame.u.clone();
+         const v = frame.v.clone();
+         const normal = frame.normal.clone();
+--- a/home/templates/cad_workspace.html
++++ b/home/templates/cad_workspace.html
+@@ -887,8 +887,8 @@
+ <script src="{% static 'js/cad/commands/modify/explode.js' %}?v=20261123-5"></script>
+ 
+ <!-- DIMENSION ENGINE & STYLES -->
+-<script src="{% static 'js/cad/core/cad-dimension-engine.js' %}?v=20261125-measure-1"></script>
+-<script src="{% static 'js/cad/commands/dimension/dimension-tools-common.js' %}?v=20261204-osnap-incremental-1"></script>
++<script src="{% static 'js/cad/core/cad-dimension-engine.js' %}?v=20261207-dimension-plane-2"></script>
++<script src="{% static 'js/cad/commands/dimension/dimension-tools-common.js' %}?v=20261207-dimension-plane-2"></script>
+ <script src="{% static 'js/cad/commands/dimension/dim-linear.js' %}?v=20261123-5"></script>
+ <script src="{% static 'js/cad/commands/dimension/dim-aligned.js' %}?v=20261123-5"></script>
+ <script src="{% static 'js/cad/commands/dimension/dim-angular.js' %}?v=20261204-osnap-incremental-1"></script>
+@@ -905,7 +905,7 @@
+ <!-- INTERACTION -->
+ <script src="{% static 'js/cad/interaction/cad-input.js' %}?v=20261205-cursor-autocomplete-3"></script>
+ <script src="{% static 'js/cad/interaction/cad-interaction.js' %}?v=20261204-properties-restore-1"></script>
+-<script src="{% static 'js/cad/interaction/cad-snapping.js' %}?v=20261204-selection-spatial-grid-1"></script>
++<script src="{% static 'js/cad/interaction/cad-snapping.js' %}?v=20261207-3d-osnap-1"></script>
+ 
+ <script src="{% static 'js/cad/interaction/cad-object-properties.js' %}?v=20261204-colour-picker-fix-1"></script>
+ 
+@@ -941,7 +941,7 @@
+ <!-- CAD CLOSED-POLYLINE MEASUREMENT TAKEOFF -->
+ <script src="{% static 'js/cad/io/cad-measurement-takeoff.js' %}?v=20261127-measurement-audit-1"></script>
+ <script src="{% static 'js/cad/interaction/cad-split-view.js' %}?v=20261126-split-2"></script>
+-<script src="{% static 'js/cad/interaction/cad-3d-modeling.js' %}?v=20261204-sidepanel-integrated-2"></script>
++<script src="{% static 'js/cad/interaction/cad-3d-modeling.js' %}?v=20261207-drawing-plane-origin-1"></script>
+ 
+ <script>
+ // ============================================

@@ -1472,6 +1472,11 @@
         // Keep this public refresh hook aligned with the actual side-panel
         // implementation. It is called during project open and AutoSave restore.
         refreshDimensionPanel();
+        // SEIE 0.4.0: refresh the PDF recognition review panel on selection changes.
+        if (global.SAFARESTPdfReviewPanel &&
+            typeof global.SAFARESTPdfReviewPanel.refresh === 'function') {
+            global.SAFARESTPdfReviewPanel.refresh();
+        }
     };
     function setViewVisible(visible) {
         const cube = createViewCube();
@@ -1639,21 +1644,16 @@
     function getDrawingFrame() {
         const definitions = {
             XY: {
-                origin: new THREE.Vector3(0, 0, 0),
                 u: new THREE.Vector3(1, 0, 0),
                 v: new THREE.Vector3(0, 1, 0),
                 normal: new THREE.Vector3(0, 0, 1)
             },
-
             XZ: {
-                origin: new THREE.Vector3(0, 0, 0),
                 u: new THREE.Vector3(1, 0, 0),
                 v: new THREE.Vector3(0, 0, 1),
                 normal: new THREE.Vector3(0, -1, 0)
             },
-
             YZ: {
-                origin: new THREE.Vector3(0, 0, 0),
                 u: new THREE.Vector3(0, 1, 0),
                 v: new THREE.Vector3(0, 0, 1),
                 normal: new THREE.Vector3(1, 0, 0)
@@ -1662,7 +1662,10 @@
 
         const frame = definitions[activeWorkPlane] || definitions.XY;
 
-        const origin = frame.origin.clone();
+        // The working plane must pass through the current view target.
+        // A fixed world-origin plane makes Front/Back/Left/Right cursors
+        // intersect behind or in front of the model when it is offset.
+        const origin = target.clone();
         const u = frame.u.clone();
         const v = frame.v.clone();
         const normal = frame.normal.clone();

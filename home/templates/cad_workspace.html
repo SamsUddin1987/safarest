@@ -887,8 +887,8 @@
 <script src="{% static 'js/cad/commands/modify/explode.js' %}?v=20261123-5"></script>
 
 <!-- DIMENSION ENGINE & STYLES -->
-<script src="{% static 'js/cad/core/cad-dimension-engine.js' %}?v=20261125-measure-1"></script>
-<script src="{% static 'js/cad/commands/dimension/dimension-tools-common.js' %}?v=20261204-osnap-incremental-1"></script>
+<script src="{% static 'js/cad/core/cad-dimension-engine.js' %}?v=20261207-dimension-plane-2"></script>
+<script src="{% static 'js/cad/commands/dimension/dimension-tools-common.js' %}?v=20261207-dimension-plane-2"></script>
 <script src="{% static 'js/cad/commands/dimension/dim-linear.js' %}?v=20261123-5"></script>
 <script src="{% static 'js/cad/commands/dimension/dim-aligned.js' %}?v=20261123-5"></script>
 <script src="{% static 'js/cad/commands/dimension/dim-angular.js' %}?v=20261204-osnap-incremental-1"></script>
@@ -905,7 +905,7 @@
 <!-- INTERACTION -->
 <script src="{% static 'js/cad/interaction/cad-input.js' %}?v=20261205-cursor-autocomplete-3"></script>
 <script src="{% static 'js/cad/interaction/cad-interaction.js' %}?v=20261204-properties-restore-1"></script>
-<script src="{% static 'js/cad/interaction/cad-snapping.js' %}?v=20261204-selection-spatial-grid-1"></script>
+<script src="{% static 'js/cad/interaction/cad-snapping.js' %}?v=20261207-3d-osnap-1"></script>
 
 <script src="{% static 'js/cad/interaction/cad-object-properties.js' %}?v=20261204-colour-picker-fix-1"></script>
 
@@ -941,7 +941,7 @@
 <!-- CAD CLOSED-POLYLINE MEASUREMENT TAKEOFF -->
 <script src="{% static 'js/cad/io/cad-measurement-takeoff.js' %}?v=20261127-measurement-audit-1"></script>
 <script src="{% static 'js/cad/interaction/cad-split-view.js' %}?v=20261126-split-2"></script>
-<script src="{% static 'js/cad/interaction/cad-3d-modeling.js' %}?v=20261204-sidepanel-integrated-2"></script>
+<script src="{% static 'js/cad/interaction/cad-3d-modeling.js' %}?v=20261207-drawing-plane-origin-1"></script>
 
 <script>
 // ============================================
@@ -1217,5 +1217,6 @@ function switchAppTab(tab) {
 <script src="{% static 'js/intelligence/seie-client.js' %}?v=0.1.0"></script>
 <script src="{% static 'js/intelligence/seie-cad-bridge.js' %}?v=0.2.0"></script>
 <script src="{% static 'js/intelligence/seie-pdf-review.js' %}?v=0.3.0"></script>
+<script src="{% static 'js/intelligence/seie-pdf-review-panel.js' %}?v=0.4.0"></script>
 
 {% endblock %}
