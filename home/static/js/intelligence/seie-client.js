@@ -36,5 +36,5 @@
     return result;
   }
 
-  global.SAFARESTIntelligence = Object.freeze({ version: "0.2.0", recordEvent, health });
+  global.SAFARESTIntelligence = Object.freeze({ version: "0.3.0", recordEvent, health });
 })(window);

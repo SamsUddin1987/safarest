@@ -23,7 +23,7 @@ def intelligence_health(request):
     return JsonResponse({
         "ok": True,
         "engine": "SAFAREST Intelligence Engine",
-        "foundation_version": "0.2.0",
+        "foundation_version": "0.3.0",
         "mode": "feedback_collection_only",
         "model_training_enabled": False,
         "events_total": LearningEvent.objects.count(),
