@@ -1521,28 +1521,49 @@
         return box;
     }
 
+    function workPlaneForStandardView(view) {
+        const mapping = {
+            top: 'XY', bottom: 'XY',
+            front: 'XZ', back: 'XZ',
+            left: 'YZ', right: 'YZ',
+            iso: 'ISO', home: 'ISO'
+        };
+        return mapping[String(view || '').toLowerCase()] || null;
+    }
+
+    function inferStandardViewFromCamera() {
+        const cam = camera();
+        if (!cam) return null;
+        const direction = new THREE.Vector3();
+        cam.getWorldDirection(direction).normalize();
+        const ax = Math.abs(direction.x), ay = Math.abs(direction.y), az = Math.abs(direction.z);
+        const dominant = Math.max(ax, ay, az);
+        if (dominant < 0.88) return 'iso';
+        if (az === dominant) return direction.z < 0 ? 'top' : 'bottom';
+        if (ay === dominant) return direction.y > 0 ? 'front' : 'back';
+        return direction.x > 0 ? 'left' : 'right';
+    }
+
+    function syncStandardViewFromCamera() {
+        const inferred = inferStandardViewFromCamera();
+        if (!inferred) return activeStandardView;
+        activeStandardView = inferred;
+        activeWorkPlane = workPlaneForStandardView(inferred) || 'XY';
+        orbitEnabled = inferred === 'iso' || inferred === 'home';
+        updateViewButtonStates();
+        if (CAD.Dimension && typeof CAD.Dimension.setActiveWorkPlane === 'function') {
+            CAD.Dimension.setActiveWorkPlane(activeWorkPlane);
+        }
+        return activeStandardView;
+    }
+
     function setStandardView(view) {
+        view = String(view || 'top').toLowerCase();
         const zUp = new THREE.Vector3(0, 0, 1);
         const yUp = new THREE.Vector3(0, 1, 0);
         activeStandardView = view;
-        const workPlaneByView = {
-            top: 'XY',
-            bottom: 'XY',
-            front: 'XZ',
-            back: 'XZ',
-            left: 'YZ',
-            right: 'YZ',
-            iso: 'XY',
-            home: 'XY'
-        };
-
-        if (workPlaneByView[view]) {
-            activeWorkPlane = workPlaneByView[view];
-        }
-
-        if (workPlaneByView[view]) {
-            activeWorkPlane = workPlaneByView[view];
-        }
+        const nextWorkPlane = workPlaneForStandardView(view);
+        if (nextWorkPlane) activeWorkPlane = nextWorkPlane;
 
         const workPlaneSelect = global.document.getElementById(
             'safar-work-plane-select'
@@ -1574,7 +1595,20 @@
             else if (view === 'bottom') setCameraPose(new THREE.Vector3(0, 0, -1), yUp);
             else if (view === 'iso' || view === 'home') setCameraPose(new THREE.Vector3(1, -1, 0.85), zUp);
         }
+        // Dimensions are visible only in the plane in which they were created.
+        // Keep the entities in the drawing; this changes visibility only.
+        if (CAD.Dimension && typeof CAD.Dimension.setActiveWorkPlane === 'function') {
+            CAD.Dimension.setActiveWorkPlane(activeWorkPlane);
+        }
         updateViewButtonStates();
+        // Persist the chosen view after the camera and plane state have settled.
+        try {
+            if (global.document && typeof global.CustomEvent === 'function') {
+                global.document.dispatchEvent(new global.CustomEvent('safar:standard-view-changed', {
+                    detail: { view: activeStandardView, workPlane: activeWorkPlane }
+                }));
+            }
+        } catch (_) {}
     }
 
     function fitModel(extraBounds) {
@@ -1638,7 +1672,7 @@
     }
 
     // Return the active drafting plane and its screen-aligned local axes.
-    // Top/ISO use the world XY plane; Front/Back use XZ; Left/Right use YZ.
+    // ISO uses the XY drafting basis but has its own ISO dimension identity; Front/Back use XZ; Left/Right use YZ.
     // The plane passes through the current view target so cursor rays always
     // intersect it instead of becoming parallel to the old fixed XY plane.
     function getDrawingFrame() {
@@ -3007,6 +3041,8 @@
             solidDisplayStateVersion: SOLID_DISPLAY_STATE_VERSION,
             solidFillEnabled: solidFillEnabled,
             benchmarkRL: benchmarkRL,
+            activeStandardView: activeStandardView,
+            activeWorkPlane: activeWorkPlane,
             target: target.toArray(),
             saved2DView: saved2DView ? {
                 position: saved2DView.position.toArray(),
@@ -3036,6 +3072,20 @@
         persistSolidFillPreference();
         if (Number.isFinite(Number(state.benchmarkRL))) benchmarkRL = Number(state.benchmarkRL);
         if (Array.isArray(state.target) && state.target.length === 3) target.fromArray(state.target);
+        const savedView = String(state.activeStandardView || '').toLowerCase();
+        const validViews = ['top', 'bottom', 'front', 'back', 'left', 'right', 'iso', 'home', 'fit'];
+        if (validViews.includes(savedView)) {
+            activeStandardView = savedView;
+            activeWorkPlane = workPlaneForStandardView(savedView) || String(state.activeWorkPlane || 'XY').toUpperCase();
+        } else {
+            // Older projects did not store the selected view. Infer it from the
+            // restored camera so the highlighted navigation button matches the model.
+            syncStandardViewFromCamera();
+        }
+        updateViewButtonStates();
+        if (CAD.Dimension && typeof CAD.Dimension.setActiveWorkPlane === 'function') {
+            CAD.Dimension.setActiveWorkPlane(activeWorkPlane);
+        }
         const saved = state.saved2DView;
         if (saved && Array.isArray(saved.position) && Array.isArray(saved.quaternion) && Array.isArray(saved.up)) {
             saved2DView = {
@@ -3490,6 +3540,9 @@
         rebuildSolidEdgesAfterRestore();
         applySolidDisplay();
         updateButton();
+        if (CAD.Dimension && typeof CAD.Dimension.setActiveWorkPlane === 'function') {
+            CAD.Dimension.setActiveWorkPlane(activeWorkPlane);
+        }
     }
 
     if (typeof CAD.registerCommand === 'function' && !CAD.getCommand('EXTRUDE')) {
@@ -3505,6 +3558,7 @@
         restoreMode,
         getNavigationState,
         restoreNavigationState,
+        syncStandardViewFromCamera,
         initialize,
         fitModel,
         setStandardView,

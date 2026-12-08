@@ -464,6 +464,9 @@
         }
         entity.userData = {
             type: 'dimension', dimensionType: meta.type, dimensionData: clone(meta),
+            // Keep the authoring plane at the entity root for fast visibility
+            // filtering; dimensionData remains the authoritative saved record.
+            workPlane: String(meta && meta.workPlane || 'XY').toUpperCase(),
             dimensionText: text, textOverride: style.textOverride || '', styleName: settings.currentStyle,
             styleSnapshot: clone(authoredStyle), layer: layer, originalColor: new THREE.Color(dimColor).getHex(),
             properties: { dimensionColor: style.dimensionColor, extensionColor: style.extensionColor,
@@ -871,6 +874,37 @@
         ui.button('Set Current & Apply',true,()=>{saveVisibleToStyle();settings.currentStyle=activeName;save();markProjectDirty();ui.close();refreshAll();if(global.notify)global.notify(`Dimension style ${activeName} is current.`);});
         renderTabs();renderStyleList();renderFields();
     }
+    function getActiveDimensionWorkPlane() {
+        try {
+            const plane = global.SafarEdge3D &&
+                typeof global.SafarEdge3D.getWorkPlane === 'function'
+                ? String(global.SafarEdge3D.getWorkPlane() || 'XY').toUpperCase()
+                : 'XY';
+            return ['XY', 'XZ', 'YZ', 'ISO'].includes(plane) ? plane : 'XY';
+        } catch (_) { return 'XY'; }
+    }
+
+    function setActiveWorkPlane(plane) {
+        const next = String(plane || getActiveDimensionWorkPlane()).toUpperCase();
+        if (!['XY', 'XZ', 'YZ', 'ISO'].includes(next)) return false;
+        try {
+            CAD.createContext().getObjects().forEach(object => {
+                if (!object || !object.userData || object.userData.type !== 'dimension') return;
+                const data = object.userData.dimensionData || {};
+                const dimensionPlane = String(
+                    data.workPlane || object.userData.workPlane || 'XY'
+                ).toUpperCase();
+                const layer = getLayer(object.userData.layer || 'DIMENSION');
+                object.userData.workPlane = dimensionPlane;
+                object.visible = layer.visible !== false && layer.frozen !== true && dimensionPlane === next;
+            });
+            return true;
+        } catch (error) {
+            console.warn('SAFAR EDGE: dimension plane visibility update failed.', error);
+            return false;
+        }
+    }
+
     function applyLayerState(entity) {
         if (!entity) return;
         entity.userData = entity.userData || {};
@@ -882,7 +916,17 @@
         entity.userData.effectiveLineweight = entity.userData.propertyOverrides && entity.userData.propertyOverrides.lineweight != null ? entity.userData.propertyOverrides.lineweight : layer.lineweight;
         entity.userData.effectiveLinetype = entity.userData.propertyOverrides && entity.userData.propertyOverrides.linetype || layer.linetype || 'Continuous';
         entity.userData.layerLinetype = layer.linetype || 'Continuous';
-        entity.visible = layer.visible !== false && layer.frozen !== true;
+        const layerIsVisible = layer.visible !== false && layer.frozen !== true;
+        if (entity.userData.type === 'dimension') {
+            const dimensionData = entity.userData.dimensionData || {};
+            const dimensionPlane = String(
+                dimensionData.workPlane || entity.userData.workPlane || 'XY'
+            ).toUpperCase();
+            entity.userData.workPlane = dimensionPlane;
+            entity.visible = layerIsVisible && dimensionPlane === getActiveDimensionWorkPlane();
+        } else {
+            entity.visible = layerIsVisible;
+        }
 
         // Ordinary CAD entities default to ByLayer. Imported entities can
         // explicitly opt out with colorMode:'Explicit' to preserve DXF colour.
@@ -1023,6 +1067,8 @@
         while(fresh.children.length){const c=fresh.children[0];fresh.remove(c);entity.add(c);}
         if(parent)parent.add(entity);
         fresh.geometry=null;fresh.material=null;
+        // Re-apply both layer state and active-plane visibility after rebuilding.
+        applyLayerState(entity);
     }
     function refreshAll() {
         const ctx=CAD.createContext();
@@ -1109,6 +1155,8 @@
 
         currentStyle,
         getLayer,
+        setActiveWorkPlane,
+        getActiveWorkPlane: getActiveDimensionWorkPlane,
         saveSettings: save,
         getCurrentLayer:()=>settings.currentLayer||'0', getUnits:()=>clone(settings.units||defaults.units), applyLayerState, applyLayerStates,
         formatLinear, formatAngle, createLinear, createAngular, createRadial, createOrdinate, createCenterMark,

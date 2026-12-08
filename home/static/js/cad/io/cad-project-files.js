@@ -448,6 +448,10 @@
                 camera.updateProjectionMatrix();
                 camera.updateMatrixWorld(true);
             }
+            if (global.SafarEdge3D && typeof global.SafarEdge3D.syncStandardViewFromCamera === 'function' &&
+                !(data.navigation3D && data.navigation3D.activeStandardView)) {
+                global.SafarEdge3D.syncStandardViewFromCamera();
+            }
             return true;
         } catch (error) {
             console.warn('SAFAR EDGE: viewport state could not be restored:', error);
@@ -458,21 +462,28 @@
     function bindViewportPersistence() {
         const bind = function () {
             const canvas = document.querySelector('#cad-canvas-container canvas');
-            if (!canvas || canvas.dataset.safarViewportPersistenceBound === '1') return;
-            canvas.dataset.safarViewportPersistenceBound = '1';
             const saveAfterInteraction = function () {
                 // Wait until the navigation handler has completed its camera update.
                 global.requestAnimationFrame(() => persistViewportState());
             };
-            ['pointerup', 'mouseup', 'wheel', 'touchend'].forEach(type => {
-                canvas.addEventListener(type, saveAfterInteraction, { capture: true, passive: true });
-            });
-            // View-cube / standard-view controls can update the camera outside
-            // the canvas event path. Capture their completed click too.
-            const navigation = document.getElementById('safar-3d-navigation');
+            if (canvas && canvas.dataset.safarViewportPersistenceBound !== '1') {
+                canvas.dataset.safarViewportPersistenceBound = '1';
+                ['pointerup', 'mouseup', 'wheel', 'touchend'].forEach(type => {
+                    canvas.addEventListener(type, saveAfterInteraction, { capture: true, passive: true });
+                });
+            }
+            // The standard-view buttons are created inside this actual side-panel
+            // navigation element, not #safar-3d-navigation. The custom event also
+            // covers late-created controls and guarantees persistence after the
+            // camera has changed.
+            const navigation = document.getElementById('safar-cad-side-panel-navigation');
             if (navigation && navigation.dataset.safarViewportPersistenceBound !== '1') {
                 navigation.dataset.safarViewportPersistenceBound = '1';
                 navigation.addEventListener('click', saveAfterInteraction, true);
+            }
+            if (!document.documentElement.dataset.safarStandardViewPersistenceBound) {
+                document.documentElement.dataset.safarStandardViewPersistenceBound = '1';
+                document.addEventListener('safar:standard-view-changed', saveAfterInteraction, true);
             }
         };
         bind();
@@ -854,6 +865,10 @@
             // Restore the complete camera last. Mode/lighting/control setup must
             // never overwrite saved pan, zoom, orientation or ISO quaternion.
             restoreCamera(data.drawing.camera);
+            if (global.SafarEdge3D && typeof global.SafarEdge3D.syncStandardViewFromCamera === 'function' &&
+                !(data.drawing.navigation3D && data.drawing.navigation3D.activeStandardView)) {
+                global.SafarEdge3D.syncStandardViewFromCamera();
+            }
 
             context.resetHistory();
             context.setToolName('select');

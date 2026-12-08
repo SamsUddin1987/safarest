@@ -1,0 +1,151 @@
+--- a/home/static/js/cad/core/cad-dimension-engine.js
++++ b/home/static/js/cad/core/cad-dimension-engine.js
+@@ -880,13 +880,13 @@
+                 typeof global.SafarEdge3D.getWorkPlane === 'function'
+                 ? String(global.SafarEdge3D.getWorkPlane() || 'XY').toUpperCase()
+                 : 'XY';
+-            return ['XY', 'XZ', 'YZ'].includes(plane) ? plane : 'XY';
++            return ['XY', 'XZ', 'YZ', 'ISO'].includes(plane) ? plane : 'XY';
+         } catch (_) { return 'XY'; }
+     }
+ 
+     function setActiveWorkPlane(plane) {
+         const next = String(plane || getActiveDimensionWorkPlane()).toUpperCase();
+-        if (!['XY', 'XZ', 'YZ'].includes(next)) return false;
++        if (!['XY', 'XZ', 'YZ', 'ISO'].includes(next)) return false;
+         try {
+             CAD.createContext().getObjects().forEach(object => {
+                 if (!object || !object.userData || object.userData.type !== 'dimension') return;
+@@ -916,7 +916,18 @@
+         entity.userData.effectiveLineweight = entity.userData.propertyOverrides && entity.userData.propertyOverrides.lineweight != null ? entity.userData.propertyOverrides.lineweight : layer.lineweight;
+         entity.userData.effectiveLinetype = entity.userData.propertyOverrides && entity.userData.propertyOverrides.linetype || layer.linetype || 'Continuous';
+         entity.userData.layerLinetype = layer.linetype || 'Continuous';
+-        entity.visible = layer.visible !== false && layer.frozen !== true;
++        if (entity.userData.type === 'dimension') {
++            const data = entity.userData.dimensionData || {};
++            const dimensionPlane = String(
++                data.workPlane || entity.userData.workPlane || 'XY'
++            ).toUpperCase();
++            entity.userData.workPlane = dimensionPlane;
++            entity.visible = layer.visible !== false &&
++                layer.frozen !== true &&
++                dimensionPlane === getActiveDimensionWorkPlane();
++        } else {
++            entity.visible = layer.visible !== false && layer.frozen !== true;
++        }
+ 
+         // Ordinary CAD entities default to ByLayer. Imported entities can
+         // explicitly opt out with colorMode:'Explicit' to preserve DXF colour.
+--- a/home/static/js/cad/interaction/cad-3d-modeling.js
++++ b/home/static/js/cad/interaction/cad-3d-modeling.js
+@@ -702,7 +702,8 @@
+         [
+             ['XY', 'XY — Horizontal'],
+             ['XZ', 'XZ — Front / Elevation'],
+-            ['YZ', 'YZ — Side']
++            ['YZ', 'YZ — Side'],
++            ['ISO', 'ISO — Isometric']
+         ].forEach(([value, text]) => {
+             const option = global.document.createElement('option');
+             option.value = value;
+@@ -724,7 +725,8 @@
+             const views = {
+                 XY: 'top',
+                 XZ: 'front',
+-                YZ: 'left'
++                YZ: 'left',
++                ISO: 'iso'
+             };
+ 
+             const view = views[select.value];
+@@ -1532,8 +1534,8 @@
+             back: 'XZ',
+             left: 'YZ',
+             right: 'YZ',
+-            iso: 'XY',
+-            home: 'XY'
++            iso: 'ISO',
++            home: 'ISO'
+         };
+ 
+         if (workPlaneByView[view]) {
+@@ -3474,6 +3476,42 @@
+         );
+     }
+ 
++    function syncViewStateFromCamera() {
++        const cam = camera();
++        if (!cam || !cam.position || !target) return false;
++        const direction = cam.position.clone().sub(target);
++        if (direction.lengthSq() < 1e-8) return false;
++        direction.normalize();
++        const ax = Math.abs(direction.x);
++        const ay = Math.abs(direction.y);
++        const az = Math.abs(direction.z);
++        let detected = 'top';
++        if (ax > 0.25 && ay > 0.25 && az > 0.25) {
++            detected = 'iso';
++        } else if (az >= ax && az >= ay) {
++            detected = direction.z >= 0 ? 'top' : 'bottom';
++        } else if (ay >= ax) {
++            detected = direction.y < 0 ? 'front' : 'back';
++        } else {
++            detected = direction.x < 0 ? 'left' : 'right';
++        }
++        activeStandardView = detected;
++        activeWorkPlane = ({
++            top: 'XY', bottom: 'XY',
++            front: 'XZ', back: 'XZ',
++            left: 'YZ', right: 'YZ',
++            iso: 'ISO'
++        })[detected] || 'XY';
++        orbitEnabled = detected === 'iso';
++        const planeSelect = global.document.getElementById('safar-work-plane-select');
++        if (planeSelect) planeSelect.value = activeWorkPlane;
++        if (CAD.Dimension && typeof CAD.Dimension.setActiveWorkPlane === 'function') {
++            CAD.Dimension.setActiveWorkPlane(activeWorkPlane);
++        }
++        updateViewButtonStates();
++        return true;
++    }
++
+     function initialize() {
+         bindNavigation();
+         if (!global.document.documentElement.dataset.safarExtrudePreviewEscapeBound) {
+@@ -3495,9 +3533,15 @@
+         rebuildSolidEdgesAfterRestore();
+         applySolidDisplay();
+         updateButton();
+-        if (CAD.Dimension && typeof CAD.Dimension.setActiveWorkPlane === 'function') {
++        // The project/session restore can leave the camera in an ISO pose.
++        // Match the selected navigation button and dimension plane to that pose.
++        if (!syncViewStateFromCamera() &&
++            CAD.Dimension && typeof CAD.Dimension.setActiveWorkPlane === 'function') {
+             CAD.Dimension.setActiveWorkPlane(activeWorkPlane);
+         }
++        global.setTimeout(() => {
++            syncViewStateFromCamera();
++        }, 250);
+     }
+ 
+     if (typeof CAD.registerCommand === 'function' && !CAD.getCommand('EXTRUDE')) {
+--- a/home/templates/cad_workspace.html
++++ b/home/templates/cad_workspace.html
+@@ -887,7 +887,7 @@
+ <script src="{% static 'js/cad/commands/modify/explode.js' %}?v=20261123-5"></script>
+ 
+ <!-- DIMENSION ENGINE & STYLES -->
+-<script src="{% static 'js/cad/core/cad-dimension-engine.js' %}?v=20261207-plane-visibility-1"></script>
++<script src="{% static 'js/cad/core/cad-dimension-engine.js' %}?v=20261208-iso-plane-visibility-3"></script>
+ <script src="{% static 'js/cad/commands/dimension/dimension-tools-common.js' %}?v=20261207-dimension-plane-2"></script>
+ <script src="{% static 'js/cad/commands/dimension/dim-linear.js' %}?v=20261123-5"></script>
+ <script src="{% static 'js/cad/commands/dimension/dim-aligned.js' %}?v=20261123-5"></script>
+@@ -941,7 +941,7 @@
+ <!-- CAD CLOSED-POLYLINE MEASUREMENT TAKEOFF -->
+ <script src="{% static 'js/cad/io/cad-measurement-takeoff.js' %}?v=20261127-measurement-audit-1"></script>
+ <script src="{% static 'js/cad/interaction/cad-split-view.js' %}?v=20261126-split-2"></script>
+-<script src="{% static 'js/cad/interaction/cad-3d-modeling.js' %}?v=20261207-plane-visibility-1"></script>
++<script src="{% static 'js/cad/interaction/cad-3d-modeling.js' %}?v=20261208-iso-view-sync-3"></script>
+ 
+ <script>
+ // ============================================
