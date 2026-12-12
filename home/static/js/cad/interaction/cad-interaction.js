@@ -551,6 +551,47 @@ function onCanvasClick(event) {
 
     }
 
+    // CUTOUT face-pick mode: use a real mesh raycast to obtain the exact
+    // clicked point and face normal before standard selection logic runs.
+    const pendingCutout = window.CAD && typeof window.CAD.createContext === 'function'
+        ? window.CAD.createContext().getPendingCommand()
+        : null;
+    if (pendingCutout && typeof pendingCutout.onPick === 'function') {
+        raycaster.setFromCamera(mouse, camera);
+        const hits = raycaster.intersectObjects(drawnObjects, true);
+        const hit = hits.find(item => resolveTopLevelCadEntity(item.object));
+        if (!hit) {
+            setCommandPrompt('CUTOUT — Click directly on the selected solid face.');
+            return;
+        }
+        const hitEntity = resolveTopLevelCadEntity(hit.object);
+        if (pendingCutout.targetObject && hitEntity !== pendingCutout.targetObject) {
+            setCommandPrompt('CUTOUT — Click the selected target solid, not another object.');
+            return;
+        }
+        if (!hit.face || !hit.face.normal) {
+            setCommandPrompt('CUTOUT — Could not read the picked face normal. Try another point.');
+            return;
+        }
+        const normalMatrix = new THREE.Matrix3().getNormalMatrix(hit.object.matrixWorld);
+        const worldNormal = hit.face.normal.clone().applyMatrix3(normalMatrix).normalize();
+        // Preserve an active OSNAP point, projected onto the exact picked face plane.
+        let cutoutPoint = hit.point.clone();
+        if (currentSnap && pt && pt.isVector3) {
+            const delta = pt.clone().sub(hit.point);
+            const projected = pt.clone().addScaledVector(worldNormal, -delta.dot(worldNormal));
+            if (projected.distanceTo(hit.point) <= Math.max(25, hit.point.distanceTo(projected) * 1.5)) cutoutPoint.copy(projected);
+        }
+        Promise.resolve(pendingCutout.onPick({
+            object: hitEntity, point: cutoutPoint, normal: worldNormal,
+            faceIndex: hit.faceIndex, snap: currentSnap || null
+        })).catch(error => {
+            console.error('SAFAR EDGE CUTOUT face-pick failed:', error);
+            setCommandPrompt('CUTOUT — ' + (error && error.message ? error.message : error));
+        });
+        return;
+    }
+
     // CAD selection semantics:
     // - Plain click on an unselected entity ADDS it to the current selection.
     // - Plain click on an already-selected entity leaves the group unchanged.

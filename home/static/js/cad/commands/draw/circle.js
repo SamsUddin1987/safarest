@@ -102,21 +102,42 @@
                 toolStep: 1
             });
 
-            context.setPrompt(
-                'CIRCLE — Specify radius:'
-            );
-
+            context.setPrompt('CIRCLE — Specify radius by clicking, or type a radius value:');
+            context.setPendingCommand({
+                name: 'CIRCLE radius',
+                onText(raw) {
+                    const radius = Number(String(raw || '').trim());
+                    if (!Number.isFinite(radius) || radius <= 0) {
+                        context.setPrompt('CIRCLE — Radius must be a positive number. Enter radius or click a point:');
+                        return true;
+                    }
+                    const current = context.getState();
+                    if (!current.basePoint) return true;
+                    commit(current.basePoint, radius, context);
+                    context.setPendingCommand(null);
+                    context.updateState({ basePoint: null, currentPoints: [], isDrawing: false, toolStep: 0 });
+                    context.setTool('circle');
+                    context.setPrompt('CIRCLE — Specify center point:');
+                    return true;
+                },
+                onEnter() {
+                    context.setPendingCommand(null);
+                    context.setPrompt('CIRCLE — Click a radius point or enter a numeric radius.');
+                }
+            });
             return;
         }
 
-        // Radius
-        const radius =
-            state.basePoint.distanceTo(point);
-
-        commit(state.basePoint, radius, context);
-
-        // Keep CIRCLE command active
-        context.setTool('circle');
+        // A second click remains the fast cursor-based radius method.
+        // The command-line pending prompt also accepts an exact numeric radius.
+        const radius = state.basePoint.distanceTo(point);
+        if (Number.isFinite(radius) && radius > 0) {
+            context.setPendingCommand(null);
+            commit(state.basePoint, radius, context);
+            context.updateState({ basePoint: null, currentPoints: [], isDrawing: false, toolStep: 0 });
+            context.setTool('circle');
+            context.setPrompt('CIRCLE — Specify center point:');
+        }
     }
 
     function onPreview(point, context) {
@@ -136,8 +157,11 @@
 
         const material =
             new THREE.LineBasicMaterial({
-                color: 0x00ffff,
-                linewidth: 1.5
+                color: 0xff00ff,
+                linewidth: 2.5,
+                depthTest: false,
+                depthWrite: false,
+                toneMapped: false
             });
 
         const preview = new THREE.Line(geometry, material);
@@ -156,6 +180,7 @@
         if (state.isDrawing) {
             context.setTool('circle');
         } else {
+            context.setPendingCommand(null);
             context.finishCurrentTool();
         }
     }

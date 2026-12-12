@@ -84,7 +84,13 @@
         disposePreview(context);
         const pts = rectanglePoints(p1, p2);
         const geometry = new THREE.BufferGeometry().setFromPoints(pts);
-        const material = new THREE.LineBasicMaterial({ color: 0x00ffff, linewidth: 1.5 });
+        const material = new THREE.LineBasicMaterial({
+            color: 0xff00ff,
+            linewidth: 2.5,
+            depthTest: false,
+            depthWrite: false,
+            toneMapped: false
+        });
         const preview = new THREE.Line(geometry, material);
         context.setPreview(preview);
         const frame = axes();

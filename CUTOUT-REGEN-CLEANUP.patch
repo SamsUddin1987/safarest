@@ -1,0 +1,243 @@
+diff --git a/home/static/js/cad/engines/occt-engine/occt-geometry-engine.js b/home/static/js/cad/engines/occt-engine/occt-geometry-engine.js
+index 9037b84..d3acbe4 100644
+--- a/home/static/js/cad/engines/occt-engine/occt-geometry-engine.js
++++ b/home/static/js/cad/engines/occt-engine/occt-geometry-engine.js
+@@ -1185,11 +1185,229 @@
+         return { valid: errors.length === 0, errors };
+     }
+ 
++    // Rebuild an ordered CUTOUT feature stack from the preserved source mesh.
++    // This never edits the displayed target in place: callers receive a fully
++    // rebuilt replacement mesh only after every applied feature succeeds.
++    function createCutoutSourceMesh(target, snapshot) {
++        if (!snapshot || snapshot.schemaVersion !== 1 || snapshot.coordinateSpace !== "WORLD") {
++            throw new Error("CUTOUT regeneration requires a schema-v1 world-space source snapshot.");
++        }
++        const values = snapshot.position;
++        if (!Array.isArray(values) || values.length < 12 || values.length % 3 !== 0) {
++            throw new Error("CUTOUT source snapshot has invalid vertex data.");
++        }
++        const positions = new Float32Array(values.length);
++        for (let i = 0; i < values.length; i++) {
++            const value = Number(values[i]);
++            if (!Number.isFinite(value)) throw new Error("CUTOUT source snapshot contains a non-finite vertex.");
++            positions[i] = value;
++        }
++        const geometry = new THREE.BufferGeometry();
++        geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
++        if (Array.isArray(snapshot.index) && snapshot.index.length) {
++            if (snapshot.index.length % 3 !== 0 || snapshot.index.some(v => !Number.isInteger(Number(v)) || Number(v) < 0 || Number(v) >= positions.length / 3)) {
++                geometry.dispose();
++                throw new Error("CUTOUT source snapshot has an invalid triangle index.");
++            }
++            geometry.setIndex(snapshot.index.map(Number));
++        }
++        if (!geometry.index && positions.length / 3 % 3 !== 0) {
++            geometry.dispose();
++            throw new Error("CUTOUT source snapshot has no index and its vertices are not complete triangles.");
++        }
++        geometry.computeVertexNormals();
++        geometry.computeBoundingBox();
++        geometry.computeBoundingSphere();
++
++        const material = target && target.material && !Array.isArray(target.material)
++            ? target.material.clone()
++            : new THREE.MeshStandardMaterial({ color: 0x8aa7bd, metalness: 0.18, roughness: 0.52 });
++        const source = new THREE.Mesh(geometry, material);
++        source.uuid = snapshot.sourceSolidId || target.uuid;
++        source.name = snapshot.sourceName || target.name || "CUTOUT Source Solid";
++        source.userData = cloneFeatureValue(snapshot.sourceUserData || {});
++        source.position.set(0, 0, 0);
++        source.rotation.set(0, 0, 0);
++        source.scale.set(1, 1, 1);
++        source.updateMatrix();
++        source.updateMatrixWorld(true);
++        if (!manager.getDefinition(source)) {
++            geometry.dispose();
++            material.dispose();
++            throw new Error("CUTOUT source snapshot is missing its SAFAR EDGE geometry definition (safarGeometry).");
++        }
++        return source;
++    }
++
++    function makeCutoutReplayProfile(feature) {
++        const profileData = cloneFeatureValue(feature.profileData || {});
++        const profileType = String(feature.profileType || "").toUpperCase();
++        if (profileType === "CIRCLE") profileData.type = "CIRCLE";
++        else if (profileType === "RECTANGLE" || profileType === "RECT") profileData.type = "RECTANGLE";
++        else if (profileType === "ARC") profileData.type = "ARC";
++        else if (profileType === "POLYLINE" || profileType === "PLINE") profileData.type = "POLYLINE";
++        else throw new Error("CUTOUT regeneration does not support profile type " + profileType + ".");
++        if (profileType === "POLYLINE" || profileType === "PLINE") {
++            if (profileData.closed !== true && profileData.isClosed !== true) {
++                throw new Error("Stored PLINE feature " + feature.id + " is not closed.");
++            }
++        }
++        return {
++            uuid: feature.profileId || feature.id,
++            userData: profileData,
++            updateMatrixWorld: function () {},
++            geometry: null
++        };
++    }
++
++    // Release a temporary replay mesh and its cached OCCT shape. These meshes
++    // are private to regeneration and are never the currently displayed target.
++    async function disposeCutoutReplayMesh(mesh, kernel) {
++        if (!mesh || !mesh.isObject3D) return;
++        const shape = shapeHandles.get(mesh);
++        if (shape !== undefined) {
++            releaseIfSupported(kernel, shape);
++            shapeHandles.delete(mesh);
++        }
++        if (mesh.geometry && typeof mesh.geometry.dispose === "function") {
++            mesh.geometry.dispose();
++        }
++        if (Array.isArray(mesh.material)) {
++            mesh.material.forEach(material => material && typeof material.dispose === "function" && material.dispose());
++        } else if (mesh.material && typeof mesh.material.dispose === "function") {
++            mesh.material.dispose();
++        }
++    }
++
++    async function rebuildCutoutFeatures(target, featureDefinitions, edit) {
++        if (!target || !target.isObject3D || !target.userData) {
++            throw new TypeError("CUTOUT regeneration requires the current CUTOUT solid.");
++        }
++        const snapshot = target.userData.cutoutSourceSnapshot;
++        if (!snapshot) throw new Error("This solid has no original CUTOUT source snapshot; safe regeneration is unavailable.");
++        if (!Array.isArray(featureDefinitions) || !featureDefinitions.length) {
++            throw new Error("This solid has no stored CUTOUT feature definitions to regenerate.");
++        }
++
++        let features = featureDefinitions.map(cloneFeatureValue);
++        if (edit && edit.featureId) {
++            const index = features.findIndex(item => item && item.id === edit.featureId);
++            if (index < 0) throw new Error("The requested CUTOUT feature was not found.");
++            features[index] = updateCutoutFeatureDefinition(features[index], edit.changes || {});
++        }
++        features = features.filter(feature => feature && feature.status === "APPLIED");
++        if (!features.length) throw new Error("No APPLIED CUTOUT features are available to rebuild.");
++        features.sort((a, b) => String(a.createdAt || "").localeCompare(String(b.createdAt || "")) ||
++            String(a.id || "").localeCompare(String(b.id || "")));
++
++        const kernel = await getKernel();
++        let rebuilt = createCutoutSourceMesh(target, snapshot);
++        const sourceMesh = rebuilt;
++        const appliedFeatures = [];
++        try {
++            for (const feature of features) {
++                const validation = validateCutoutFeatureDefinition(feature);
++                if (!validation.valid) throw new Error("Invalid CUTOUT feature " + feature.id + ": " + validation.errors.join(" "));
++                const profile = makeCutoutReplayProfile(feature);
++                const parameters = feature.parameters || {};
++                const depthMode = String(parameters.depthMode || feature.depthMode || "DEPTH").toUpperCase();
++                const mode = depthMode === "THROUGH" || depthMode === "THROUGH_ALL" ? "THROUGH_ALL" : "DEPTH";
++                const workPlane = feature.workPlane || {};
++                const normal = Array.isArray(workPlane.normal) ? workPlane.normal : null;
++                if (!normal || normal.length < 3 || !normal.slice(0, 3).every(v => Number.isFinite(Number(v)))) {
++                    throw new Error("CUTOUT feature " + feature.id + " has no valid stored work-plane normal.");
++                }
++                const options = {
++                    mode,
++                    depth: mode === "DEPTH" ? Number(parameters.depth != null ? parameters.depth : feature.depth) : undefined,
++                    slotWidth: Number(parameters.slotWidth != null ? parameters.slotWidth : feature.slotWidth),
++                    arcCutoutMode: String(parameters.arcCutoutMode || feature.profileData.arcCutoutMode || "SLOT").toUpperCase(),
++                    faceNormal: { x: Number(normal[0]), y: Number(normal[1]), z: Number(normal[2]) }
++                };
++                const result = await cutoutFromProfile(rebuilt, profile, options);
++                if (!result || result.ok !== true || !result.mesh) {
++                    throw new Error("OCCT did not return a valid result while replaying feature " + feature.id + ".");
++                }
++                const next = result.mesh;
++                next.position.set(0, 0, 0);
++                next.rotation.set(0, 0, 0);
++                next.scale.set(1, 1, 1);
++                next.updateMatrix();
++                next.updateMatrixWorld(true);
++                const changes = {
++                    status: "APPLIED",
++                    depthMode: result.mode,
++                    depth: result.depth,
++                    parameters: Object.assign({}, feature.parameters || {}, {
++                        depthMode: result.mode,
++                        depth: result.depth,
++                        slotWidth: options.slotWidth || null,
++                        arcCutoutMode: options.arcCutoutMode
++                    }),
++                    result: {
++                        volume: result.volume,
++                        solidCount: result.solidCount,
++                        profileType: result.profileType,
++                        exactAnalyticProfile: result.exactAnalyticProfile === true
++                    },
++                    resultVolume: result.volume,
++                    solidCount: result.solidCount,
++                    lastError: null
++                };
++                appliedFeatures.push(updateCutoutFeatureDefinition(feature, changes));
++                const previous = rebuilt;
++                rebuilt = next;
++                // Only dispose a superseded private replay mesh after its Boolean
++                // successor has been created successfully.
++                await disposeCutoutReplayMesh(previous, kernel);
++            }
++
++            const finalMesh = rebuilt;
++            finalMesh.uuid = target.uuid;
++            finalMesh.name = target.name || "CUTOUT Solid";
++            finalMesh.userData = Object.assign({}, finalMesh.userData || {}, target.userData || {}, {
++                type: "solid",
++                closed: true,
++                is3D: true,
++                geometryEngine: "occt-wasm",
++                booleanOperation: "cutout",
++                cutoutSourceSnapshot: snapshot,
++                cutoutFeatures: featureDefinitions.map(original => {
++                    const updated = appliedFeatures.find(item => item.id === original.id);
++                    return updated || cloneFeatureValue(original);
++                })
++            });
++            return {
++                ok: true,
++                mesh: finalMesh,
++                features: finalMesh.userData.cutoutFeatures,
++                appliedCount: appliedFeatures.length,
++                volume: finalMesh.userData.occtVolume,
++                solidCount: finalMesh.userData.occtSolidCount
++            };
++        } catch (error) {
++            // Release the latest private replay mesh on failure. The displayed
++            // target is not one of these meshes and is never disposed here.
++            if (rebuilt && rebuilt !== target) {
++                try { await disposeCutoutReplayMesh(rebuilt, kernel); } catch (_) { /* preserve replay error */ }
++            }
++            // If failure occurred before the first Boolean succeeded, rebuilt is
++            // the source mesh; otherwise it has already been disposed as a prior
++            // intermediate and this guard prevents double disposal.
++            if (sourceMesh && sourceMesh !== rebuilt && sourceMesh.geometry) {
++                // It is normally disposed immediately after the first successful
++                // Boolean. No further action is required here.
++            }
++            throw error;
++        }
++    }
++
+     const cutoutFeatureManager = Object.freeze({
+         schemaVersion: 1,
+         create: createCutoutFeatureDefinition,
+         update: updateCutoutFeatureDefinition,
+         validate: validateCutoutFeatureDefinition,
++        rebuild: rebuildCutoutFeatures,
+         apply: async function (target, profile, definition, options) {
+             const validation = validateCutoutFeatureDefinition(definition);
+             if (!validation.valid) throw new Error("Invalid CUTOUT feature: " + validation.errors.join(" "));
+@@ -1221,7 +1439,7 @@
+ 
+     const engine = Object.freeze({
+         name: "occt-wasm",
+-        version: "1.5.0-cutout-arc-slot-chord-pline-1",
++        version: "1.5.0-cutout-editable-rebuild-1",
+         ready: async function () {
+             await getKernel();
+             return global.SafarEdgeOCCTStatus;

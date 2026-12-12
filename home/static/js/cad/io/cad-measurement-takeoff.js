@@ -403,14 +403,95 @@
         return Math.min(12, fraction.length);
     }
 
+    const ROUNDING_MODE_KEY = 'safaredge.cad.measurements.roundingMode';
+    const NUMBER_FORMAT_KEY = 'safaredge.cad.measurements.numberFormat';
+    const NUMBER_DECIMALS_KEY = 'safaredge.cad.measurements.numberDecimals';
+    const CURRENCY_SYMBOL_KEY = 'safaredge.cad.measurements.currencySymbol';
+
+    function readSetting(key, fallback) {
+        try {
+            const value = global.localStorage.getItem(key);
+            return value === null || value === '' ? fallback : value;
+        } catch (_) { return fallback; }
+    }
+
+    function getRoundingMode() {
+        const mode = String(readSetting(ROUNDING_MODE_KEY, 'NONE')).toUpperCase();
+        return ['NONE', 'ROUND', 'ROUNDUP', 'ROUNDDOWN', 'MROUND', 'CEILING', 'FLOOR'].includes(mode)
+            ? mode : 'NONE';
+    }
+
+    function setRoundingMode(mode) {
+        const normalized = String(mode || 'NONE').toUpperCase();
+        if (!['NONE', 'ROUND', 'ROUNDUP', 'ROUNDDOWN', 'MROUND', 'CEILING', 'FLOOR'].includes(normalized)) return false;
+        try { global.localStorage.setItem(ROUNDING_MODE_KEY, normalized); } catch (_) {}
+        return true;
+    }
+
+    // The increment is the rounding unit: 1 = whole units, 0.1 = one decimal,
+    // 0.01 = two decimals, 0.001 = three decimals, etc.
     function mround(value, multiple) {
-        if (!Number.isFinite(value) || !Number.isFinite(multiple) || multiple <= 0) {
-            return value;
+        const number = Number(value);
+        const step = Number(multiple);
+        if (!Number.isFinite(number) || !Number.isFinite(step) || step <= 0) return value;
+        const mode = getRoundingMode();
+        if (mode === 'NONE') return number;
+        const scaled = number / step;
+        const epsilon = Number.EPSILON * Math.max(1, Math.abs(scaled)) * 4;
+        let units;
+        switch (mode) {
+            case 'ROUND':
+            case 'MROUND': units = Math.round(scaled); break;
+            case 'ROUNDUP': units = scaled < 0 ? Math.floor(scaled - epsilon) : Math.ceil(scaled - epsilon); break;
+            case 'ROUNDDOWN': units = scaled < 0 ? Math.ceil(scaled + epsilon) : Math.floor(scaled + epsilon); break;
+            case 'CEILING': units = Math.ceil(scaled - epsilon); break;
+            case 'FLOOR': units = Math.floor(scaled + epsilon); break;
+            default: return number;
         }
-        const units = Math.round(Math.abs(value) / multiple + Number.EPSILON * 4);
-        const decimals = decimalPlacesForMultiple(multiple);
-        const rounded = units * multiple;
-        return Number((Math.sign(value) * rounded).toFixed(decimals));
+        const result = units * step;
+        return Number(result.toPrecision(14));
+    }
+
+    function getNumberFormatSettings() {
+        const format = String(readSetting(NUMBER_FORMAT_KEY, 'General'));
+        const allowed = ['General', 'Number', 'Accounting', 'Currency', 'Scientific'];
+        const decimalsRaw = Number(readSetting(NUMBER_DECIMALS_KEY, '2'));
+        const decimals = Number.isInteger(decimalsRaw) ? Math.max(0, Math.min(8, decimalsRaw)) : 2;
+        const symbol = String(readSetting(CURRENCY_SYMBOL_KEY, '₹'));
+        return {
+            format: allowed.includes(format) ? format : 'General',
+            decimals,
+            symbol: ['₹', '$', '€', '£', '¥'].includes(symbol) ? symbol : '₹'
+        };
+    }
+
+    function getNumberFormatCode(settings) {
+        const decimals = Math.max(0, Math.min(8, Number(settings.decimals) || 0));
+        const places = decimals ? '.' + '0'.repeat(decimals) : '';
+        const grouped = '#,##0' + places;
+        switch (settings.format) {
+            case 'Number': return grouped;
+            case 'Accounting': return '_("' + settings.symbol + '"* #,##0' + places + '_);_("' + settings.symbol + '"* (#,##0' + places + ');_("' + settings.symbol + '"* "-"??_);_(@_)';
+            case 'Currency': return '"' + settings.symbol + '"#,##0' + places + ';("' + settings.symbol + '"#,##0' + places + ');-';
+            case 'Scientific': return '0' + (decimals ? '.' + '0'.repeat(decimals) : '') + 'E+00';
+            case 'General':
+            default: return 'General';
+        }
+    }
+
+    function applyMeasurementNumberFormat(sheetRow, order) {
+        if (!global.luckysheet || typeof global.luckysheet.setCellFormat !== 'function') return;
+        const settings = getNumberFormatSettings();
+        const formatCode = getNumberFormatCode(settings);
+        const cellFormat = { fa: formatCode, t: 'n' };
+        try {
+            // Numeric takeoff columns: Nos, Nos (Factor), Length, Width, Height, Quantity.
+            [2, 3, 4, 5, 6, 7].forEach(col => {
+                global.luckysheet.setCellFormat(sheetRow, col, 'ct', cellFormat, { order: order });
+            });
+        } catch (error) {
+            console.warn('SAFAR EDGE could not apply measurement number format.', error);
+        }
     }
 
     function conversionDescription(currentUnit, outputUnit) {
@@ -431,6 +512,226 @@
         };
     }
 
+    // Decompose a simple orthogonal profile into non-overlapping rectangles.
+    // The polygon is first rotated into its own dominant edge frame, so an
+    // L/U profile remains measurable even when it was drawn at an angle.
+    // Diagonal/curved/non-orthogonal outlines deliberately return null rather
+    // than being approximated by their bounding box.
+    function decomposeOrthogonalProfile(boundary) {
+        if (!Array.isArray(boundary) || boundary.length < 4) return null;
+        const raw = boundary.map(point => ({
+            x: Number(point && point.x),
+            y: Number(point && point.y)
+        }));
+        if (raw.some(point => !Number.isFinite(point.x) || !Number.isFinite(point.y))) return null;
+
+        const points = [];
+        raw.forEach(point => {
+            const previous = points[points.length - 1];
+            if (!previous || Math.hypot(point.x - previous.x, point.y - previous.y) > 1e-8) {
+                points.push(point);
+            }
+        });
+        if (points.length > 2 && Math.hypot(
+            points[0].x - points[points.length - 1].x,
+            points[0].y - points[points.length - 1].y
+        ) <= 1e-8) points.pop();
+        if (points.length < 4) return null;
+
+        // Establish an in-plane axis from the first non-zero boundary edge.
+        let axis = null;
+        for (let i = 0; i < points.length; i++) {
+            const a = points[i], b = points[(i + 1) % points.length];
+            const dx = b.x - a.x, dy = b.y - a.y;
+            const length = Math.hypot(dx, dy);
+            if (length > 1e-8) { axis = { x: dx / length, y: dy / length }; break; }
+        }
+        if (!axis) return null;
+        const perpendicular = { x: -axis.y, y: axis.x };
+        const origin = points[0];
+        let local = points.map(point => {
+            const dx = point.x - origin.x, dy = point.y - origin.y;
+            return {
+                x: dx * axis.x + dy * axis.y,
+                y: dx * perpendicular.x + dy * perpendicular.y
+            };
+        });
+
+        const span = Math.max(
+            Math.max(...local.map(point => point.x)) - Math.min(...local.map(point => point.x)),
+            Math.max(...local.map(point => point.y)) - Math.min(...local.map(point => point.y)),
+            1
+        );
+        const tolerance = span * 1e-7 + 1e-8;
+
+        // Remove collinear intermediate points, including sampled straight
+        // edges from the stored Shape boundary.
+        let changed = true;
+        while (changed && local.length > 4) {
+            changed = false;
+            for (let i = 0; i < local.length; i++) {
+                const a = local[(i + local.length - 1) % local.length];
+                const b = local[i];
+                const c = local[(i + 1) % local.length];
+                const cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+                if (Math.abs(cross) <= tolerance * span) {
+                    local.splice(i, 1);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if (local.length < 4) return null;
+
+        // Require every edge to be parallel to one of the two profile axes.
+        for (let i = 0; i < local.length; i++) {
+            const a = local[i], b = local[(i + 1) % local.length];
+            const dx = Math.abs(b.x - a.x), dy = Math.abs(b.y - a.y);
+            if (!((dx <= tolerance && dy > tolerance) || (dy <= tolerance && dx > tolerance))) {
+                return null;
+            }
+        }
+
+        const polygonArea = Math.abs(local.reduce((sum, point, index) => {
+            const next = local[(index + 1) % local.length];
+            return sum + point.x * next.y - next.x * point.y;
+        }, 0)) / 2;
+        if (!(polygonArea > tolerance * tolerance)) return null;
+
+        const yValues = local.map(point => point.y).sort((a, b) => a - b);
+        const levels = [];
+        yValues.forEach(value => {
+            if (!levels.length || Math.abs(value - levels[levels.length - 1]) > tolerance) levels.push(value);
+        });
+        if (levels.length < 2) return null;
+
+        const active = new Map();
+        const rectangles = [];
+        for (let band = 0; band < levels.length - 1; band++) {
+            const y0 = levels[band], y1 = levels[band + 1];
+            if (y1 - y0 <= tolerance) continue;
+            const middle = (y0 + y1) / 2;
+            const intersections = [];
+            for (let i = 0; i < local.length; i++) {
+                const a = local[i], b = local[(i + 1) % local.length];
+                // Orthogonal validation above means only vertical edges cross
+                // the interior of a horizontal scan band.
+                if (Math.abs(a.x - b.x) <= tolerance &&
+                    middle > Math.min(a.y, b.y) - tolerance &&
+                    middle < Math.max(a.y, b.y) + tolerance) intersections.push(a.x);
+            }
+            intersections.sort((a, b) => a - b);
+            if (!intersections.length || intersections.length % 2 !== 0) return null;
+            const current = new Map();
+            for (let i = 0; i < intersections.length; i += 2) {
+                const x0 = intersections[i], x1 = intersections[i + 1];
+                if (x1 - x0 <= tolerance) continue;
+                const key = `${Math.round(x0 / tolerance)}:${Math.round(x1 / tolerance)}`;
+                const previous = active.get(key);
+                current.set(key, previous && Math.abs(previous.y1 - y0) <= tolerance
+                    ? { x0: previous.x0, x1: previous.x1, y0: previous.y0, y1 }
+                    : { x0, x1, y0, y1 });
+            }
+            active.forEach((rectangle, key) => {
+                if (!current.has(key)) rectangles.push(rectangle);
+            });
+            active.clear();
+            current.forEach((rectangle, key) => active.set(key, rectangle));
+        }
+        active.forEach(rectangle => rectangles.push(rectangle));
+
+        const rectangleArea = rectangles.reduce((sum, rectangle) =>
+            sum + (rectangle.x1 - rectangle.x0) * (rectangle.y1 - rectangle.y0), 0);
+        if (!rectangles.length || Math.abs(rectangleArea - polygonArea) > Math.max(polygonArea * 1e-6, tolerance * span * 4)) {
+            return null;
+        }
+
+        // Stable order: largest area first, then lower-left position.
+        rectangles.sort((a, b) => {
+            const areaDifference = ((b.x1 - b.x0) * (b.y1 - b.y0)) -
+                ((a.x1 - a.x0) * (a.y1 - a.y0));
+            return Math.abs(areaDifference) > tolerance * tolerance
+                ? areaDifference
+                : (a.y0 - b.y0) || (a.x0 - b.x0);
+        });
+        return rectangles.map(rectangle => ({
+            length: Math.max(rectangle.x1 - rectangle.x0, rectangle.y1 - rectangle.y0),
+            width: Math.min(rectangle.x1 - rectangle.x0, rectangle.y1 - rectangle.y0),
+            area: (rectangle.x1 - rectangle.x0) * (rectangle.y1 - rectangle.y0)
+        }));
+    }
+
+    function xyzOf(point) {
+        if (Array.isArray(point)) return { x: Number(point[0]) || 0, y: Number(point[1]) || 0, z: Number(point[2]) || 0 };
+        return { x: Number(point && point.x) || 0, y: Number(point && point.y) || 0, z: Number(point && point.z) || 0 };
+    }
+
+    function triangleMeshVolume(position, index) {
+        if (!Array.isArray(position) || position.length < 9) return 0;
+        const triCount = index && index.length ? Math.floor(index.length / 3) : Math.floor(position.length / 9);
+        let signed = 0;
+        const point = i => ({ x: Number(position[i * 3]), y: Number(position[i * 3 + 1]), z: Number(position[i * 3 + 2]) });
+        for (let t = 0; t < triCount; t++) {
+            const ia = index && index.length ? Number(index[t * 3]) : t * 3;
+            const ib = index && index.length ? Number(index[t * 3 + 1]) : t * 3 + 1;
+            const ic = index && index.length ? Number(index[t * 3 + 2]) : t * 3 + 2;
+            if (![ia, ib, ic].every(Number.isInteger) || Math.max(ia, ib, ic) * 3 + 2 >= position.length) continue;
+            const a = point(ia), b = point(ib), c = point(ic);
+            signed += (a.x * (b.y * c.z - b.z * c.y) + a.y * (b.z * c.x - b.x * c.z) + a.z * (b.x * c.y - b.y * c.x)) / 6;
+        }
+        return Math.abs(signed);
+    }
+
+    function snapshotBounds(snapshot) {
+        const values = snapshot && snapshot.position;
+        if (!Array.isArray(values) || values.length < 9) return null;
+        let minX=Infinity,minY=Infinity,minZ=Infinity,maxX=-Infinity,maxY=-Infinity,maxZ=-Infinity;
+        for (let i=0;i+2<values.length;i+=3) {
+            const x=Number(values[i]), y=Number(values[i+1]), z=Number(values[i+2]);
+            if (![x,y,z].every(Number.isFinite)) return null;
+            minX=Math.min(minX,x); maxX=Math.max(maxX,x); minY=Math.min(minY,y); maxY=Math.max(maxY,y); minZ=Math.min(minZ,z); maxZ=Math.max(maxZ,z);
+        }
+        return { dx:maxX-minX, dy:maxY-minY, dz:maxZ-minZ };
+    }
+
+    function cutoutProfileDimensions(feature) {
+        const data = feature && feature.profileData || {};
+        const type = String(feature && feature.profileType || data.type || '').toUpperCase();
+        let a=0,b=0;
+        if (type === 'CIRCLE') {
+            // Match regular circular takeoff: radius is recorded in Length/Width,
+            // and the circular area multiplier is recorded in Nos (Factor).
+            a=b=Number(data.radius);
+        } else {
+            let points=Array.isArray(data.points)?data.points.map(xyzOf):[];
+            if (points.length>1 && Math.hypot(points[0].x-points[points.length-1].x,points[0].y-points[points.length-1].y,points[0].z-points[points.length-1].z)<1e-6) points.pop();
+            const wp=feature.workPlane||{}; const u=xyzOf(wp.u),v=xyzOf(wp.v);
+            const ul=Math.hypot(u.x,u.y,u.z),vl=Math.hypot(v.x,v.y,v.z);
+            if(points.length>=3 && ul>1e-8 && vl>1e-8){
+                const un={x:u.x/ul,y:u.y/ul,z:u.z/ul},vn={x:v.x/vl,y:v.y/vl,z:v.z/vl};
+                const pu=points.map(q=>q.x*un.x+q.y*un.y+q.z*un.z),pv=points.map(q=>q.x*vn.x+q.y*vn.y+q.z*vn.z);
+                a=Math.max(...pu)-Math.min(...pu); b=Math.max(...pv)-Math.min(...pv);
+            } else if(points.length>=3){
+                const spans=[['x'],['y'],['z']].map(k=>{const vals=points.map(q=>q[k[0]]);return Math.max(...vals)-Math.min(...vals)}).sort((x,y)=>y-x);
+                a=spans[0];b=spans[1];
+            }
+            if(type==='ARC' || type==='ARC_SLOT'){
+                const slot=Number(feature.slotWidth||feature.parameters&&feature.parameters.slotWidth||data.cutoutSlotWidth);
+                if(slot>0 && b>0)b=slot;
+            }
+        }
+        const depth=Number(feature && (feature.result&&feature.result.depth || feature.depth || feature.parameters&&feature.parameters.depth));
+        if(![a,b,depth].every(Number.isFinite)||a<=1e-8||b<=1e-8||depth<=1e-8)return null;
+        return {length:Math.max(a,b),width:Math.min(a,b),height:depth};
+    }
+
+    function factorForVolume(volume,length,width,height){
+        const box=length*width*height;
+        if(!Number.isFinite(box)||box<=1e-12)return 1;
+        const factor=volume/box;
+        return Math.abs(factor-1)<1e-8?'':factor;
+    }
+
     function buildMeasurementRows(objects, measurementMultiple, quantityMultiple, currentUnit, outputUnit) {
         const measurementStep = Number(measurementMultiple);
         const quantityStep = Number(quantityMultiple);
@@ -447,6 +748,9 @@
         // Ignore repeated references and separately-listed child primitives
         // when their owning parent entity is also present in the CAD registry.
         const sourceObjects = Array.isArray(objects) ? objects : [];
+        const cutoutObjects = new Set(sourceObjects.filter(object => object && object.userData &&
+            object.userData.booleanOperation === 'cutout' && object.userData.cutoutSourceSnapshot &&
+            Array.isArray(object.userData.cutoutFeatures) && object.userData.cutoutFeatures.length));
         const registeredObjects = new Set(sourceObjects.filter(Boolean));
         const seenObjects = new Set();
 
@@ -454,6 +758,7 @@
             try {
                 if (!object || seenObjects.has(object)) return;
                 seenObjects.add(object);
+                if (cutoutObjects.has(object)) return; // emitted with sequential negative deductions below
 
                 let owner = object.parent;
                 while (owner) {
@@ -470,6 +775,31 @@
                 const isSolid = kind === 'solid';
                 const data = object.userData || {};
                 const isCylinder = isSolid && String(data.profileType || '').toLowerCase() === 'circle';
+                const layer = String(data.layer || '0');
+
+                if (isSolid && !isCylinder && data.measurementProfile &&
+                    Array.isArray(data.measurementProfile.boundary2D)) {
+                    const portions = decomposeOrthogonalProfile(data.measurementProfile.boundary2D);
+                    const rawHeight = Number(data.height) || bounds.height;
+                    if (portions && Number.isFinite(rawHeight) && rawHeight > 1e-9) {
+                        const portionHeight = mround(rawHeight * mmToOutput, measurementStep);
+                        portions.forEach((portion, portionIndex) => {
+                            const portionLength = mround(portion.length * mmToOutput, measurementStep);
+                            const portionWidth = mround(portion.width * mmToOutput, measurementStep);
+                            const portionDescription = portions.length > 1
+                                ? `${layer} — Portion ${portionIndex + 1}`
+                                : layer;
+                            const key = ['solid-portion', portionDescription, 1, portionLength, portionWidth, portionHeight].join('|');
+                            if (!groups.has(key)) groups.set(key, {
+                                kind: 'solid', description: portionDescription, nos: 0,
+                                nosFactor: 1, length: portionLength, width: portionWidth,
+                                height: portionHeight
+                            });
+                            groups.get(key).nos += 1;
+                        });
+                        return;
+                    }
+                }
 
                 if (isCylinder) {
                     // Cylinder: use the original circle radius, never its diameter.
@@ -502,7 +832,6 @@
                     }
                 }
 
-                const layer = String(object.userData && object.userData.layer ? object.userData.layer : '0');
                 const key = [kind, layer, nosFactor, length, width, height].join('|');
                 if (!groups.has(key)) groups.set(key, {
                     kind, description: layer, nos: 0, nosFactor, length, width, height
@@ -513,24 +842,192 @@
             }
         });
 
-        return Array.from(groups.values()).map((group, index) => {
+        const rows = Array.from(groups.values()).map(group => {
             const isSolid = group.kind === 'solid';
             return {
-                slNo: index + 1,
-                description: group.description,
-                nos: group.nos,
-                nosFactor: group.nosFactor,
-                length: group.length,
-                width: group.width,
-                height: isSolid ? group.height : '',
-                quantity: mround(
-                    group.nos * group.nosFactor * group.length * group.width * (isSolid ? group.height : 1),
-                    quantityStep
-                ),
-                unit: isSolid ? (VOLUME_UNITS[targetUnit] || 'm³') : (AREA_UNITS[targetUnit] || 'm²'),
-                remarks: ''
+                slNo: 0, description: group.description, nos: group.nos,
+                nosFactor: Math.abs(Number(group.nosFactor) - 1) < 1e-10 ? '' : group.nosFactor,
+                length: group.length, width: group.width, height: isSolid ? group.height : '',
+                quantity: mround(group.nos * group.nosFactor * group.length * group.width * (isSolid ? group.height : 1), quantityStep),
+                unit: isSolid ? (VOLUME_UNITS[targetUnit] || 'm³') : (AREA_UNITS[targetUnit] || 'm²'), remarks: ''
             };
         });
+
+        // CUTOUT: restore the original source object's normal measurement rows from
+        // its preserved userData snapshot. Do not replace an orthogonal multi-portion
+        // profile with one overall bounding-box row, and never derive Nos(Factor)
+        // from a Boolean-volume / dimension ratio.
+        if (cutoutObjects.size) {
+            const normalRows = rows.slice();
+            const restoredRows = [];
+            const deductionRows = [];
+            cutoutObjects.forEach(object => {
+                const data = object.userData || {};
+                const snapshot = data.cutoutSourceSnapshot;
+                const sourceData = snapshot && snapshot.sourceUserData || {};
+                const layer = String(sourceData.layer || data.layer || '0');
+                const profile = sourceData.measurementProfile;
+                const rawHeight = Number(sourceData.height) || Number(data.height) || 0;
+                const sourcePortions = profile && Array.isArray(profile.boundary2D)
+                    ? decomposeOrthogonalProfile(profile.boundary2D) : null;
+
+                // Use the same profile decomposition as an uncut solid. This preserves
+                // every original L/U portion and its normal measurement settings.
+                if (sourcePortions && sourcePortions.length && rawHeight > 1e-9) {
+                    const portionHeight = mround(rawHeight * mmToOutput, measurementStep);
+                    sourcePortions.forEach((portion, index) => {
+                        const length = mround(portion.length * mmToOutput, measurementStep);
+                        const width = mround(portion.width * mmToOutput, measurementStep);
+                        const description = sourcePortions.length > 1
+                            ? `${layer} — Portion ${index + 1}` : layer;
+                        restoredRows.push({
+                            slNo: 0, description, nos: 1, nosFactor: '',
+                            length, width, height: portionHeight,
+                            quantity: mround(length * width * portionHeight, quantityStep),
+                            unit: VOLUME_UNITS[targetUnit] || 'm³',
+                            remarks: 'Original surface measurement'
+                        });
+                    });
+                } else {
+                    // If the source profile metadata is absent, preserve the existing
+                    // non-cutout rows and warn rather than inventing one aggregate row.
+                    console.warn('SAFAR EDGE: CUTOUT source profile is unavailable; original portions were not reconstructed.', object.uuid);
+                }
+
+                const features = (data.cutoutFeatures || []).filter(feature =>
+                    feature && feature.status === 'APPLIED'
+                ).slice().sort((a, b) =>
+                    String(a.appliedAt || a.createdAt || '').localeCompare(String(b.appliedAt || b.createdAt || ''))
+                );
+                let previousVolume = Number(snapshot && snapshot.sourceVolume) ||
+                    triangleMeshVolume(snapshot && snapshot.position, snapshot && snapshot.index);
+                if (!(previousVolume > 1e-9)) {
+                    console.warn('SAFAR EDGE: CUTOUT source volume unavailable; deductions skipped.', object.uuid);
+                    return;
+                }
+
+                features.forEach(feature => {
+                    const resultVolume = Number(feature.resultVolume != null
+                        ? feature.resultVolume : feature.result && feature.result.volume);
+                    if (!Number.isFinite(resultVolume) || resultVolume < 0 ||
+                        resultVolume > previousVolume + Math.max(1e-6, previousVolume * 1e-8)) {
+                        console.warn('SAFAR EDGE: invalid sequential CUTOUT volume.', feature.id);
+                        return;
+                    }
+                    const delta = Math.max(0, previousVolume - resultVolume);
+                    previousVolume = resultVolume;
+                    if (delta <= 1e-8) return;
+
+                    const dims = cutoutProfileDimensions(feature);
+                    if (!dims) {
+                        console.warn('SAFAR EDGE: cutout profile dimensions unavailable; deduction row skipped.', feature.id);
+                        return;
+                    }
+                    const profileData = feature.profileData || {};
+                    const type = String(feature.profileType || profileData.type || '').toUpperCase();
+                    const isCircle = type === 'CIRCLE';
+                    const isRect = type === 'RECTANGLE' || type === 'RECT' || type === 'SQUARE';
+
+                    // Use the original host solid's decomposed wall thickness, not
+                    // OCCT's intentionally over-lengthened THROUGH cutter depth.
+                    // The cutter depth is used only to choose the closest matching
+                    // host thickness when the source has walls of different sizes.
+                    const appliedDepthMm = Number(
+                        feature.result && feature.result.depth ||
+                        feature.depth ||
+                        feature.parameters && feature.parameters.depth
+                    );
+                    const hostThicknesses = (sourcePortions || [])
+                        .map(portion => Number(portion.width))
+                        .filter(value => Number.isFinite(value) && value > 1e-8);
+                    let hostThicknessMm = 0;
+                    if (hostThicknesses.length) {
+                        hostThicknessMm = Number.isFinite(appliedDepthMm) && appliedDepthMm > 1e-8
+                            ? hostThicknesses.reduce((best, value) =>
+                                Math.abs(value - appliedDepthMm) < Math.abs(best - appliedDepthMm) ? value : best,
+                                hostThicknesses[0])
+                            : hostThicknesses[0];
+                    }
+                    if (!(hostThicknessMm > 1e-8)) hostThicknessMm = appliedDepthMm;
+
+                    let dlMm, dwMm, dhMm, factor;
+                    if (isCircle) {
+                        const radius = Number(profileData.radius);
+                        if (!(radius > 1e-8) || !(hostThicknessMm > 1e-8)) {
+                            console.warn('SAFAR EDGE: circular cutout radius or host thickness unavailable.', feature.id);
+                            return;
+                        }
+                        dlMm = radius;
+                        dwMm = radius;
+                        dhMm = hostThicknessMm;
+                        factor = 3.142; // same convention as regular circular measurements
+                    } else if (isRect) {
+                        const profileLength = Number(profileData.rectangleWidth) || dims.length;
+                        const profileHeight = Number(profileData.rectangleHeight) || dims.width;
+                        if (!(hostThicknessMm > 1e-8)) {
+                            console.warn('SAFAR EDGE: rectangular cutout host thickness unavailable.', feature.id);
+                            return;
+                        }
+                        dlMm = Math.max(profileLength, profileHeight);
+                        dwMm = hostThicknessMm;
+                        dhMm = Math.min(profileLength, profileHeight);
+                        factor = 1;
+                    } else {
+                        // For non-rectangular profiles, retain the measured profile
+                        // extents and the source host thickness when available.
+                        dlMm = dims.length;
+                        dwMm = hostThicknessMm > 1e-8 ? hostThicknessMm : dims.width;
+                        dhMm = dims.width;
+                        factor = 1;
+                    }
+
+                    const dl = mround(dlMm * mmToOutput, measurementStep);
+                    const dw = mround(dwMm * mmToOutput, measurementStep);
+                    const dh = mround(dhMm * mmToOutput, measurementStep);
+                    // Keep the row mathematically consistent with its displayed
+                    // dimensions and the same Nos(Factor) convention as normal rows.
+                    const deduction = factor * dl * dw * dh;
+                    const deductionQuantity = mround(-deduction, quantityStep);
+                    const booleanDeduction = delta / Math.pow(mmPerOutputUnit, 3);
+                    if (Math.abs(Math.abs(booleanDeduction) - deduction) >
+                        Math.max(quantityStep * 2, deduction * 0.01)) {
+                        console.warn('SAFAR EDGE: Boolean cutout volume differs from dimension-based takeoff.', {
+                            featureId: feature.id, booleanDeduction, dimensionDeduction: deduction,
+                            hostThicknessMm, appliedDepthMm
+                        });
+                    }
+                    deductionRows.push({
+                        slNo: 0,
+                        description: layer + ' — CUTOUT DEDUCTION',
+                        nos: 1,
+                        nosFactor: Math.abs(factor - 1) < 1e-10 ? '' : factor,
+                        length: dl,
+                        width: dw,
+                        height: dh,
+                        quantity: deductionQuantity,
+                        unit: VOLUME_UNITS[targetUnit] || 'm³',
+                        remarks: 'Boolean cutout: ' + String(feature.profileType || 'profile')
+                    });
+                });
+            });
+
+            // Keep all untouched CAD rows. Reinsert the original portions of cut
+            // solids, then their measured deductions. Portion-to-wall association
+            // requires a spatial intersection test; do not guess a wall assignment.
+            rows.length = 0;
+            rows.push(...normalRows, ...restoredRows, ...deductionRows);
+        }
+        rows.forEach((row,index)=>{
+            row.slNo=index+1;
+            ['nos','nosFactor','length','width','height','quantity'].forEach(key=>{
+                if (row[key] === '' || row[key] == null) return;
+                const value = Number(row[key]);
+                if (Number.isFinite(value)) row[key] = Number(value.toPrecision(12));
+            });
+            if (Number.isFinite(Number(row.nosFactor)) &&
+                Math.abs(Number(row.nosFactor)-1) < 1e-10) row.nosFactor = '';
+        });
+        return rows;
     }
 
     function readExistingRows(sheet) {
@@ -660,31 +1157,9 @@
             const sheetRow = index + 1;
             values.forEach((value, col) => writeCell(order, sheetRow, col, value));
 
-            // Keep spreadsheet cells numeric, but display exactly the selected
-            // decimal precision. Luckysheet's cell format uses ct.fa + ct.t.
-            if (typeof global.luckysheet.setCellFormat === 'function') {
-                const measurementMultiple = getMroundMultiple(MEASUREMENT_MROUND_KEY, 0.001, LEGACY_MEASUREMENT_DECIMALS_KEY, 3);
-                const quantityMultiple = getMroundMultiple(QUANTITY_MROUND_KEY, 0.01, LEGACY_QUANTITY_DECIMALS_KEY, 2);
-                const measurementDecimals = decimalPlacesForMultiple(measurementMultiple);
-                const quantityDecimals = decimalPlacesForMultiple(quantityMultiple);
-                const measurementFormat = {
-                    fa: measurementDecimals === 0 ? '0' : '0.' + '0'.repeat(measurementDecimals),
-                    t: 'n'
-                };
-                const quantityFormat = {
-                    fa: quantityDecimals === 0 ? '0' : '0.' + '0'.repeat(quantityDecimals),
-                    t: 'n'
-                };
-
-                try {
-                    global.luckysheet.setCellFormat(sheetRow, 4, 'ct', measurementFormat, { order: order });
-                    global.luckysheet.setCellFormat(sheetRow, 5, 'ct', measurementFormat, { order: order });
-                    if (item.height !== '') global.luckysheet.setCellFormat(sheetRow, 6, 'ct', measurementFormat, { order: order });
-                    global.luckysheet.setCellFormat(sheetRow, 7, 'ct', quantityFormat, { order: order });
-                } catch (formatError) {
-                    console.warn('SAFAR EDGE could not apply measurement number formatting.', formatError);
-                }
-            }
+            // Apply the selected spreadsheet display format. This changes display only;
+            // the underlying numeric values remain numeric and calculation-ready.
+            applyMeasurementNumberFormat(sheetRow, order);
         });
 
         if (headerChanged || rows.length || existing.maxRow) {
@@ -862,7 +1337,7 @@
         const rows = buildMeasurementRows(objects, 0.001, 0.01, unit, getOutputUnit(unit));
         const quantityMultiple = getMroundMultiple(QUANTITY_MROUND_KEY, 0.01, LEGACY_QUANTITY_DECIMALS_KEY, 2);
         const quantityIssues = rows.filter(row => {
-            const expected = row.nos * row.nosFactor * row.length * row.width * (row.height === '' ? 1 : row.height);
+            const expected = row.nos * (Number(row.nosFactor) || 1) * row.length * row.width * (row.height === '' ? 1 : row.height);
             return !Number.isFinite(row.quantity) || Math.abs(row.quantity - mround(expected, quantityMultiple)) > 1e-8;
         }).length;
         return {
@@ -911,7 +1386,7 @@
             'position:fixed', 'z-index:100000', 'min-width:220px', 'padding:9px 11px',
             'background:#252526', 'color:#eee', 'border:1px solid #555',
             'border-radius:5px', 'box-shadow:0 6px 18px rgba(0,0,0,.45)',
-            'font:12px Segoe UI,Arial,sans-serif'
+            'font:12px Segoe UI,Arial,sans-serif', 'max-height:calc(100vh - 12px)', 'overflow-y:auto'
         ].join(';');
 
         const title = global.document.createElement('div');
@@ -958,68 +1433,98 @@
         });
         menu.appendChild(conversion);
 
-        const roundingMethod = global.document.createElement('div');
-        roundingMethod.style.cssText = 'padding:7px 2px 4px;color:#ccc;';
-        roundingMethod.textContent = 'Rounding Method: MROUND (fixed)';
-        menu.appendChild(roundingMethod);
+        const settingsDivider = global.document.createElement('div');
+        settingsDivider.style.cssText = 'border-top:1px solid #444;margin:7px 0;';
+        menu.appendChild(settingsDivider);
 
-        // User-defined MROUND multiple for measurements.
-        const measurementPrecisionLabel = global.document.createElement('label');
-        measurementPrecisionLabel.style.cssText =
-            'display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 2px;color:#eee;';
+        function addSettingSelect(captionText, options, currentValue, onChange) {
+            const wrapper = global.document.createElement('label');
+            wrapper.style.cssText = 'display:flex;flex-direction:column;gap:4px;padding:5px 2px;color:#eee;';
+            const caption = global.document.createElement('span');
+            caption.textContent = captionText;
+            const select = global.document.createElement('select');
+            select.style.cssText = 'width:100%;padding:5px;background:#333;color:#fff;border:1px solid #666;border-radius:3px;';
+            options.forEach(optionData => {
+                const option = global.document.createElement('option');
+                option.value = optionData[0];
+                option.textContent = optionData[1];
+                select.appendChild(option);
+            });
+            select.value = currentValue;
+            select.addEventListener('change', () => onChange(select.value));
+            wrapper.appendChild(caption);
+            wrapper.appendChild(select);
+            menu.appendChild(wrapper);
+            return select;
+        }
 
-        const measurementPrecisionText = global.document.createElement('span');
-        measurementPrecisionText.textContent = 'Measurement MROUND Multiple';
-
-        const measurementPrecisionInput = global.document.createElement('input');
-        measurementPrecisionInput.type = 'number';
-        measurementPrecisionInput.min = '0';
-        measurementPrecisionInput.step = 'any';
-        measurementPrecisionInput.value = getMroundMultiple(MEASUREMENT_MROUND_KEY, 0.001, LEGACY_MEASUREMENT_DECIMALS_KEY, 3);
-        measurementPrecisionInput.style.cssText =
-            'width:90px;padding:4px;background:#333;color:#fff;border:1px solid #666;border-radius:3px;';
-
-        measurementPrecisionInput.addEventListener('change', () => {
-            const value = Number(measurementPrecisionInput.value);
-            if (!setMroundMultiple(MEASUREMENT_MROUND_KEY, value)) {
-                measurementPrecisionInput.value = getMroundMultiple(MEASUREMENT_MROUND_KEY, 0.001, LEGACY_MEASUREMENT_DECIMALS_KEY, 3);
-                return;
-            }
+        const roundingMode = getRoundingMode();
+        addSettingSelect('Rounding method', [
+            ['NONE', 'None — keep full calculated value'],
+            ['ROUND', 'ROUND — nearest increment'],
+            ['ROUNDUP', 'ROUNDUP — away from zero'],
+            ['ROUNDDOWN', 'ROUNDDOWN — toward zero'],
+            ['MROUND', 'MROUND — nearest multiple'],
+            ['CEILING', 'CEILING — next higher multiple'],
+            ['FLOOR', 'FLOOR — next lower multiple']
+        ], roundingMode, value => {
+            setRoundingMode(value);
             if (autoUpdateEnabled) scheduleSync(0);
         });
 
-        measurementPrecisionLabel.appendChild(measurementPrecisionText);
-        measurementPrecisionLabel.appendChild(measurementPrecisionInput);
-        menu.appendChild(measurementPrecisionLabel);
+        const measurementMultiple = getMroundMultiple(MEASUREMENT_MROUND_KEY, 0.001, LEGACY_MEASUREMENT_DECIMALS_KEY, 3);
+        const quantityMultiple = getMroundMultiple(QUANTITY_MROUND_KEY, 0.01, LEGACY_QUANTITY_DECIMALS_KEY, 2);
+        function addIncrementInput(captionText, storageKey, currentValue) {
+            const wrapper = global.document.createElement('label');
+            wrapper.style.cssText = 'display:flex;flex-direction:column;gap:4px;padding:5px 2px;color:#eee;';
+            const caption = global.document.createElement('span');
+            caption.textContent = captionText;
+            const input = global.document.createElement('input');
+            input.type = 'number'; input.min = '0.000000001'; input.step = 'any'; input.value = String(currentValue);
+            input.style.cssText = 'width:100%;box-sizing:border-box;padding:5px;background:#333;color:#fff;border:1px solid #666;border-radius:3px;';
+            input.addEventListener('change', () => {
+                if (!setMroundMultiple(storageKey, input.value)) {
+                    input.value = String(currentValue);
+                    return;
+                }
+                if (autoUpdateEnabled) scheduleSync(0);
+            });
+            wrapper.appendChild(caption); wrapper.appendChild(input); menu.appendChild(wrapper);
+            return input;
+        }
+        addIncrementInput('Measurement rounding increment (Length / Width / Height)', MEASUREMENT_MROUND_KEY, measurementMultiple);
+        addIncrementInput('Quantity rounding increment', QUANTITY_MROUND_KEY, quantityMultiple);
+        const roundingHint = global.document.createElement('div');
+        roundingHint.textContent = 'Example: 0.01 = 2 decimal places; 1 = whole numbers. None ignores both increments.';
+        roundingHint.style.cssText = 'color:#aaa;font-size:11px;line-height:1.4;padding:2px 2px 7px;';
+        menu.appendChild(roundingHint);
 
-        // User-defined MROUND multiple for quantities.
-        const quantityPrecisionLabel = global.document.createElement('label');
-        quantityPrecisionLabel.style.cssText =
-            'display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 2px;color:#eee;';
-
-        const quantityPrecisionText = global.document.createElement('span');
-        quantityPrecisionText.textContent = 'Quantity MROUND Multiple';
-
-        const quantityPrecisionInput = global.document.createElement('input');
-        quantityPrecisionInput.type = 'number';
-        quantityPrecisionInput.min = '0';
-        quantityPrecisionInput.step = 'any';
-        quantityPrecisionInput.value = getMroundMultiple(QUANTITY_MROUND_KEY, 0.01, LEGACY_QUANTITY_DECIMALS_KEY, 2);
-        quantityPrecisionInput.style.cssText =
-            'width:90px;padding:4px;background:#333;color:#fff;border:1px solid #666;border-radius:3px;';
-
-        quantityPrecisionInput.addEventListener('change', () => {
-            const value = Number(quantityPrecisionInput.value);
-            if (!setMroundMultiple(QUANTITY_MROUND_KEY, value)) {
-                quantityPrecisionInput.value = getMroundMultiple(QUANTITY_MROUND_KEY, 0.01, LEGACY_QUANTITY_DECIMALS_KEY, 2);
-                return;
-            }
+        const numberSettings = getNumberFormatSettings();
+        addSettingSelect('Spreadsheet number format', [
+            ['General', 'General — no forced decimals'],
+            ['Number', 'Number — grouped digits and decimals'],
+            ['Accounting', 'Accounting — aligned currency'],
+            ['Currency', 'Currency — currency symbol'],
+            ['Scientific', 'Scientific — exponential notation']
+        ], numberSettings.format, value => {
+            try { global.localStorage.setItem(NUMBER_FORMAT_KEY, value); } catch (_) {}
             if (autoUpdateEnabled) scheduleSync(0);
         });
-
-        quantityPrecisionLabel.appendChild(quantityPrecisionText);
-        quantityPrecisionLabel.appendChild(quantityPrecisionInput);
-        menu.appendChild(quantityPrecisionLabel);
+        addSettingSelect('Decimal places (Number / Accounting / Currency / Scientific)',
+            Array.from({length: 9}, (_, index) => [String(index), String(index)]),
+            String(numberSettings.decimals), value => {
+                try { global.localStorage.setItem(NUMBER_DECIMALS_KEY, value); } catch (_) {}
+                if (autoUpdateEnabled) scheduleSync(0);
+            });
+        addSettingSelect('Currency symbol', [['₹','₹ — Indian Rupee'],['$','$ — US Dollar'],['€','€ — Euro'],['£','£ — Pound'],['¥','¥ — Yen']],
+            numberSettings.symbol, value => {
+                try { global.localStorage.setItem(CURRENCY_SYMBOL_KEY, value); } catch (_) {}
+                if (autoUpdateEnabled) scheduleSync(0);
+            });
+        const numberFormatHint = global.document.createElement('div');
+        numberFormatHint.textContent = 'Number format controls display only. General preserves full precision. Rounding settings change calculated measurement values.';
+        numberFormatHint.style.cssText = 'color:#aaa;font-size:11px;line-height:1.4;padding:4px 2px 7px;';
+        menu.appendChild(numberFormatHint);
 
         const label = global.document.createElement('label');
         label.style.cssText = 'display:flex;align-items:center;gap:8px;cursor:pointer;padding:4px 2px;';
@@ -1147,6 +1652,14 @@
         isAutoUpdateEnabled: () => autoUpdateEnabled,
         // Exposed for deterministic unit testing and diagnostics.
         buildMeasurementRows: buildMeasurementRows,
+        triangleMeshVolume: triangleMeshVolume,
+        cutoutProfileDimensions: cutoutProfileDimensions,
+        decomposeOrthogonalProfile: decomposeOrthogonalProfile,
+        getRoundingMode: getRoundingMode,
+        setRoundingMode: setRoundingMode,
+        getNumberFormatSettings: getNumberFormatSettings,
+        getNumberFormatCode: getNumberFormatCode,
+        applyRounding: mround,
         auditCurrentDrawing: auditCurrentDrawing,
         getEntityKind: getEntityKind,
         getCurrentDrawingUnit: getCurrentDrawingUnit,

@@ -1281,17 +1281,39 @@ function createCADCommandContext() {
             return finishTool();
         },
 
-
         // ---------------------------------
         // ENTITY OPERATIONS
         // ---------------------------------
-
         addEntity(object, record) {
+            const capture = window.__SAFAR_CUTOUT_PROFILE_CAPTURE;
+
+            // CUTOUT captures the profile instead of adding it permanently
+            // to the drawing.
+            if (capture && typeof capture.onProfile === 'function') {
+                const onProfile = capture.onProfile;
+
+                // Defer CUTOUT processing until the native drawing command
+                // has completed its own reset and cleanup operations.
+                Promise.resolve().then(() => {
+                    try {
+                        onProfile(object);
+                    } catch (error) {
+                        console.error(
+                            'SAFAR EDGE CUTOUT profile capture failed:',
+                            error
+                        );
+                    }
+                });
+
+                return object;
+            }
+
             const result = addEntity(object, record);
-            // addEntity() already updates the OSNAP cache incrementally. Do not invalidate it here.
+
             if (window.SafarEdgeProjectFiles) {
                 window.SafarEdgeProjectFiles.markDirty();
             }
+
             return result;
         },
 

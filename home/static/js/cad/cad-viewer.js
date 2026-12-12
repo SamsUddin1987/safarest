@@ -288,23 +288,6 @@ function processDynamicInputValue(val) {
 // ==========================================
 function getCursorWorldCoordinates() {
 
-    // Convert mouse position into a camera ray.
-    raycaster.setFromCamera(mouse, camera);
-
-    // Find intersection with the infinite XY drawing plane.
-    const intersection = raycaster.ray.intersectPlane(
-        plane,
-        new THREE.Vector3()
-    );
-
-    // Return world coordinates.
-    if (intersection) {
-        return intersection;
-    }
-
-    return new THREE.Vector3(0, 0, 0);
-}
-
 function formatVal(val) {
     return val.toFixed(sysPrecision) + ' ' + sysUnits;
 }
@@ -981,13 +964,21 @@ function worldToScreen(x, y) {
 // The point a drawing command should use: OSNAP > (GRID SNAP, ORTHO) > raw cursor
 function getDrawPoint() {
     const pt = getCursorWorldCoordinates().clone();
+    const frame = window.SafarEdge3D &&
+        typeof window.SafarEdge3D.getDrawingFrame === 'function'
+        ? window.SafarEdge3D.getDrawingFrame()
+        : null;
+    const isWorldXY = !frame || Math.abs(frame.normal.x) < 1e-8 &&
+        Math.abs(frame.normal.y) < 1e-8 && Math.abs(Math.abs(frame.normal.z) - 1) < 1e-8;
     currentSnap = null;
 
-    if (currentTool === 'select') { hideSnapMarker(); return pt; }   // no snapping while selecting
+    if (currentTool === 'select') { hideSnapMarker(); return pt; }
 
-    if (osnapOn) {
+    // The existing OSNAP solver is two-dimensional (world X/Y). Do not let it
+    // flatten a point onto Z=0 while drawing on a vertical or tilted face.
+    // Plane-aware OSNAP can be added separately without corrupting CUTOUT.
+    if (osnapOn && isWorldXY) {
         const items = drawnObjects.map(getSnapData);
-        // The polyline being drawn is not an object yet: snap to its own vertices/segments too
         if (currentTool === 'polyline' && isDrawing && currentPoints.length > 0) {
             items.push(snapDataFromPoints(currentPoints));
         }
@@ -1002,12 +993,29 @@ function getDrawPoint() {
     hideSnapMarker();
 
     if (gridSnapOn) {
-        pt.x = Math.round(pt.x / GRID_SPACING) * GRID_SPACING;
-        pt.y = Math.round(pt.y / GRID_SPACING) * GRID_SPACING;
+        if (frame && frame.origin && frame.u && frame.v) {
+            const delta = pt.clone().sub(frame.origin);
+            const u = delta.dot(frame.u);
+            const v = delta.dot(frame.v);
+            pt.copy(frame.origin)
+                .addScaledVector(frame.u, Math.round(u / GRID_SPACING) * GRID_SPACING)
+                .addScaledVector(frame.v, Math.round(v / GRID_SPACING) * GRID_SPACING);
+        } else {
+            pt.x = Math.round(pt.x / GRID_SPACING) * GRID_SPACING;
+            pt.y = Math.round(pt.y / GRID_SPACING) * GRID_SPACING;
+        }
     }
     if (orthoOn && isDrawing && basePoint && (currentTool === 'line' || currentTool === 'polyline')) {
-        if (Math.abs(pt.x - basePoint.x) >= Math.abs(pt.y - basePoint.y)) pt.y = basePoint.y;
-        else pt.x = basePoint.x;
+        if (frame && frame.u && frame.v) {
+            const delta = pt.clone().sub(basePoint);
+            const du = delta.dot(frame.u), dv = delta.dot(frame.v);
+            if (Math.abs(du) >= Math.abs(dv)) pt.copy(basePoint).addScaledVector(frame.u, du);
+            else pt.copy(basePoint).addScaledVector(frame.v, dv);
+        } else if (Math.abs(pt.x - basePoint.x) >= Math.abs(pt.y - basePoint.y)) {
+            pt.y = basePoint.y;
+        } else {
+            pt.x = basePoint.x;
+        }
     }
     return pt;
 }
@@ -2365,39 +2373,143 @@ function commitPolyline(pts) {
     addEntity(pline);
 }
 
+
 function rectPoints(p1, p2) {
+    const frame = window.SafarEdge3D &&
+        typeof window.SafarEdge3D.getDrawingFrame === 'function'
+        ? window.SafarEdge3D.getDrawingFrame()
+        : null;
+
+    // Keep the original XY behaviour when no face/work plane is active.
+    if (!frame || !frame.origin || !frame.u || !frame.v) {
+        return [
+            new THREE.Vector3(p1.x, p1.y, 0),
+            new THREE.Vector3(p2.x, p1.y, 0),
+            new THREE.Vector3(p2.x, p2.y, 0),
+            new THREE.Vector3(p1.x, p2.y, 0),
+            new THREE.Vector3(p1.x, p1.y, 0)
+        ];
+    }
+
+    const origin = frame.origin.clone();
+    const u = frame.u.clone().normalize();
+    const v = frame.v.clone().normalize();
+
+    const a = p1.clone().sub(origin);
+    const b = p2.clone().sub(origin);
+
+    const u1 = a.dot(u);
+    const v1 = a.dot(v);
+    const u2 = b.dot(u);
+    const v2 = b.dot(v);
+
+    const pointOnFrame = (x, y) =>
+        origin.clone()
+            .addScaledVector(u, x)
+            .addScaledVector(v, y);
+
     return [
-        new THREE.Vector3(p1.x, p1.y, 0),
-        new THREE.Vector3(p2.x, p1.y, 0),
-        new THREE.Vector3(p2.x, p2.y, 0),
-        new THREE.Vector3(p1.x, p2.y, 0),
-        new THREE.Vector3(p1.x, p1.y, 0)   // close the loop
+        pointOnFrame(u1, v1),
+        pointOnFrame(u2, v1),
+        pointOnFrame(u2, v2),
+        pointOnFrame(u1, v2),
+        pointOnFrame(u1, v1)
     ];
 }
 
+
 function commitRectangle(p1, p2) {
-    if (p1.x === p2.x || p1.y === p2.y) {
-        setCommandPrompt('RECTANG — Zero width or height, rectangle not created.');
+    const frame = window.SafarEdge3D &&
+        typeof window.SafarEdge3D.getDrawingFrame === 'function'
+        ? window.SafarEdge3D.getDrawingFrame()
+        : null;
+
+    let width;
+    let height;
+
+    if (frame && frame.origin && frame.u && frame.v) {
+        const a = p1.clone().sub(frame.origin);
+        const b = p2.clone().sub(frame.origin);
+
+        width = Math.abs(b.dot(frame.u) - a.dot(frame.u));
+        height = Math.abs(b.dot(frame.v) - a.dot(frame.v));
+    } else {
+        width = Math.abs(p2.x - p1.x);
+        height = Math.abs(p2.y - p1.y);
+    }
+
+    if (width < 1e-8 || height < 1e-8) {
+        setCommandPrompt(
+            'RECTANG — Zero width or height, rectangle not created.'
+        );
         return;
     }
+
     const pts = rectPoints(p1, p2);
     const geom = new THREE.BufferGeometry().setFromPoints(pts);
-    const mat = new THREE.LineBasicMaterial({ color: 0xff9900, linewidth: 2 });
+    const mat = new THREE.LineBasicMaterial({
+        color: 0xff9900,
+        linewidth: 2
+    });
+
     const rect = new THREE.Line(geom, mat);
-    rect.userData = { type: 'rect', points: pts, originalColor: 0xff9900 };
+
+    rect.userData = {
+        type: 'rect',
+        points: pts,
+        originalColor: 0xff9900
+    };
+
     addEntity(rect);
 }
 
-function commitCircle(center, radius) {
-    const pts = [];
-    for (let i = 0; i <= 64; i++) {
-        const theta = (i / 64) * Math.PI * 2;
-        pts.push(new THREE.Vector3(center.x + Math.cos(theta) * radius, center.y + Math.sin(theta) * radius, 0));
+function getCircleDrawingAxes() {
+    const frame = window.SafarEdge3D &&
+        typeof window.SafarEdge3D.getDrawingFrame === 'function'
+        ? window.SafarEdge3D.getDrawingFrame()
+        : null;
+    if (frame && frame.u && frame.v && frame.normal) {
+        return {
+            u: frame.u.clone().normalize(),
+            v: frame.v.clone().normalize(),
+            normal: frame.normal.clone().normalize(),
+            origin: frame.origin ? frame.origin.clone() : new THREE.Vector3()
+        };
     }
+    return {
+        u: new THREE.Vector3(1, 0, 0),
+        v: new THREE.Vector3(0, 1, 0),
+        normal: new THREE.Vector3(0, 0, 1),
+        origin: new THREE.Vector3()
+    };
+}
+
+function buildCirclePoints(center, radius, axes) {
+    const pts = [];
+    for (let i = 0; i <= 96; i++) {
+        const theta = (i / 96) * Math.PI * 2;
+        pts.push(center.clone()
+            .addScaledVector(axes.u, Math.cos(theta) * radius)
+            .addScaledVector(axes.v, Math.sin(theta) * radius));
+    }
+    return pts;
+}
+
+function commitCircle(center, radius) {
+    const axes = getCircleDrawingAxes();
+    const pts = buildCirclePoints(center, radius, axes);
     const geom = new THREE.BufferGeometry().setFromPoints(pts);
     const mat = new THREE.LineBasicMaterial({ color: 0xffff00, linewidth: 2 });
     const circle = new THREE.Line(geom, mat);
-    circle.userData = { type: 'circle', center: center, radius: radius, originalColor: 0xffff00 };
+    circle.userData = {
+        type: 'circle',
+        center: { x: center.x, y: center.y, z: center.z },
+        radius: radius,
+        circleAxesU: { x: axes.u.x, y: axes.u.y, z: axes.u.z },
+        circleAxesV: { x: axes.v.x, y: axes.v.y, z: axes.v.z },
+        circlePlaneNormal: { x: axes.normal.x, y: axes.normal.y, z: axes.normal.z },
+        originalColor: 0xffff00
+    };
     addEntity(circle);
 }
 
@@ -2435,11 +2547,7 @@ function updateActiveBufferPreview(pt) {
         setCommandPrompt(`${currentTool === 'zoomw' ? 'ZOOM' : 'RECTANG'} — W: ${formatVal(Math.abs(pt.x - basePoint.x))}  H: ${formatVal(Math.abs(pt.y - basePoint.y))}`);
     } else if (currentTool === 'circle') {
         const rad = basePoint.distanceTo(pt);
-        const pts = [];
-        for (let i = 0; i <= 64; i++) {
-            const theta = (i / 64) * Math.PI * 2;
-            pts.push(new THREE.Vector3(basePoint.x + Math.cos(theta) * rad, basePoint.y + Math.sin(theta) * rad, 0));
-        }
+        const pts = buildCirclePoints(basePoint, rad, getCircleDrawingAxes());
         const geom = new THREE.BufferGeometry().setFromPoints(pts);
         activeBufferObj = new THREE.Line(geom, mat);
         setCommandPrompt(`CIRCLE — Radius: ${formatVal(rad)}`);

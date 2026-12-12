@@ -96,8 +96,9 @@
             requestRadiusValue(ctx, retry);
             return true;
           }
-          commit(d, retry.axes, ctx);
+          // Reset before commit: CUTOUT may install its next prompt inside addEntity().
           reset(ctx);
+          commit(d, retry.axes, ctx);
           return true;
         }
         ctx.updateState({ isDrawing: false, toolStep: 0, basePoint: null, currentPoints: [] });
@@ -118,8 +119,9 @@
       ctx.updateState({ isDrawing: false, toolStep: 0, basePoint: null, currentPoints: [] });
       return;
     }
-    commit(d, axes, ctx);
+    // Reset before commit so CUTOUT's pending slot-width prompt is preserved.
     reset(ctx);
+    commit(d, axes, ctx);
   }
   function commit(d,a,ctx) {
     const pts=makePoints(d,a), geometry=new THREE.BufferGeometry().setFromPoints(pts);
@@ -136,6 +138,12 @@
     ctx.setPendingCommand({
       name: 'ARC options',
       onText(up) {
+        if (up === '3P' || up === '3POINT' || up === '3') {
+          arcMode = '3P'; activeAxes = axesForFrame();
+          ctx.setPendingCommand(null);
+          ctx.setPrompt('ARC — Specify start point of arc:');
+          return true;
+        }
         if (up === 'C' || up === 'CENTER') {
           arcMode = 'CENTER'; activeAxes = axesForFrame();
           ctx.setPendingCommand(null);
@@ -156,13 +164,19 @@
   function reset(ctx) {
     clear(ctx); arcMode = '3P'; activeAxes = null; activeRadius = null;
     ctx.updateState({isDrawing:false,toolStep:0,basePoint:null,currentPoints:[]});
-    ctx.setPrompt('ARC — Specify start point of arc or [Center/Radius]:');
+    ctx.setPrompt('ARC — Specify start point or [3P/Center/Radius]:');
     installInitialOptions(ctx);
   }
   function preview(ctx,d,a) {
     clear(ctx); if(!d)return;
     ctx.setPreview(new THREE.Line(new THREE.BufferGeometry().setFromPoints(makePoints(d,a)),
-      new THREE.LineBasicMaterial({color:0x00ffff,linewidth:1.5})));
+      new THREE.LineBasicMaterial({
+        color: 0xff00ff,
+        linewidth: 2.5,
+        depthTest: false,
+        depthWrite: false,
+        toneMapped: false
+    })));
   }
   function prompt(mode,step,ctx) {
     const p = mode === 'CENTER'
@@ -172,7 +186,14 @@
         : ['Specify start point of arc or [Center/Radius]:', 'Specify second point of arc:', 'Specify end point of arc:'];
     ctx.setPrompt('ARC — ' + p[Math.min(step, p.length-1)]);
   }
-  function onStart(ctx){reset(ctx);}
+  function onStart(ctx){
+    // Capture the active drafting frame immediately when ARC starts. CUTOUT
+    // installs its selected-face frame before invoking the native ARC tool.
+    // Deferring this until the first click can allow the standard ISO axes
+    // to be picked up instead of the temporary CUTOUT face axes.
+    reset(ctx);
+    activeAxes = axesForFrame();
+  }
   function onClick(point,ctx) {
     if (!ctx.getState().isDrawing) ctx.setPendingCommand(null);
     clear(ctx);
@@ -192,7 +213,10 @@
       ctx.writeHistory(mode==='CENTER'?'ARC — Cannot create arc. Check the centre and start/end points.':'ARC — The three points are collinear or too close.');
       reset(ctx); return;
     }
-    commit(d,a,ctx); reset(ctx);
+    // CUTOUT's addEntity interception can replace the pending command with
+    // CUTOUT_SLOT_WIDTH. Reset ARC first so it cannot overwrite that prompt.
+    reset(ctx);
+    commit(d,a,ctx);
   }
   function onPreview(point,ctx) {
     const s=ctx.getState(); if(!s.isDrawing)return;
@@ -207,6 +231,12 @@
   }
   function onOption(input,ctx) {
     const s=ctx.getState(), v=String(input||'').trim().toUpperCase();
+    if(!s.isDrawing && (s.toolStep||0)===0 && (v==='3P'||v==='3POINT'||v==='3')) {
+      arcMode='3P'; activeAxes=axesForFrame();
+      ctx.updateState({currentPoints:[]});
+      ctx.setPrompt('ARC — Specify start point of arc:');
+      return true;
+    }
     if(!s.isDrawing && (s.toolStep||0)===0 && (v==='C'||v==='CENTER')) {
       arcMode='CENTER'; activeAxes=axesForFrame();
       ctx.updateState({currentPoints:[]});
@@ -234,5 +264,5 @@
   }
   CAD.registerTool('arc',{onStart,onClick,onPreview,onOption,onEnter,onFinish});
   CAD.registerCommand({name:'ARC',aliases:['A'],desc:'Draw an arc (3-point, center-start-end, or radius-start-end)',category:'draw',
-    execute(ctx){ctx.setTool('arc');ctx.setPrompt('ARC — Specify start point of arc or [Center/Radius]:');}});
+    execute(ctx){ctx.setTool('arc');ctx.setPrompt('ARC — Specify start point or [3P/Center/Radius]:');}});
 })(window);

@@ -10,6 +10,33 @@
     if (!CAD || !THREE) throw new Error('SAFAR EDGE 3D: CAD core or Three.js is unavailable.');
 
 
+    // Closed triangle mesh volume in drawing mm^3. Shift coordinates to the
+    // first vertex to reduce floating-point cancellation at large coordinates.
+    function calculateClosedMeshVolume(positionValues, indexValues) {
+        if (!Array.isArray(positionValues) || positionValues.length < 36) return 0;
+        const vertexCount = Math.floor(positionValues.length / 3);
+        const indices = Array.isArray(indexValues) && indexValues.length
+            ? indexValues : Array.from({ length: vertexCount }, (_, i) => i);
+        if (indices.length < 12 || indices.length % 3 !== 0) return 0;
+        const ox = Number(positionValues[0]) || 0;
+        const oy = Number(positionValues[1]) || 0;
+        const oz = Number(positionValues[2]) || 0;
+        let sixVolume = 0;
+        for (let i = 0; i + 2 < indices.length; i += 3) {
+            const ia = Number(indices[i]) * 3;
+            const ib = Number(indices[i + 1]) * 3;
+            const ic = Number(indices[i + 2]) * 3;
+            if (![ia, ib, ic].every(k => Number.isInteger(k) && k >= 0 && k + 2 < positionValues.length)) return 0;
+            const ax = Number(positionValues[ia]) - ox, ay = Number(positionValues[ia + 1]) - oy, az = Number(positionValues[ia + 2]) - oz;
+            const bx = Number(positionValues[ib]) - ox, by = Number(positionValues[ib + 1]) - oy, bz = Number(positionValues[ib + 2]) - oz;
+            const cx = Number(positionValues[ic]) - ox, cy = Number(positionValues[ic + 1]) - oy, cz = Number(positionValues[ic + 2]) - oz;
+            sixVolume += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+        }
+        const volume = Math.abs(sixVolume / 6);
+        return Number.isFinite(volume) ? volume : 0;
+    }
+
+
     // Attach the independent engineering geometry definition after the legacy
     // CAD userData has been populated. Keep this metadata additive: existing
     // solid properties used by rendering, selection and project files remain intact.
@@ -62,6 +89,9 @@
     let mode = '3D';
     let activeStandardView = 'top';
     let activeWorkPlane = 'XY';
+    // Temporary drafting frame used only while CUTOUT captures a native profile.
+    // It is anchored to the selected solid's actual face hit, not the camera target.
+    let cutoutDrawingFrame = null;
     let orbitEnabled = false;
     let viewCube = null;
     let sidePanel = null;
@@ -1676,6 +1706,26 @@
     // The plane passes through the current view target so cursor rays always
     // intersect it instead of becoming parallel to the old fixed XY plane.
     function getDrawingFrame() {
+        // CUTOUT temporarily overrides the standard work plane with the
+        // selected solid's face plane. Return fresh vectors so callers cannot
+        // mutate the stored session frame.
+        if (cutoutDrawingFrame) {
+            const origin = cutoutDrawingFrame.origin.clone();
+            const u = cutoutDrawingFrame.u.clone();
+            const v = cutoutDrawingFrame.v.clone();
+            const normal = cutoutDrawingFrame.normal.clone();
+            const plane = new THREE.Plane()
+                .setFromNormalAndCoplanarPoint(normal, origin);
+            return {
+                name: cutoutDrawingFrame.name,
+                origin,
+                u,
+                v,
+                normal,
+                plane
+            };
+        }
+
         const definitions = {
             XY: {
                 u: new THREE.Vector3(1, 0, 0),
@@ -2355,6 +2405,40 @@
                 (profile.userData && profile.userData.type) || 'polyline'
             ).toLowerCase();
 
+            // Preserve the source profile geometry for quantity takeoff.
+            // The bounding box alone cannot distinguish L/U-shaped profiles
+            // or calculate a curved wall's centre-line length.
+            const sourceProfileData = profile.userData || {};
+            const sourceProfilePoints = Array.isArray(sourceProfileData.points)
+                ? sourceProfileData.points.map(point => ({
+                    x: Number(point.x) || 0,
+                    y: Number(point.y) || 0,
+                    z: Number(point.z) || 0
+                }))
+                : [];
+            // Do not reuse points2d here: it is scoped only inside the
+            // optional taper block above. Re-sample the source Shape so
+            // extrusion also works when taper is disabled (the normal case).
+            const profileBoundaryPoints = result.shape &&
+                typeof result.shape.getPoints === 'function'
+                ? result.shape.getPoints(48)
+                : [];
+            const profileBoundary2D = profileBoundaryPoints.map(point => ({
+                x: Number(point.x) || 0,
+                y: Number(point.y) || 0
+            }));
+            const sourceCurveData = {
+                center: sourceProfileData.center && {
+                    x: Number(sourceProfileData.center.x) || 0,
+                    y: Number(sourceProfileData.center.y) || 0,
+                    z: Number(sourceProfileData.center.z) || 0
+                },
+                radius: Number(sourceProfileData.radius) || null,
+                startAngle: Number(sourceProfileData.startAngle),
+                endAngle: Number(sourceProfileData.endAngle),
+                clockwise: sourceProfileData.clockwise === true
+            };
+
             solid.userData = {
                 type: 'solid',
                 closed: true,
@@ -2367,6 +2451,16 @@
                 radius: profileType === 'circle'
                     ? Number(profile.userData && profile.userData.radius)
                     : null,
+                // Versioned takeoff source data, in drawing millimetres.
+                measurementProfileVersion: 1,
+                measurementProfile: {
+                    type: profileType,
+                    points: sourceProfilePoints,
+                    boundary2D: profileBoundary2D,
+                    curve: sourceCurveData,
+                    sourceEntityId: profile.uuid,
+                    sourceClosed: sourceProfileData.closed === true || sourceProfileData.isClosed === true
+                },
 
                 // Phase 2C — Versioned extrusion metadata
                 extrusionMetadataVersion: 1,
@@ -2692,11 +2786,20 @@
             context().setPrompt('EXTRUDE — Enter a positive extrusion height before confirming.');
             return false;
         }
-        // Remove only temporary preview/gizmo objects before using the
-        // established solid-creation and Undo/Redo path.
+        // Commit the real solid first. Keep the preview alive if solid
+        // creation fails or throws, so the user can correct the problem
+        // without losing the in-progress extrusion.
+        const committed = extrudeSelected(finalHeight);
+        if (!committed) {
+            return false;
+        }
+
+        // Remove temporary preview/gizmo objects only after the real solid
+        // has been created successfully. clearExtrusionPreview only removes
+        // the preview objects; the committed solid remains in the scene.
         clearExtrusionPreview();
         context().setPendingCommand(null);
-        return extrudeSelected(finalHeight);
+        return true;
     }
 
     function beginExtrude(ctx) {
@@ -3519,6 +3622,887 @@
         );
     }
 
+    function registerCutoutCommand() {
+        if (CAD.getCommand('CUTOUT')) return;
+
+        let cutoutSession = null;
+
+        function createSurfaceDrawingFrame(solid) {
+            if (!solid || !global.CADPicking ||
+                typeof global.CADPicking.getIntersections !== 'function') {
+                return null;
+            }
+
+            solid.updateMatrixWorld(true);
+            const hits = global.CADPicking.getIntersections([solid]);
+            const hit = (hits || []).find(item =>
+                item && item.point && item.face && item.object
+            );
+            if (!hit) return null;
+
+            const normal = hit.face.normal.clone()
+                .applyMatrix3(
+                    new THREE.Matrix3().getNormalMatrix(hit.object.matrixWorld)
+                )
+                .normalize();
+            if (!Number.isFinite(normal.x) || normal.lengthSq() < 1e-10) {
+                return null;
+            }
+
+            const baseFrame = getDrawingFrame();
+            let u = baseFrame.u.clone()
+                .addScaledVector(normal, -baseFrame.u.dot(normal));
+
+            if (u.lengthSq() < 1e-10) {
+                u = baseFrame.v.clone()
+                    .addScaledVector(normal, -baseFrame.v.dot(normal));
+            }
+            if (u.lengthSq() < 1e-10) {
+                const fallback = Math.abs(normal.x) < 0.8
+                    ? new THREE.Vector3(1, 0, 0)
+                    : new THREE.Vector3(0, 0, 1);
+                u = fallback.addScaledVector(normal, -fallback.dot(normal));
+            }
+            u.normalize();
+
+            // Ensure u × v = normal, while retaining the base work-plane
+            // orientation wherever possible.
+            let v = new THREE.Vector3().crossVectors(normal, u).normalize();
+            if (v.dot(baseFrame.v) < 0) {
+                u.negate();
+                v.negate();
+            }
+
+            const origin = hit.point.clone();
+            const plane = new THREE.Plane()
+                .setFromNormalAndCoplanarPoint(normal, origin);
+
+            return {
+                name: baseFrame.name,
+                origin,
+                u,
+                v,
+                normal,
+                plane,
+                hitObject: hit.object,
+                faceIndex: hit.faceIndex,
+                distance: hit.distance
+            };
+        }
+
+        function finishProfile(profile) {
+            if (!cutoutSession || !profile) return;
+
+            // Disable interception before registering the completed profile.
+            window.__SAFAR_CUTOUT_PROFILE_CAPTURE = null;
+
+            const ctx = cutoutSession.ctx;
+
+            // Prevent the captured profile from being added permanently.
+            window.__SAFAR_CUTOUT_PROFILE_CAPTURE = null;
+
+            cutoutSession.profile = profile;
+
+            // Do not interpret its return value as a success flag.
+            ctx.addEntity(profile, false);
+            // The profile geometry is now committed in world coordinates.
+            // Restore the ordinary work plane before the next CAD operation.
+            cutoutDrawingFrame = null;
+
+            // Verify registration using the authoritative entity collection.
+            const registeredObjects = ctx.getObjects();
+            const isRegistered = registeredObjects.some(
+                object => object === profile || object.uuid === profile.uuid
+            );
+
+            console.log('CUTOUT ENTITY REGISTRATION:', {
+                uuid: profile.uuid,
+                isRegistered,
+                entityCount: registeredObjects.length,
+                captureHook: Boolean(window.__SAFAR_CUTOUT_PROFILE_CAPTURE)
+            });
+
+            if (!isRegistered) {
+                console.error(
+                    'CUTOUT profile was not found in the CAD entity collection.',
+                    profile
+                );
+
+                ctx.setPrompt(
+                    'CUTOUT — Profile registration failed. Check Console.'
+                );
+
+                return;
+            }
+
+            profile.visible = true;
+            profile.renderOrder = 2000;
+
+            profile.userData = Object.assign({}, profile.userData, {
+                isTemporaryCutoutProfile: true,
+                cutoutSessionProfile: true
+            });
+
+            console.log(
+                'SAFAR EDGE CUTOUT profile registered:',
+                profile.uuid,
+                'Entities:',
+                ctx.getObjects().length
+            );
+
+            profile.visible = true;
+            profile.renderOrder = 2000;
+
+            if (profile.material) {
+                const materials = Array.isArray(profile.material)
+                    ? profile.material
+                    : [profile.material];
+
+                materials.forEach(material => {
+                    if (!material) return;
+
+                    material.color.setHex(0xff00ff);
+                    material.depthTest = false;
+                    material.depthWrite = false;
+                    material.toneMapped = false;
+                    material.needsUpdate = true;
+                });
+            }
+
+            profile.userData = Object.assign({}, profile.userData, {
+                isTemporaryCutoutProfile: true
+            });
+
+            console.log(
+                'SAFAR EDGE CUTOUT temporary profile displayed:',
+                profile.uuid
+            );
+
+            const data = profile.userData || {};
+
+            const profileType =
+                data.arcData || String(data.curveType || '').toLowerCase() === 'arc'
+                    ? 'arc'
+                    : String(data.type || data.profileType || 'unknown').toLowerCase();
+
+            cutoutSession.profileType = profileType;
+
+            // Persist a feature definition on the target solid as well as the
+            // registered sketch entity. This is the first persistence layer
+            // for an editable, Revit-style CUTOUT feature.
+            const session = cutoutSession;
+            const target = session.target;
+            const frame = session.surfaceFrame;
+            const featureApi = global.SafarEdgeOCCTGeometry &&
+                global.SafarEdgeOCCTGeometry.cutoutFeatures;
+            if (!featureApi || typeof featureApi.create !== 'function') {
+                ctx.setPrompt('CUTOUT — Common feature manager is unavailable. Profile retained; check Console.');
+                console.error('SAFAR EDGE CUTOUT feature manager is unavailable.');
+                return;
+            }
+            const featureDefinition = featureApi.create({
+                profile,
+                target,
+                workPlane: frame
+            });
+
+            profile.userData = Object.assign({}, profile.userData, {
+                isPersistentCutoutProfile: true,
+                cutoutFeatureId: featureDefinition.id,
+                cutoutFeature: featureDefinition
+            });
+
+            if (target) {
+                target.userData = Object.assign({}, target.userData);
+                const existingFeatures = Array.isArray(target.userData.cutoutFeatures)
+                    ? target.userData.cutoutFeatures.filter(
+                        item => item && item.id !== featureDefinition.id
+                    )
+                    : [];
+                existingFeatures.push(featureDefinition);
+                target.userData.cutoutFeatures = existingFeatures;
+            }
+
+            // addEntity() marked the drawing dirty before the feature metadata
+            // was attached. Mark it dirty again so the feature definition is
+            // included in the next project/recovery save.
+            if (global.SafarEdgeProjectFiles &&
+                typeof global.SafarEdgeProjectFiles.markDirty === 'function') {
+                global.SafarEdgeProjectFiles.markDirty();
+            }
+
+            session.featureDefinition = featureDefinition;
+
+            console.log('SAFAR EDGE CUTOUT feature definition stored:', {
+                featureId: featureDefinition.id,
+                targetSolidId: featureDefinition.targetSolidId,
+                profileId: featureDefinition.profileId,
+                profileType: featureDefinition.profileType,
+                targetFeatureCount: target && target.userData.cutoutFeatures.length
+            });
+
+            console.log('SAFAR EDGE CUTOUT profile captured:', {
+                type: profileType,
+                uuid: profile.uuid,
+                userData: data,
+                position: profile.position?.toArray(),
+                rotation: profile.rotation?.toArray(),
+                geometryType: profile.geometry?.type
+            });
+
+            // CIRCLE, RECTANGLE, ARC and closed PLINE profiles continue to the depth stage.
+            // ARC additionally asks for the width of the rounded slot.
+            if (!['circle', 'rect', 'rectangle', 'arc', 'polyline', 'pline'].includes(profileType)) {
+                ctx.setPendingCommand(null);
+                cutoutDrawingFrame = null;
+                cutoutSession = null;
+                ctx.setPrompt(
+                    'CUTOUT — Supported profiles are CIRCLE, RECTANGLE, ARC and closed PLINE. ' +
+                    'Your sketch has been retained.'
+                );
+                return;
+            }
+
+            if (profileType === 'arc') {
+                ctx.setPrompt('CUTOUT — ARC mode [SLOT/CHORD]:');
+                ctx.setPendingCommand({
+                    name: 'CUTOUT_ARC_MODE',
+                    onText(upper, raw) {
+                        const mode = String(raw || '').trim().toUpperCase();
+                        if (mode !== 'SLOT' && mode !== 'S' && mode !== 'CHORD' && mode !== 'C') {
+                            ctx.setPrompt('CUTOUT — Choose SLOT or CHORD:');
+                            return true;
+                        }
+                        cutoutSession.arcCutoutMode = (mode === 'SLOT' || mode === 'S') ? 'SLOT' : 'CHORD';
+                        const feature = cutoutSession.featureDefinition;
+                        if (feature) {
+                            const changes = { arcCutoutMode: cutoutSession.arcCutoutMode,
+                                parameters: Object.assign({}, feature.parameters || {}, { arcCutoutMode: cutoutSession.arcCutoutMode }) };
+                            const api = global.SafarEdgeOCCTGeometry && global.SafarEdgeOCCTGeometry.cutoutFeatures;
+                            Object.assign(feature, api && api.update ? api.update(feature, changes) : Object.assign({}, feature, changes));
+                            profile.userData = Object.assign({}, profile.userData, { arcCutoutMode: cutoutSession.arcCutoutMode, cutoutFeature: feature });
+                            const list = target && target.userData && target.userData.cutoutFeatures;
+                            const index = Array.isArray(list) ? list.findIndex(item => item && item.id === feature.id) : -1;
+                            if (index >= 0) list[index] = feature;
+                        }
+                        if (cutoutSession.arcCutoutMode === 'CHORD') {
+                            promptForCutoutDepth(ctx);
+                            return true;
+                        }
+                        promptForArcSlotWidth(ctx);
+                        return true;
+                    },
+                    onEnter() {
+                        ctx.setPendingCommand(null); cutoutDrawingFrame = null; cutoutSession = null;
+                        ctx.setPrompt('CUTOUT cancelled. The persistent ARC sketch has been retained.');
+                    }
+                });
+                return;
+            }
+
+            promptForCutoutDepth(ctx);
+        }
+
+        function promptForArcSlotWidth(ctx) {
+            ctx.setPrompt('CUTOUT — Specify ARC slot width:');
+            ctx.setPendingCommand({
+                name: 'CUTOUT_SLOT_WIDTH',
+                onText(upper, raw) {
+                    const width = Number(String(raw || '').trim());
+                    if (!Number.isFinite(width) || width <= 0) {
+                        ctx.setPrompt('CUTOUT — Enter a positive ARC slot width:'); return true;
+                    }
+                    const arcData = cutoutSession.profile.userData && cutoutSession.profile.userData.arcData;
+                    const radius = Number(arcData && arcData.radius);
+                    if (Number.isFinite(radius) && width >= radius * 2) {
+                        ctx.setPrompt('CUTOUT — Slot width must be smaller than twice the ARC radius. Enter width again:'); return true;
+                    }
+                    cutoutSession.slotWidth = width;
+                    const feature = cutoutSession.featureDefinition;
+                    if (feature) {
+                        const changes = { slotWidth: width, profileData: Object.assign({}, feature.profileData, { slotWidth: width }) };
+                        const api = global.SafarEdgeOCCTGeometry && global.SafarEdgeOCCTGeometry.cutoutFeatures;
+                        Object.assign(feature, api && api.update ? api.update(feature, changes) : Object.assign({}, feature, changes));
+                        cutoutSession.profile.userData = Object.assign({}, cutoutSession.profile.userData, { cutoutSlotWidth: width, cutoutFeature: feature });
+                        const list = cutoutSession.target && cutoutSession.target.userData && cutoutSession.target.userData.cutoutFeatures;
+                        const index = Array.isArray(list) ? list.findIndex(item => item && item.id === feature.id) : -1;
+                        if (index >= 0) list[index] = feature;
+                        if (global.SafarEdgeProjectFiles && global.SafarEdgeProjectFiles.markDirty) global.SafarEdgeProjectFiles.markDirty();
+                    }
+                    promptForCutoutDepth(ctx); return true;
+                },
+                onEnter() { ctx.setPendingCommand(null); cutoutDrawingFrame = null; cutoutSession = null; ctx.setPrompt('CUTOUT cancelled. The persistent ARC sketch has been retained.'); }
+            });
+        }
+
+        function promptForCutoutDepth(ctx) {
+            ctx.setPrompt(
+                'CUTOUT — Enter depth, THROUGH (selected solid), or ALL (all intersected solids):'
+            );
+
+            ctx.setPendingCommand({
+                name: 'CUTOUT_DEPTH',
+
+                onText(upper, raw) {
+                    const value = String(raw || '').trim().toUpperCase();
+                    let options;
+
+                    if (value === 'ALL' || value === 'A') {
+                        options = { mode: 'ALL' };
+                    } else if (value === 'THROUGH' || value === 'THROUGH ALL' || value === 'T') {
+                        options = { mode: 'THROUGH_ALL' };
+                    } else {
+                        const depth = Number(value);
+                        if (!Number.isFinite(depth) || depth <= 0) {
+                            ctx.setPrompt(
+                                'CUTOUT — Enter a positive depth, THROUGH/T, or ALL/A.'
+                            );
+                            return true;
+                        }
+                        options = { mode: 'DEPTH', depth: depth };
+                    }
+
+                    if (cutoutSession && cutoutSession.slotWidth) options.slotWidth = cutoutSession.slotWidth;
+                    if (cutoutSession && cutoutSession.arcCutoutMode) options.arcCutoutMode = cutoutSession.arcCutoutMode;
+
+                    ctx.setPendingCommand(null);
+                    executeCutoutBoolean(options);
+                    return true;
+                },
+
+                onEnter() {
+                    ctx.setPendingCommand(null);
+                    cutoutDrawingFrame = null;
+                    cutoutSession = null;
+                    ctx.setPrompt(
+                        'CUTOUT cancelled. The persistent profile sketch has been retained.'
+                    );
+                }
+            });
+        }
+
+        async function executeCutoutBoolean(options) {
+            const session = cutoutSession;
+            if (!session || !session.target || !session.profile) {
+                ctxFallbackPrompt('CUTOUT — Session data is missing. The profile was retained.');
+                return;
+            }
+
+            const ctx = session.ctx;
+            const target = session.target;
+            const profile = session.profile;
+            const frame = session.surfaceFrame;
+
+            // ALL is a multi-solid operation. Reuse the OCCT profile adapters
+            // so CIRCLE, RECTANGLE, ARC and closed PLINE share one projection
+            // direction and one depth across every candidate solid.
+            if (String(options && options.mode || '').toUpperCase() === 'ALL') {
+                const geometryApi = global.SafarEdgeOCCTGeometry;
+                const featureApi = geometryApi && geometryApi.cutoutFeatures;
+                // ARC sketches may also carry a generic drawing type (for example
+                // 'polyline') for their display geometry. The analytic arcData is
+                // authoritative for CUTOUT and must win over that display type.
+                const profileType = String(profile.userData &&
+                    (profile.userData.arcData || String(profile.userData.curveType || '').toLowerCase() === 'arc'
+                        ? 'ARC'
+                        : (profile.userData.type || profile.userData.profileType || '')) || '').toUpperCase();
+                const supportedAllProfiles = ['CIRCLE', 'RECT', 'RECTANGLE', 'ARC', 'POLYLINE', 'PLINE'];
+                if (supportedAllProfiles.indexOf(profileType) < 0) {
+                    ctx.setPrompt('CUTOUT ALL — Unsupported profile type: ' + (profileType || 'unknown') + '. Use CIRCLE, RECTANGLE, ARC or closed PLINE.');
+                    return;
+                }
+                if (!featureApi || typeof featureApi.create !== 'function' ||
+                    typeof featureApi.apply !== 'function' ||
+                    typeof geometryApi.validateSolid !== 'function') {
+                    ctx.setPrompt('CUTOUT ALL — Required OCCT feature APIs are unavailable.');
+                    return;
+                }
+                const candidates = (ctx.getObjects ? ctx.getObjects() : [])
+                    .filter(object => object && object !== profile && object.isMesh &&
+                        object.geometry && object.userData && object.userData.is3D === true &&
+                        (object === target || object.userData.type === 'solid'));
+                const normal = frame && frame.normal ? frame.normal.clone().normalize() : null;
+                if (!normal) { ctx.setPrompt('CUTOUT ALL — Selected face direction is unavailable.'); return; }
+                const direction = normal.clone().negate();
+                const origin = frame.origin && frame.origin.isVector3
+                    ? frame.origin.clone()
+                    : (profile.userData.points || []).reduce((sum, point) =>
+                        sum.add(new global.THREE.Vector3(point.x, point.y, point.z)), new global.THREE.Vector3())
+                        .multiplyScalar(1 / Math.max(1, (profile.userData.points || []).length));
+                let maxDistance = 0;
+                const candidateBounds = [];
+                candidates.forEach(object => {
+                    object.updateMatrixWorld(true);
+                    const box = new global.THREE.Box3().setFromObject(object);
+                    if (box.isEmpty()) return;
+                    const corners = [];
+                    for (let x = 0; x < 2; x++) for (let y = 0; y < 2; y++) for (let z = 0; z < 2; z++) {
+                        corners.push(new global.THREE.Vector3(
+                            x ? box.max.x : box.min.x, y ? box.max.y : box.min.y, z ? box.max.z : box.min.z));
+                    }
+                    const projections = corners.map(point => point.sub(origin).dot(direction));
+                    const min = Math.min.apply(null, projections);
+                    const max = Math.max.apply(null, projections);
+                    if (max > 0) maxDistance = Math.max(maxDistance, max);
+                    candidateBounds.push({ object, min, max });
+                });
+                const epsilon = Math.max(0.05, Math.min(1, maxDistance * 1e-5));
+                const sharedDepth = maxDistance + epsilon * 4;
+                if (!Number.isFinite(sharedDepth) || sharedDepth <= epsilon) {
+                    ctx.setPrompt('CUTOUT ALL — No solids were found along the cutting direction.');
+                    return;
+                }
+                ctx.setPrompt('CUTOUT ALL — Testing ' + candidateBounds.length + ' candidate solids…');
+                const prepared = [];
+                try {
+                    for (const entry of candidateBounds) {
+                        if (entry.max <= epsilon || entry.min >= sharedDepth) continue;
+                        const candidate = entry.object;
+                        const definition = featureApi.create({ target: candidate, profile: profile, workPlane: frame });
+                        const result = await featureApi.apply(candidate, profile, definition, {
+                            mode: 'DEPTH', depth: sharedDepth,
+                            faceNormal: { x: normal.x, y: normal.y, z: normal.z },
+                            slotWidth: options.slotWidth || (cutoutSession && cutoutSession.slotWidth),
+                            arcCutoutMode: options.arcCutoutMode || (cutoutSession && cutoutSession.arcCutoutMode) || 'SLOT',
+                            allSolids: true
+                        });
+                        if (!result || result.ok !== true || !result.mesh) {
+                            throw new Error('OCCT failed while testing solid ' + (candidate.name || candidate.uuid));
+                        }
+                        const before = await geometryApi.validateSolid(candidate);
+                        const after = await geometryApi.validateSolid(result.mesh);
+                        const volumeTolerance = Math.max(1e-7, Math.abs(before.volume || 0) * 1e-8);
+                        if (!before.valid || !after.valid) {
+                            if (result.mesh.geometry && result.mesh.geometry.dispose) result.mesh.geometry.dispose();
+                            throw new Error('CUTOUT ALL produced invalid geometry for ' + (candidate.name || candidate.uuid));
+                        }
+                        if (Number.isFinite(before.volume) && Number.isFinite(after.volume) &&
+                            before.volume - after.volume > volumeTolerance) {
+                            const replacement = result.mesh;
+                            replacement.position.set(0, 0, 0);
+                            replacement.rotation.set(0, 0, 0);
+                            replacement.scale.set(1, 1, 1);
+                            replacement.updateMatrixWorld(true);
+                            replacement.uuid = candidate.uuid;
+                            replacement.name = candidate.name || 'CUTOUT Solid';
+                            replacement.userData = Object.assign({}, candidate.userData, replacement.userData || {}, {
+                                type: 'solid', is3D: true, closed: true,
+                                geometryEngine: 'occt-wasm', booleanOperation: 'cutout-all',
+                                occtOriginalVolume: Number(candidate.userData.occtOriginalVolume) || Number(before.volume) || 0,
+                                occtVolume: Number(after.volume) || Number(result.volume) || 0,
+                                cutoutFeatures: Array.isArray(candidate.userData.cutoutFeatures)
+                                    ? candidate.userData.cutoutFeatures.slice() : []
+                            });
+                            const featureId = profile.userData.cutoutFeatureId || profile.uuid;
+                            const featureRecord = Object.assign({}, definition, {
+                                status: 'APPLIED', depthMode: 'ALL', depth: sharedDepth,
+                                resultVolume: after.volume, appliedAt: new Date().toISOString()
+                            });
+                            replacement.userData.cutoutFeatures.push(featureRecord);
+                            prepared.push({ before: candidate, after: replacement, result });
+                        } else if (result.mesh.geometry && result.mesh.geometry.dispose) {
+                            result.mesh.geometry.dispose();
+                        }
+                    }
+                    if (!prepared.length) throw new Error('The ' + profileType + ' cutter did not intersect any candidate solid. Check its position, size and projection direction.');
+                    if (typeof ctx.recordReplace !== 'function') throw new Error('CAD history does not expose recordReplace().');
+                    const beforeObjects = prepared.map(item => item.before).concat([profile]);
+                    const afterObjects = prepared.map(item => item.after);
+                    beforeObjects.forEach(object => ctx.removeEntity(object));
+                    afterObjects.forEach(object => ctx.addEntity(object, false));
+                    ctx.recordReplace(beforeObjects, afterObjects);
+                    if (typeof ctx.setSelection === 'function') ctx.setSelection(afterObjects);
+                    if (global.SafarEdgeProjectFiles && global.SafarEdgeProjectFiles.markDirty) global.SafarEdgeProjectFiles.markDirty();
+                    console.log('SAFAR EDGE CUTOUT ALL APPLIED:', {
+                        profileId: profile.uuid, profileType: profileType,
+                        candidateCount: candidateBounds.length, affectedCount: prepared.length,
+                        sharedDepth, affectedIds: prepared.map(item => item.before.uuid),
+                        nativeProfileType: profileType,
+                        booleanAdapterProfileTypes: prepared.map(item => item.result && item.result.profileType)
+                    });
+                    cutoutDrawingFrame = null;
+                    cutoutSession = null;
+                    ctx.setPrompt('CUTOUT ALL complete (' + profileType + ') — ' + prepared.length + ' intersected solid(s) cut.');
+                } catch (allError) {
+                    prepared.forEach(item => {
+                        if (item.after && item.after.geometry && item.after.geometry.dispose) item.after.geometry.dispose();
+                    });
+                    throw allError;
+                }
+                return;
+            }
+
+            if (!global.SafarEdgeOCCTGeometry ||
+                typeof global.SafarEdgeOCCTGeometry.cutoutFromProfile !== 'function') {
+                ctx.setPrompt(
+                    'CUTOUT — OCCT profile Boolean engine is unavailable. Check Console.'
+                );
+                return;
+            }
+
+            ctx.setPrompt('CUTOUT — Building exact OCCT cutter and calculating Boolean…');
+
+            try {
+                // Preserve the pre-first-CUTOUT source mesh once. The snapshot is
+                // world-space because OCCT result meshes are stored at identity.
+                // Every later CUTOUT keeps this same baseline for ordered rebuilds.
+                const originalUserData = JSON.parse(
+                    JSON.stringify(target.userData || {})
+                );
+                let cutoutSourceSnapshot = originalUserData.cutoutSourceSnapshot || null;
+                if (!cutoutSourceSnapshot) {
+                    target.updateMatrixWorld(true);
+                    const sourceGeometry = target.geometry;
+                    const sourcePosition = sourceGeometry && sourceGeometry.getAttribute
+                        ? sourceGeometry.getAttribute('position')
+                        : null;
+                    if (!sourcePosition || sourcePosition.count < 4) {
+                        throw new Error(
+                            'CUTOUT cannot preserve its source solid: the target has no usable position geometry.'
+                        );
+                    }
+                    const sourceIndex = sourceGeometry.index;
+                    const sourceTriangleCount = sourceIndex
+                        ? Math.floor(sourceIndex.count / 3)
+                        : Math.floor(sourcePosition.count / 3);
+                    if (!sourceTriangleCount || sourceTriangleCount > 20000) {
+                        throw new Error(
+                            'CUTOUT source preservation requires 1–20,000 triangles; this solid has ' +
+                            sourceTriangleCount + '.'
+                        );
+                    }
+                    const worldVertex = new global.THREE.Vector3();
+                    const sourcePositions = [];
+                    for (let i = 0; i < sourcePosition.count; i++) {
+                        worldVertex.fromBufferAttribute(sourcePosition, i)
+                            .applyMatrix4(target.matrixWorld);
+                        sourcePositions.push(worldVertex.x, worldVertex.y, worldVertex.z);
+                    }
+                    const sourceUserData = Object.assign({}, originalUserData);
+                    delete sourceUserData.cutoutFeatures;
+                    delete sourceUserData.cutoutSourceSnapshot;
+                    delete sourceUserData.booleanOperation;
+                    delete sourceUserData.occtVolume;
+                    delete sourceUserData.occtSolidCount;
+                    cutoutSourceSnapshot = {
+                        schemaVersion: 1,
+                        coordinateSpace: 'WORLD',
+                        position: sourcePositions,
+                        index: sourceIndex ? Array.from(sourceIndex.array) : null,
+                        vertexCount: sourcePosition.count,
+                        triangleCount: sourceTriangleCount,
+                        sourceVolume: calculateClosedMeshVolume(
+                            sourcePositions,
+                            sourceIndex ? Array.from(sourceIndex.array) : null
+                        ),
+                        sourceSolidId: target.uuid,
+                        sourceName: target.name || 'CUTOUT Source Solid',
+                        sourceUserData: sourceUserData,
+                        createdAt: new Date().toISOString()
+                    };
+                    originalUserData.cutoutSourceSnapshot = cutoutSourceSnapshot;
+                }
+
+                const featureApi = global.SafarEdgeOCCTGeometry.cutoutFeatures;
+                if (!featureApi || typeof featureApi.apply !== 'function') {
+                    throw new Error('Common CUTOUT feature manager is unavailable.');
+                }
+                const result = await featureApi.apply(
+                    target,
+                    profile,
+                    session.featureDefinition,
+                    Object.assign({}, options, {
+                        faceNormal: frame && frame.normal
+                            ? { x: frame.normal.x, y: frame.normal.y, z: frame.normal.z }
+                            : undefined
+                    })
+                );
+
+                if (!result || result.ok !== true || !result.mesh) {
+                    throw new Error('OCCT did not return a valid CUTOUT result mesh.');
+                }
+
+                const replacement = result.mesh;
+
+                // The OCCT tessellation is already expressed in world coordinates.
+                // Keep the replacement at identity transform to avoid applying the
+                // source solid's transform a second time.
+                replacement.position.set(0, 0, 0);
+                replacement.rotation.set(0, 0, 0);
+                replacement.scale.set(1, 1, 1);
+                replacement.updateMatrix();
+                replacement.updateMatrixWorld(true);
+
+                replacement.uuid = target.uuid;
+                replacement.name = target.name || 'CUTOUT Solid';
+                replacement.userData = Object.assign(
+                    {},
+                    originalUserData,
+                    replacement.userData || {},
+                    {
+                        type: 'solid',
+                        closed: true,
+                        is3D: true,
+                        geometryEngine: 'occt-wasm',
+                        booleanOperation: 'cutout',
+                        occtVolume: result.volume,
+                        occtOriginalVolume: Number(cutoutSourceSnapshot && cutoutSourceSnapshot.sourceVolume) || 0,
+                        occtSolidCount: result.solidCount,
+                        cutoutFeatures: Array.isArray(originalUserData.cutoutFeatures)
+                            ? originalUserData.cutoutFeatures
+                            : []
+                    }
+                );
+
+                const featureId = profile.userData.cutoutFeatureId;
+                const features = replacement.userData.cutoutFeatures || [];
+                const featureIndex = features.findIndex(item => item && item.id === featureId);
+                if (featureIndex >= 0) {
+                    const featureApi = global.SafarEdgeOCCTGeometry &&
+                        global.SafarEdgeOCCTGeometry.cutoutFeatures;
+                    const appliedChanges = {
+                        status: 'APPLIED',
+                        sourceSnapshotVersion: 1,
+                        sourceSnapshotRef: 'cutoutSourceSnapshot',
+                        depthMode: result.mode,
+                        depth: result.depth,
+                        resultVolume: result.volume,
+                        solidCount: result.solidCount,
+                        result: {
+                            volume: result.volume,
+                            solidCount: result.solidCount,
+                            profileType: result.profileType,
+                            exactAnalyticProfile: result.exactAnalyticProfile === true
+                        },
+                        appliedAt: new Date().toISOString(),
+                        lastError: null
+                    };
+                    features[featureIndex] = featureApi && typeof featureApi.update === 'function'
+                        ? featureApi.update(features[featureIndex], appliedChanges)
+                        : Object.assign({}, features[featureIndex], appliedChanges);
+                }
+                replacement.userData.cutoutFeatures = features;
+
+                // Replace the source solid and consume the temporary profile in
+                // one history operation. Undo restores both original objects;
+                // Redo removes both and restores the cut solid. The editable
+                // feature definition remains on replacement.userData.cutoutFeatures.
+                if (typeof ctx.recordReplace !== 'function') {
+                    throw new Error(
+                        'CAD history does not expose recordReplace(); refusing to remove the source solid or profile without Undo/Redo tracking.'
+                    );
+                }
+
+                ctx.removeEntity(target);
+                ctx.removeEntity(profile);
+                ctx.addEntity(replacement, false);
+                ctx.recordReplace([target, profile], [replacement]);
+
+                if (typeof ctx.setSelection === 'function') {
+                    ctx.setSelection([replacement]);
+                }
+
+                if (global.SafarEdgeProjectFiles &&
+                    typeof global.SafarEdgeProjectFiles.markDirty === 'function') {
+                    global.SafarEdgeProjectFiles.markDirty();
+                }
+
+                console.log('SAFAR EDGE CUTOUT BOOLEAN APPLIED:', {
+                    targetId: target.uuid,
+                    profileId: profile.uuid,
+                    profileRemoved: !ctx.getObjects().some(object =>
+                        object === profile || object.uuid === profile.uuid
+                    ),
+                    featureId: featureId,
+                    profileType: result.profileType,
+                    mode: result.mode,
+                    depth: result.depth,
+                    resultVolume: result.volume,
+                    solidCount: result.solidCount,
+                    exactAnalyticProfile: result.exactAnalyticProfile,
+                    replacement
+                });
+
+                cutoutDrawingFrame = null;
+                cutoutSession = null;
+                ctx.setPrompt(
+                    'CUTOUT complete — OCCT Boolean applied. ' +
+                    'The temporary profile was removed; its feature definition is retained.'
+                );
+            } catch (error) {
+                const feature = session.featureDefinition;
+                if (feature) {
+                    feature.status = 'PROFILE_DEFINED';
+                    feature.lastError = String(error && error.message || error);
+                    const targetFeatures = target.userData &&
+                        Array.isArray(target.userData.cutoutFeatures)
+                        ? target.userData.cutoutFeatures
+                        : [];
+                    const index = targetFeatures.findIndex(item => item && item.id === feature.id);
+                    if (index >= 0) targetFeatures[index] = feature;
+                }
+
+                if (global.SafarEdgeProjectFiles &&
+                    typeof global.SafarEdgeProjectFiles.markDirty === 'function') {
+                    global.SafarEdgeProjectFiles.markDirty();
+                }
+
+                console.error('SAFAR EDGE CUTOUT Boolean failed:', error);
+                ctx.setPrompt(
+                    'CUTOUT failed — ' + (error && error.message ? error.message : String(error)) +
+                    '. The original solid and persistent profile are retained.'
+                );
+            }
+        }
+
+        function ctxFallbackPrompt(message) {
+            const activeContext = cutoutSession && cutoutSession.ctx;
+            if (activeContext) activeContext.setPrompt(message);
+            else console.error(message);
+        }
+
+        CAD.registerCommand({
+            name: 'CUTOUT',
+            aliases: ['COU'],
+            desc: 'Create a cutout using a native drawing profile.',
+            category: '3d',
+
+            execute(ctx) {
+                const selected = Array.from(
+                    new Set(ctx.getSelectedObjects() || [])
+                ).filter(object =>
+                    object &&
+                    object.geometry &&
+                    object.userData &&
+                    String(object.userData.type || '').toLowerCase() === 'solid'
+                );
+
+                if (selected.length !== 1) {
+                    ctx.setPrompt(
+                        'CUTOUT — Select exactly one 3D solid, then run CUTOUT.'
+                    );
+                    return;
+                }
+
+                // Start from the ordinary work plane so a previous interrupted
+                // CUTOUT session cannot become the basis for this new frame.
+                cutoutDrawingFrame = null;
+
+                // Anchor the native drawing commands to the actual face under
+                // the pointer at CUTOUT start. CADPicking uses the live viewport
+                // pointer, so keep the target restricted to the selected solid.
+                const surfaceFrame = createSurfaceDrawingFrame(selected[0]);
+                if (!surfaceFrame) {
+                    cutoutDrawingFrame = null;
+                    ctx.setPrompt(
+                        'CUTOUT — Move the pointer over the selected solid face and run CUTOUT again.'
+                    );
+                    return;
+                }
+                cutoutDrawingFrame = surfaceFrame;
+
+                console.log('SAFAR EDGE CUTOUT surface frame:', {
+                    origin: surfaceFrame.origin.toArray(),
+                    u: surfaceFrame.u.toArray(),
+                    v: surfaceFrame.v.toArray(),
+                    normal: surfaceFrame.normal.toArray(),
+                    faceIndex: surfaceFrame.faceIndex,
+                    hitDistance: surfaceFrame.distance
+                });
+
+                cutoutSession = {
+                    ctx: ctx,
+                    target: selected[0],
+                    profile: null,
+                    profileType: null,
+                    slotWidth: null,
+                    surfaceFrame: surfaceFrame
+                };
+
+                ctx.setPrompt(
+                    'CUTOUT — Enter profile command [CIRCLE/RECTANGLE/ARC/PLINE]:'
+                );
+
+                ctx.setPendingCommand({
+                    name: 'CUTOUT_PROFILE_COMMAND',
+
+                    onText(upper, raw) {
+                        const commandName = String(raw || '')
+                            .trim()
+                            .toUpperCase();
+
+                        const allowed = [
+                            'CIRCLE',
+                            'RECTANG',
+                            'RECTANGLE',
+                            'ARC',
+                            'PLINE',
+                            'POLYLINE'
+                        ];
+
+                        const command = CAD.getCommand(commandName);
+
+                        if (!command || !allowed.includes(command.name)) {
+                            const matches = CAD.getCommands()
+                                .filter(item =>
+                                    allowed.includes(item.name) &&
+                                    item.name.startsWith(commandName)
+                                )
+                                .map(item => item.name);
+
+                            ctx.setPrompt(
+                                'CUTOUT — Choose CIRCLE, RECTANGLE, ARC or PLINE.' +
+                                (matches.length
+                                    ? ' Suggestions: ' + matches.join(', ')
+                                    : '')
+                            );
+
+                            return true;
+                        }
+
+                        ctx.setPendingCommand(null);
+
+                        window.__SAFAR_CUTOUT_PROFILE_CAPTURE = {
+                            onProfile: finishProfile
+                        };
+
+                        ctx.setPrompt(
+                            'CUTOUT — Draw the profile using the normal drawing prompts.'
+                        );
+
+                        try {
+                            CAD.executeCommand(command.name, ctx);
+                        } catch (error) {
+                            window.__SAFAR_CUTOUT_PROFILE_CAPTURE = null;
+                            cutoutDrawingFrame = null;
+                            cutoutSession = null;
+
+                            console.error(
+                                'SAFAR EDGE CUTOUT profile command failed:',
+                                error
+                            );
+
+                            ctx.setPrompt(
+                                'CUTOUT — Could not start drawing command: ' +
+                                error.message
+                            );
+                        }
+
+                        return true;
+                    },
+
+                    onEnter() {
+                        window.__SAFAR_CUTOUT_PROFILE_CAPTURE = null;
+                        cutoutDrawingFrame = null;
+                        cutoutSession = null;
+                        ctx.setPendingCommand(null);
+                        ctx.setPrompt('CUTOUT cancelled.');
+                    }
+                });
+            }
+        });
+    }
+
     function initialize() {
         bindNavigation();
         if (!global.document.documentElement.dataset.safarExtrudePreviewEscapeBound) {
@@ -3536,6 +4520,7 @@
         if (!environmentReady) { environmentReady = true; loadEnvironment('Studio softbox'); }
         setViewVisible(true);
         register3DEditCommands();
+        registerCutoutCommand();
         applySavedMaterialPresets();
         rebuildSolidEdgesAfterRestore();
         applySolidDisplay();

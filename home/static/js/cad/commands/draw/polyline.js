@@ -136,8 +136,11 @@
 
         const material =
             new THREE.LineBasicMaterial({
-                color: 0x00ffff,
-                linewidth: 1.5
+                color: 0xff00ff,
+                linewidth: 2.5,
+                depthTest: false,
+                depthWrite: false,
+                toneMapped: false
             });
 
         const preview = new THREE.Line(geometry, material);
@@ -166,6 +169,11 @@
                     ...state.currentPoints,
                     state.currentPoints[0].clone()
                 ];
+                // CUTOUT intercepts addEntity() and installs its next prompt
+                // while commit() registers this profile. Finish the native
+                // PLINE tool first so its active-tool option handler cannot
+                // consume the subsequent CUTOUT depth value as a command.
+                const isCutoutProfile = Boolean(global.__SAFAR_CUTOUT_PROFILE_CAPTURE);
 
                 // Reset before registering the closed entity so a later
                 // finish callback cannot register this chain again.
@@ -175,12 +183,19 @@
                     isDrawing: false,
                     toolStep: 0
                 });
-                commit(points, context);
 
-                // Keep POLYLINE active, but clear the committed chain so
-                // onFinish cannot commit the same vertices a second time.
+                if (isCutoutProfile) {
+                    context.finishCurrentTool();
+                }
+
+                commit(points, context);
                 context.clearPreview();
-                context.setPrompt('PLINE — Pick start point:');
+
+                // Ordinary PLINE remains active for another chain. During
+                // CUTOUT, do not overwrite the pending CUTOUT_DEPTH prompt.
+                if (!isCutoutProfile) {
+                    context.setPrompt('PLINE — Pick start point:');
+                }
 
             } else {
 
