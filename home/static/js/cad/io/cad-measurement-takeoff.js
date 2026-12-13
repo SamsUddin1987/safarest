@@ -177,14 +177,20 @@
     }
 
     function ensureHeaders(sheet, order) {
-        if (headerMatches(sheet)) return false;
-        if (legacyHeaderMatches(sheet)) {
-            HEADERS.forEach((heading, col) => writeCell(order, 0, col, heading));
-            return true;
+        let changed = false;
+
+        if (!headerMatches(sheet)) {
+            if (legacyHeaderMatches(sheet)) {
+                HEADERS.forEach((heading, col) => writeCell(order, 0, col, heading));
+                changed = true;
+            } else if (!hasSheetContent(sheet)) {
+                HEADERS.forEach((heading, col) => writeCell(order, 0, col, heading));
+                changed = true;
+            } else {
+                return false;
+            }
         }
-        if (hasSheetContent(sheet)) return false;
-        HEADERS.forEach((heading, col) => writeCell(order, 0, col, heading));
-        return true;
+        return changed;
     }
 
     function getEntityKind(object) {
@@ -885,7 +891,6 @@
                             length, width, height: portionHeight,
                             quantity: mround(length * width * portionHeight, quantityStep),
                             unit: VOLUME_UNITS[targetUnit] || 'm³',
-                            remarks: 'Original surface measurement'
                         });
                     });
                 } else {
@@ -998,7 +1003,7 @@
                     }
                     deductionRows.push({
                         slNo: 0,
-                        description: layer + ' — CUTOUT DEDUCTION',
+                        description: layer + ' — Deduct opening',
                         nos: 1,
                         nosFactor: Math.abs(factor - 1) < 1e-10 ? '' : factor,
                         length: dl,
@@ -1006,7 +1011,6 @@
                         height: dh,
                         quantity: deductionQuantity,
                         unit: VOLUME_UNITS[targetUnit] || 'm³',
-                        remarks: 'Boolean cutout: ' + String(feature.profileType || 'profile')
                     });
                 });
             });
@@ -1017,15 +1021,52 @@
             rows.length = 0;
             rows.push(...normalRows, ...restoredRows, ...deductionRows);
         }
-        rows.forEach((row,index)=>{
-            row.slNo=index+1;
-            ['nos','nosFactor','length','width','height','quantity'].forEach(key=>{
+        // FINAL COMMON NORMALISATION: run the exact same configured rounding
+        // method/increments over every output row, including restored original
+        // portions and Boolean cutout deductions. This is deliberately centralised
+        // so a future row-generation branch cannot bypass the measurement settings.
+
+        // COMMON FINAL ROUNDING FOR ALL MEASUREMENT ROWS
+        // Applies equally to regular solid portions and cutout deductions.
+        rows.forEach((row, index) => {
+            row.slNo = index + 1;
+
+            // Measurement dimensions use the same configured increment.
+            ['length', 'width', 'height', 'nosFactor'].forEach(key => {
                 if (row[key] === '' || row[key] == null) return;
+
                 const value = Number(row[key]);
-                if (Number.isFinite(value)) row[key] = Number(value.toPrecision(12));
+                if (!Number.isFinite(value)) return;
+
+                const rounded = mround(value, measurementStep);
+                row[key] = Number(Number(rounded).toPrecision(14));
             });
+
+            // Quantity uses the configured quantity increment for every row.
+            if (row.quantity !== '' && row.quantity != null) {
+                const quantity = Number(row.quantity);
+
+                if (Number.isFinite(quantity)) {
+                    const roundedQuantity = mround(quantity, quantityStep);
+                    row.quantity = Number(Number(roundedQuantity).toPrecision(14));
+                }
+            }
+
+            // Nos is a count, not a measurement. Preserve its original value.
+            if (row.nos !== '' && row.nos != null) {
+                row.nos = Number(row.nos);
+            }
+
+            // Hide Nos (Factor) when it equals exactly 1.
             if (Number.isFinite(Number(row.nosFactor)) &&
-                Math.abs(Number(row.nosFactor)-1) < 1e-10) row.nosFactor = '';
+                Math.abs(Number(row.nosFactor) - 1) < 1e-10) {
+                row.nosFactor = '';
+            }
+
+            // Avoid displaying negative zero.
+            if (Number(row.quantity) === 0) {
+                row.quantity = 0;
+            }
         });
         return rows;
     }
@@ -1053,8 +1094,7 @@
             if (!description || !Number.isFinite(length) || !Number.isFinite(width)) continue;
             const key = [description, length, width].join('|');
             preserved.set(key, {
-                unit: getCell(sheet, row, isLegacy ? 7 : 8) || '',
-                remarks: getCell(sheet, row, isLegacy ? 8 : 9) || ''
+                unit: getCell(sheet, row, isLegacy ? 7 : 8) || ''
             });
         }
         return { maxRow, preserved, isLegacy };
@@ -1123,20 +1163,10 @@
         const existing = readExistingRows(sheet);
         const headerChanged = ensureHeaders(sheet, order);
 
-        // Preserve Unit and Remarks when the same layer and dimensions already exist.
-        rows.forEach(row => {
-            const key = [row.description, row.length, row.width].join('|');
-            const previous = existing.preserved.get(key);
-            if (previous) {
-                // The selected output unit always controls the Unit column.
-                // Preserve only the user's Remarks when the object key still matches.
-                row.remarks = previous.remarks;
-            }
-        });
-
         // Clear only A:J measurement rows, leaving every other column untouched.
+        // Clear A:J, including the old Remarks column from previous layouts.
         for (let row = 1; row <= existing.maxRow; row++) {
-            for (let col = 0; col < HEADERS.length; col++) {
+            for (let col = 0; col < 10; col++) {
                 writeCell(order, row, col, '');
             }
         }
@@ -1152,7 +1182,7 @@
                 item.height,
                 item.quantity,
                 item.unit,
-                item.remarks
+                ''
             ];
             const sheetRow = index + 1;
             values.forEach((value, col) => writeCell(order, sheetRow, col, value));
@@ -1658,6 +1688,12 @@
         getRoundingMode: getRoundingMode,
         setRoundingMode: setRoundingMode,
         getNumberFormatSettings: getNumberFormatSettings,
+        getMeasurementSettingsSnapshot: () => ({
+            roundingMode: getRoundingMode(),
+            measurementIncrement: getMroundMultiple(MEASUREMENT_MROUND_KEY, 0.001, LEGACY_MEASUREMENT_DECIMALS_KEY, 3),
+            quantityIncrement: getMroundMultiple(QUANTITY_MROUND_KEY, 0.01, LEGACY_QUANTITY_DECIMALS_KEY, 2),
+            numberFormat: getNumberFormatSettings()
+        }),
         getNumberFormatCode: getNumberFormatCode,
         applyRounding: mround,
         auditCurrentDrawing: auditCurrentDrawing,

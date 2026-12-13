@@ -92,6 +92,8 @@
     // Temporary drafting frame used only while CUTOUT captures a native profile.
     // It is anchored to the selected solid's actual face hit, not the camera target.
     let cutoutDrawingFrame = null;
+    // Temporary face-aligned drafting plane locked for the duration of one drawing command.
+    let drawingSurfaceFrame = null;
     let orbitEnabled = false;
     let viewCube = null;
     let sidePanel = null;
@@ -1709,15 +1711,18 @@
         // CUTOUT temporarily overrides the standard work plane with the
         // selected solid's face plane. Return fresh vectors so callers cannot
         // mutate the stored session frame.
-        if (cutoutDrawingFrame) {
-            const origin = cutoutDrawingFrame.origin.clone();
-            const u = cutoutDrawingFrame.u.clone();
-            const v = cutoutDrawingFrame.v.clone();
-            const normal = cutoutDrawingFrame.normal.clone();
+        const activeSurfaceFrame = drawingSurfaceFrame &&
+            drawingSurfaceFrame.tool === currentTool ? drawingSurfaceFrame : null;
+        if (cutoutDrawingFrame || activeSurfaceFrame) {
+            const activeFrame = cutoutDrawingFrame || activeSurfaceFrame;
+            const origin = activeFrame.origin.clone();
+            const u = activeFrame.u.clone();
+            const v = activeFrame.v.clone();
+            const normal = activeFrame.normal.clone();
             const plane = new THREE.Plane()
                 .setFromNormalAndCoplanarPoint(normal, origin);
             return {
-                name: cutoutDrawingFrame.name,
+                name: activeFrame.name,
                 origin,
                 u,
                 v,
@@ -4548,6 +4553,24 @@
         fitModel,
         setStandardView,
         getDrawingFrame,
+        setDrawingSurfaceFrame: data => {
+            if (!data || !data.origin || !data.normal) return false;
+            const normal = data.normal.clone().normalize();
+            let u = data.u ? data.u.clone() : new THREE.Vector3(1, 0, 0);
+            u.addScaledVector(normal, -u.dot(normal));
+            if (u.lengthSq() < 1e-10) {
+                u = new THREE.Vector3(0, 1, 0);
+                u.addScaledVector(normal, -u.dot(normal));
+            }
+            u.normalize();
+            const v = new THREE.Vector3().crossVectors(normal, u).normalize();
+            drawingSurfaceFrame = {
+                name: 'SURFACE', origin: data.origin.clone(), u, v, normal,
+                tool: currentTool
+            };
+            return true;
+        },
+        clearDrawingSurfaceFrame: () => { drawingSurfaceFrame = null; },
 
         setWorkPlane: name => {
             const views = {

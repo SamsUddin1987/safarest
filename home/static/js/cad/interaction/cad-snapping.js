@@ -494,9 +494,11 @@ function snapDataFromPoints(pts) {
 // Find the best snap near the cursor. items = getSnapData() results.
 function computeOsnap(items, cur, base, ap, modes) {
     const cands = [];
-    const add = (type, x, y) => {
+    const add = (type, x, y, maxDistance = ap) => {
         const dist = Math.hypot(x - cur.x, y - cur.y);
-        if (dist <= ap) cands.push({ type, x, y, score: dist + (SNAP_PENALTY[type] || 0) * ap });
+        if (dist <= maxDistance) {
+            cands.push({ type, x, y, score: dist + (SNAP_PENALTY[type] || 0) * ap });
+        }
     };
     const nearSegs = [], nearCircles = [];
 
@@ -519,8 +521,12 @@ function computeOsnap(items, cur, base, ap, modes) {
                 const d = Math.hypot(base.x - c.cx, base.y - c.cy);
                 if (d > 1e-9) {
                     const ux = (base.x - c.cx) / d, uy = (base.y - c.cy) / d;
-                    add('perpendicular', c.cx + ux * c.r, c.cy + uy * c.r);
-                    add('perpendicular', c.cx - ux * c.r, c.cy - uy * c.r);
+                    // Perpendicular is a precision snap, not a background
+                    // tracking magnet. Require the cursor to be very close
+                    // to the actual projected foot before displaying it.
+                    const perpendicularAperture = ap * 0.4;
+                    add('perpendicular', c.cx + ux * c.r, c.cy + uy * c.r, perpendicularAperture);
+                    add('perpendicular', c.cx - ux * c.r, c.cy - uy * c.r, perpendicularAperture);
                 }
             }
             const dc = Math.hypot(cur.x - c.cx, cur.y - c.cy);
@@ -538,7 +544,19 @@ function computeOsnap(items, cur, base, ap, modes) {
                 const dx = b.x - a.x, dy = b.y - a.y, l2 = dx * dx + dy * dy;
                 if (l2 > 0) {
                     const t = ((base.x - a.x) * dx + (base.y - a.y) * dy) / l2;
-                    if (t >= 0 && t <= 1) add('perpendicular', a.x + t * dx, a.y + t * dy);
+                    if (t >= 0 && t <= 1) {
+                        const footX = a.x + t * dx;
+                        const footY = a.y + t * dy;
+                        // Only show perpendicular when the cursor is actually
+                        // close to this segment/foot. Previously every segment
+                        // could generate a candidate from the fixed base point,
+                        // creating distracting perpendicular markers elsewhere.
+                        const perpendicularAperture = ap * 0.4;
+                        const cursorToSegment = closestOnSeg(cur, a, b);
+                        if (Math.hypot(cursorToSegment.x - cur.x, cursorToSegment.y - cur.y) <= perpendicularAperture) {
+                            add('perpendicular', footX, footY, perpendicularAperture);
+                        }
+                    }
                 }
             }
         });
@@ -654,7 +672,7 @@ function buildMoveNodeCache() {
         const ud = object.userData || {};
         const addLocal = (point, type) => {
             if (!point || ![point.x, point.y, point.z].every(Number.isFinite)) return;
-            nodes.push({ point: object.localToWorld(point.clone()), type });
+            nodes.push({ point: object.localToWorld(point.clone()), type, object });
         };
 
         if (String(ud.type || '').toLowerCase() === 'circle' && ud.center) {
@@ -803,13 +821,94 @@ function ensureMoveScreenIndex(rect) {
     cadMoveScreenSignature = signature;
 }
 
+function cadSnapTopLevelObject(object) {
+    while (object && !drawnObjects.includes(object)) object = object.parent;
+    return object || null;
+}
+
+function isCadSnapCandidateVisible(entry, screenDistance) {
+    if (!entry || !entry.point || !entry.object || !raycaster || !camera) return true;
+
+    // Visibility is determined by the FIRST surface hit along the camera ray,
+    // not merely by whether that hit belongs to a different CAD entity.
+    // A single extruded solid can contain front, rear and perpendicular faces;
+    // treating every hit on the same solid as visible allowed rear/side-face
+    // endpoints to steal OSNAP from the face currently being drafted on.
+    const cameraPosition = camera.getWorldPosition(new THREE.Vector3());
+    const toPoint = entry.point.clone().sub(cameraPosition);
+    const candidateDistance = toPoint.length();
+    if (candidateDistance < 1e-8) return true;
+
+    raycaster.set(cameraPosition, toPoint.normalize());
+    raycaster.near = 0;
+    raycaster.far = candidateDistance + Math.max(1e-4, worldPerPixel() * 0.5);
+    const hits = raycaster.intersectObjects(
+        drawnObjects.filter(o => o && o.visible), true
+    );
+    raycaster.near = 0;
+    raycaster.far = Infinity;
+
+    const depthTolerance = Math.max(1e-3, worldPerPixel() * 1.5);
+    const firstHit = hits.find(hit => cadSnapTopLevelObject(hit.object));
+    if (!firstHit) return true;
+
+    const firstEntity = cadSnapTopLevelObject(firstHit.object);
+    // Even a hit on the SAME solid blocks a candidate if it is materially
+    // nearer than the candidate. This is the key same-solid backside fix.
+    if (firstHit.distance < candidateDistance - depthTolerance) return false;
+
+    // At essentially the same depth, require the hit to belong to the
+    // candidate entity. Otherwise a coincident foreground object wins.
+    if (Math.abs(firstHit.distance - candidateDistance) <= depthTolerance) {
+        return firstEntity === entry.object;
+    }
+    return false;
+}
+
+function getCursorSurfaceSnapHit() {
+    if (!raycaster || !camera || !mouse) return null;
+    const objects = drawnObjects.filter(o => o && o.visible);
+    if (!objects.length) return null;
+    const oldNear = raycaster.near, oldFar = raycaster.far;
+    try {
+        raycaster.setFromCamera(mouse, camera);
+        raycaster.near = 0;
+        raycaster.far = Infinity;
+        const hits = raycaster.intersectObjects(objects, true);
+        const hit = hits.find(item => cadSnapTopLevelObject(item.object));
+        if (!hit) return null;
+        return {
+            point: hit.point.clone(),
+            object: cadSnapTopLevelObject(hit.object),
+            face: hit.face || null
+        };
+    } catch (_) {
+        return null;
+    } finally {
+        raycaster.near = oldNear;
+        raycaster.far = oldFar;
+    }
+}
+
 function findMoveNodeSnap() {
     if (!osnapOn || !renderer || !camera || !mouse) return null;
     const rect = renderer.domElement.getBoundingClientRect();
     if (!rect.width || !rect.height) return null;
     const cursorX = (mouse.x + 1) * 0.5 * rect.width;
     const cursorY = (1 - mouse.y) * 0.5 * rect.height;
-    const aperture = OSNAP_APERTURE_PX;
+    const drawingFrame = window.SafarEdge3D &&
+        typeof window.SafarEdge3D.getDrawingFrame === 'function'
+        ? window.SafarEdge3D.getDrawingFrame() : null;
+    const isFirstSurfacePoint = !!(
+        drawingFrame && drawingFrame.name === 'SURFACE' && !isDrawing
+    );
+    // A face click should normally establish its own cursor point. Only acquire
+    // an endpoint when the user deliberately clicks very close to that marker.
+    // Keep acquisition deliberately tight. Projected points on the rear or
+    // opposite side of a solid can overlap the cursor in screen space.
+    const aperture = Math.min(OSNAP_APERTURE_PX, 5);
+    const cursorSurfaceHit = drawingFrame && drawingFrame.name === 'SURFACE'
+        ? getCursorSurfaceSnapHit() : null;
     ensureMoveScreenIndex(rect);
     const cellSize = 32;
     const x0 = Math.floor((cursorX - aperture) / cellSize);
@@ -825,8 +924,32 @@ function findMoveNodeSnap() {
                 if (entry.type === 'midpoint' && !osnapModes.midpoint) return;
                 if (entry.type === 'endpoint' && !osnapModes.endpoint) return;
                 if (entry.type === 'node' && !osnapModes.node) return;
+                const frame = window.SafarEdge3D &&
+                    typeof window.SafarEdge3D.getDrawingFrame === 'function'
+                    ? window.SafarEdge3D.getDrawingFrame() : null;
+                if (frame && frame.normal && frame.origin) {
+                    const planeOffset = Math.abs(entry.point.clone().sub(frame.origin).dot(frame.normal));
+                    const planeTolerance = Math.max(1e-3, worldPerPixel() * OSNAP_APERTURE_PX * 1.25);
+                    if (planeOffset > planeTolerance) return;
+                }
                 const distance = Math.hypot(entry.screenX - cursorX, entry.screenY - cursorY);
-                if (distance <= aperture && (!best || distance < best.distance)) {
+                if (distance > aperture) return;
+
+                // On a picked solid face, require the candidate to be close to
+                // the actual 3D point under the cursor, not merely close in the
+                // camera projection. This rejects rear-face/adjacent-wall nodes
+                // that appear at the same screen coordinate due to perspective.
+                if (cursorSurfaceHit) {
+                    const surfaceTolerance = Math.max(
+                        1e-3,
+                        worldPerPixel() * aperture * 1.35
+                    );
+                    if (entry.object !== cursorSurfaceHit.object) return;
+                    if (entry.point.distanceTo(cursorSurfaceHit.point) > surfaceTolerance) return;
+                }
+
+                if ((!best || distance < best.distance) &&
+                    isCadSnapCandidateVisible(entry, distance)) {
                     best = {
                         x: entry.point.x, y: entry.point.y, z: entry.point.z,
                         type: entry.type, distance,
@@ -1389,6 +1512,27 @@ function setupStatusBar(container) {
     });
     measureButton.title = 'Left-click: update measurement sheet | Right-click: Auto Update settings';
     bar.appendChild(measureButton);
+    
+    // Dedicated shuttering takeoff button.
+    const shutteringButton = mk('cad-st-shuttering', 'SHUTTERING', () => {
+        const engine = window.SafarEdgeShutteringTakeoff;
+
+        if (!engine || typeof engine.sync !== 'function') {
+            console.error('SAFAR EDGE Shuttering Takeoff module is not loaded.');
+            return;
+        }
+
+        const result = engine.sync();
+
+        console.log('SHUTTERING TAKEOFF RESULT:', result);
+
+        if (!result.ok) {
+            alert(result.message || 'Shuttering takeoff failed.');
+        }
+    });
+
+    shutteringButton.title = 'Generate detailed shuttering measurements';
+    bar.appendChild(shutteringButton);
 
     // Split-view toggle sits immediately beside MEASURE.
     const splitButton = mk('cad-st-split-view', 'Split ◧', () => {

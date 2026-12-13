@@ -501,6 +501,35 @@ function onCanvasClick(event) {
     mouse.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
     mouse.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
 
+    // When a drawing command starts on a visible solid face, lock a temporary
+    // drafting plane to that exact frontmost face. Subsequent points stay on this
+    // plane even when the cursor moves beyond the face boundary.
+    const surfaceDrawingTools = new Set(['line', 'polyline', 'rect', 'rectangle', 'circle', 'arc']);
+    if (surfaceDrawingTools.has(currentTool) && !isDrawing && window.SafarEdge3D &&
+        typeof window.SafarEdge3D.setDrawingSurfaceFrame === 'function') {
+        raycaster.setFromCamera(mouse, camera);
+        const faceHits = raycaster.intersectObjects(drawnObjects.filter(object =>
+            object && object.visible && object.geometry && object.geometry.isBufferGeometry &&
+            (String(object.userData?.type || '').toLowerCase() === 'solid' ||
+             String(object.userData?.type || '').toLowerCase() === 'extrusion' ||
+             object.userData?.representation === 'mesh')
+        ), true);
+        const faceHit = faceHits.find(hit => hit.face && hit.face.normal);
+        if (faceHit) {
+            const normalMatrix = new THREE.Matrix3().getNormalMatrix(faceHit.object.matrixWorld);
+            const normal = faceHit.face.normal.clone().applyMatrix3(normalMatrix).normalize();
+            let u = new THREE.Vector3(1, 0, 0);
+            u.addScaledVector(normal, -u.dot(normal));
+            if (u.lengthSq() < 1e-8) {
+                u.set(0, 1, 0).addScaledVector(normal, -normal.y);
+            }
+            u.normalize();
+            window.SafarEdge3D.setDrawingSurfaceFrame({
+                origin: faceHit.point.clone(), normal, u
+            });
+        }
+    }
+
     // Obtain raw cursor position
     const rawPt = getCursorWorldCoordinates().clone();
 

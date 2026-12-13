@@ -7,6 +7,95 @@
   'use strict';
   const CAD = global.CAD, THREE = global.THREE;
   if (!CAD || !THREE) throw new Error('ARC: CAD Registry or Three.js unavailable.');
+
+    // Choose a high-contrast drafting colour from the surface currently under
+    // the cursor (selection highlight/material colour), falling back to selected
+    // solids and then a bright default when no surface is available.
+    function getContrastDrawingColor(context) {
+        // Guarantee strong contrast against the surface under the cursor.
+        // Black/white selection is based on relative luminance; unlike the
+        // previous multi-colour ranking this guarantees a contrast ratio
+        // of at least about 4.58:1 for any opaque surface colour.
+        const linear = c => {
+            c /= 255;
+            return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+        };
+        const luminance = hex =>
+            0.2126 * linear((hex >> 16) & 255) +
+            0.7152 * linear((hex >> 8) & 255) +
+            0.0722 * linear(hex & 255);
+        const surfaceColors = [];
+        const addObjectColor = object => {
+            if (!object) return;
+            const mats = Array.isArray(object.material) ? object.material : [object.material];
+            for (const material of mats) {
+                if (material && material.color && material.color.isColor) {
+                    surfaceColors.push(material.color.getHex());
+                    break;
+                }
+            }
+            if (!mats.some(m => m && m.color && m.color.isColor) &&
+                Number.isFinite(object.userData && object.userData.originalColor)) {
+                surfaceColors.push(Number(object.userData.originalColor));
+            }
+        };
+        try {
+            const hits = context && typeof context.getObjectsAtPointer === 'function'
+                ? context.getObjectsAtPointer() : [];
+            const target = (hits || []).find(o => o && (o.isMesh || o.isLine || o.isLineSegments));
+            if (target) addObjectColor(target);
+        } catch (_) {}
+        if (!surfaceColors.length) {
+            try {
+                const selected = context && typeof context.getSelectedObjects === 'function'
+                    ? context.getSelectedObjects() : [];
+                (selected || []).forEach(addObjectColor);
+            } catch (_) {}
+        }
+        if (!surfaceColors.length) return 0x00ffff;
+
+        // Choose the darker/lighter extreme with the best worst-case contrast
+        // against all sampled surface materials (e.g. multi-material faces).
+        const black = 0x080808;
+        const white = 0xffffff;
+        const contrast = (a, b) => {
+            const la = luminance(a), lb = luminance(b);
+            return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+        };
+        const blackScore = Math.min(...surfaceColors.map(c => contrast(black, c)));
+        const whiteScore = Math.min(...surfaceColors.map(c => contrast(white, c)));
+        return blackScore >= whiteScore ? black : white;
+    }
+
+    function preserveContrastOnCommittedEntity(entity, hex) {
+        if (!entity) return entity;
+        hex = Number.isFinite(Number(hex)) ? Number(hex) : 0x00ffff;
+        const css = '#' + Number(hex).toString(16).padStart(6, '0');
+        entity.userData = entity.userData || {};
+        entity.userData.originalColor = hex;
+        entity.userData.colorMode = 'Explicit';
+        entity.userData.propertyOverrides = {
+            ...(entity.userData.propertyOverrides || {}),
+            color: css
+        };
+        const materials = Array.isArray(entity.material) ? entity.material : [entity.material];
+        materials.forEach(material => {
+            if (material && material.color && material.color.set) {
+                material.color.set(hex);
+                material.transparent = false;
+                material.opacity = 1;
+                material.toneMapped = false;
+                material.depthWrite = false;
+                material.depthTest = false;
+                material.needsUpdate = true;
+            }
+        });
+        return entity;
+    }
+
+
+
+
   const TAU = Math.PI * 2, EPS = 1e-8, SEGMENTS = 96;
   let arcMode = '3P';
   let activeAxes = null;
@@ -126,12 +215,13 @@
   function commit(d,a,ctx) {
     const pts=makePoints(d,a), geometry=new THREE.BufferGeometry().setFromPoints(pts);
     geometry.computeBoundingBox?.(); geometry.computeBoundingSphere?.();
-    const entity=new THREE.Line(geometry,new THREE.LineBasicMaterial({color:0xffffff,linewidth:2}));
+    const entity=new THREE.Line(geometry,new THREE.LineBasicMaterial({color:getContrastDrawingColor(ctx),linewidth:2,depthTest:false,depthWrite:false,toneMapped:false}));
+    entity.renderOrder = 10000;
     entity.userData={type:'polyline',entityKind:'polyline',curveType:'arc',closed:false,isClosed:false,
       workPlane:a.name,originalColor:0xffffff,points:pts.map(rec),
       arcData:{center:rec(d.center),radius:d.radius,startAngle:d.startAngle,sweep:d.sweep,direction:d.direction,
         axesU:rec(a.u),axesV:rec(a.v),workPlane:a.name,sourceType:'arc'}};
-    ctx.addEntity(entity); return entity;
+    const contrastColor = getContrastDrawingColor(ctx); ctx.addEntity(entity); preserveContrastOnCommittedEntity(entity, contrastColor); return entity;
   }
   function clear(ctx) { ctx.clearPreview(); }
   function installInitialOptions(ctx) {
@@ -171,7 +261,7 @@
     clear(ctx); if(!d)return;
     ctx.setPreview(new THREE.Line(new THREE.BufferGeometry().setFromPoints(makePoints(d,a)),
       new THREE.LineBasicMaterial({
-        color: 0xff00ff,
+        color: getContrastDrawingColor(ctx),
         linewidth: 2.5,
         depthTest: false,
         depthWrite: false,
@@ -223,7 +313,7 @@
     const mode=arcMode, pts=s.currentPoints||[], a=activeAxes||axesForFrame();
     if(mode==='3P'&&pts.length===1){
       clear(ctx);
-      ctx.setPreview(new THREE.Line(new THREE.BufferGeometry().setFromPoints([pts[0],point]),new THREE.LineBasicMaterial({color:0x00ffff,linewidth:1.5})));
+      ctx.setPreview(new THREE.Line(new THREE.BufferGeometry().setFromPoints([pts[0],point]),new THREE.LineBasicMaterial({color:getContrastDrawingColor(ctx),linewidth:1.5,depthTest:false,depthWrite:false,toneMapped:false})));
       return;
     }
     if(mode==='3P'&&pts.length===2){preview(ctx,threePoint(pts[0],pts[1],point,a),a);return;}
