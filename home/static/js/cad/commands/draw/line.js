@@ -57,7 +57,12 @@
         try {
             const hits = context && typeof context.getObjectsAtPointer === 'function'
                 ? context.getObjectsAtPointer() : [];
-            const target = (hits || []).find(o => o && (o.isMesh || o.isLine || o.isLineSegments));
+            const target = (hits || []).find(o =>
+                o &&
+                o.isMesh &&
+                !o.userData?.isPreview &&
+                o.userData?.type !== 'line'
+            );
             if (target) addObjectColor(target);
         } catch (_) {}
         if (!surfaceColors.length) {
@@ -101,7 +106,7 @@
                 material.opacity = 1;
                 material.toneMapped = false;
                 material.depthWrite = false;
-                material.depthTest = false;
+                material.depthTest = true;
                 material.needsUpdate = true;
             }
         });
@@ -125,9 +130,10 @@
         const material =
             new THREE.LineBasicMaterial({
                 color: getContrastDrawingColor(context),
-                linewidth: 2,
+                linewidth: 1.5,
                 transparent: false,
                 opacity: 1,
+                depthTest: true,
                 depthWrite: false,
                 toneMapped: false
             });

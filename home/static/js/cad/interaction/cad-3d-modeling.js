@@ -248,7 +248,7 @@
                 new THREE.EdgesGeometry(object.geometry, 5),
                 new THREE.LineBasicMaterial({
                     color: getSolidLayerColor(object),
-                    depthTest: false,
+                    depthTest: true,
                     depthWrite: false,
                     transparent: false,
                     toneMapped: false
@@ -278,7 +278,7 @@
         if (edgeLines.material) {
             edgeLines.material.visible = true;
             edgeLines.material.color.set(getSolidLayerColor(object));
-            edgeLines.material.depthTest = false;
+            edgeLines.material.depthTest = true;
             edgeLines.material.depthWrite = false;
             edgeLines.material.transparent = false;
             edgeLines.material.toneMapped = false;
@@ -2385,7 +2385,7 @@
                 new THREE.EdgesGeometry(geometry, 1.5),
                 new THREE.LineBasicMaterial({
                     color: layerColor,
-                    depthTest: false,
+                    depthTest: true,
                     depthWrite: false,
                     transparent: false,
                     toneMapped: false

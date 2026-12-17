@@ -6,7 +6,7 @@
 (function (global) {
     'use strict';
 
-    const VERSION = '20261213-shuttering-detailed-3';
+    const VERSION = '20261213-shuttering-detailed-4-contact-audit-1';
     const HEADERS = [
         'Sl No', 'Description', 'Nos', 'Nos (Factor)', 'Length', 'Width',
         'Height', 'Quantity', 'Unit', 'Remarks'
@@ -613,6 +613,119 @@
         return { ok: true, sheetName: 'Shuttering Takeoff', rowCount: rows.length, order };
     }
 
+
+    function bboxGap(a, b) {
+        if (!global.THREE || !global.THREE.Box3 || !global.THREE.Vector3) return null;
+        a.updateWorldMatrix && a.updateWorldMatrix(true, false);
+        b.updateWorldMatrix && b.updateWorldMatrix(true, false);
+        const ba = new global.THREE.Box3().setFromObject(a);
+        const bb = new global.THREE.Box3().setFromObject(b);
+        const dx = Math.max(0, ba.min.x - bb.max.x, bb.min.x - ba.max.x);
+        const dy = Math.max(0, ba.min.y - bb.max.y, bb.min.y - ba.max.y);
+        const dz = Math.max(0, ba.min.z - bb.max.z, bb.min.z - ba.max.z);
+        return Math.hypot(dx, dy, dz);
+    }
+
+    /**
+     * Phase 4A: audit pairs of structural solids with OCCT.
+     * This reports contacts and overlaps but does not alter takeoff quantities.
+     */
+    async function auditContacts(options) {
+        options = options || {};
+        const toleranceMm = Number.isFinite(Number(options.toleranceMm))
+            ? Math.max(0, Number(options.toleranceMm)) : 0.5;
+        const maxPairs = Number.isFinite(Number(options.maxPairs))
+            ? Math.max(1, Math.floor(Number(options.maxPairs))) : 100;
+        const engine = global.SafarEdgeOCCTGeometry;
+
+        if (!engine || typeof engine.measureContact !== 'function') {
+            return {
+                ok: false,
+                version: VERSION,
+                message: 'OCCT contact measurement is unavailable. Check that the updated OCCT geometry engine is loaded.'
+            };
+        }
+
+        const solids = objects().filter(object => {
+            const data = object && object.userData || {};
+            return !!(object && object.isMesh && object.geometry &&
+                String(data.type || '').toLowerCase() === 'solid' &&
+                object.visible !== false);
+        });
+
+        const results = [];
+        const skipped = [];
+        let testedPairs = 0;
+
+        for (let i = 0; i < solids.length; i++) {
+            for (let j = i + 1; j < solids.length; j++) {
+                const a = solids[i], b = solids[j];
+                const ca = classify(a), cb = classify(b);
+                if (!ca || !cb || ca.type === 'unknown' || cb.type === 'unknown') {
+                    skipped.push({
+                        objectA: a.uuid || a.name || '',
+                        objectB: b.uuid || b.name || '',
+                        reason: 'Both solids must have a recognised structural member type.'
+                    });
+                    continue;
+                }
+
+                const gap = bboxGap(a, b);
+                if (gap != null && gap > toleranceMm) continue;
+
+                if (testedPairs >= maxPairs) {
+                    skipped.push({
+                        reason: `Pair limit (${maxPairs}) reached; remaining candidate pairs were not tested.`
+                    });
+                    return {
+                        ok: true, version: VERSION, toleranceMm, solidCount: solids.length,
+                        testedPairs, resultCount: results.length, results, skipped,
+                        complete: false
+                    };
+                }
+
+                testedPairs++;
+                try {
+                    const contact = await engine.measureContact(a, b, toleranceMm);
+                    if (contact.status !== 'SEPARATE') {
+                        results.push({
+                            objectA: a.uuid || '',
+                            nameA: a.name || '',
+                            memberTypeA: ca.type,
+                            objectB: b.uuid || '',
+                            nameB: b.name || '',
+                            memberTypeB: cb.type,
+                            status: contact.status,
+                            distanceMm: round(contact.distanceMm, 0.001),
+                            commonAreaM2: round(contact.commonAreaMm2 / 1000000, 0.001),
+                            commonVolumeM3: round(contact.commonVolumeMm3 / 1000000000, 0.000001),
+                            toleranceMm
+                        });
+                    }
+                } catch (error) {
+                    skipped.push({
+                        objectA: a.uuid || a.name || '',
+                        objectB: b.uuid || b.name || '',
+                        reason: error && error.message ? error.message : String(error)
+                    });
+                }
+            }
+        }
+
+        return {
+            ok: true,
+            version: VERSION,
+            toleranceMm,
+            solidCount: solids.length,
+            testedPairs,
+            resultCount: results.length,
+            results,
+            skipped,
+            complete: true,
+            note: 'Diagnostic only. Contact areas are not deducted from shuttering quantities until face-to-row mapping is verified.'
+        };
+    }
+
     function calculate() {
         const unit = outputUnit();
         const result = buildRows(objects(), unit);
@@ -637,7 +750,8 @@
         calculate,
         sync,
         buildRows,
-        classify
+        classify,
+        auditContacts
     };
 
     console.info('SAFAR EDGE detailed shuttering takeoff ready:', VERSION,

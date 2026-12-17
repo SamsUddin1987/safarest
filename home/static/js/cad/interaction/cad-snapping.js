@@ -299,6 +299,12 @@ window.CADSnapping.remove = objects => {
     return result;
 };
 window.CADSnapping.update = objects => {
+    // Geometry may have changed even when the general snap cache has not
+    // yet been built. Always invalidate MOVE/COPY candidates independently.
+    cadMoveNodeCache = null;
+    cadMoveScreenIndex = null;
+    cadMoveScreenSignature = '';
+
     const result = cadSnapIncrementalUpdate(objects, 'update');
     invalidateCadSelectionIndex('osnap-update');
     return result;
@@ -827,42 +833,64 @@ function cadSnapTopLevelObject(object) {
 }
 
 function isCadSnapCandidateVisible(entry, screenDistance) {
-    if (!entry || !entry.point || !entry.object || !raycaster || !camera) return true;
+    if (!entry || !entry.point || !entry.object || !raycaster || !camera) {
+        return true;
+    }
 
-    // Visibility is determined by the FIRST surface hit along the camera ray,
-    // not merely by whether that hit belongs to a different CAD entity.
-    // A single extruded solid can contain front, rear and perpendicular faces;
-    // treating every hit on the same solid as visible allowed rear/side-face
-    // endpoints to steal OSNAP from the face currently being drafted on.
     const cameraPosition = camera.getWorldPosition(new THREE.Vector3());
     const toPoint = entry.point.clone().sub(cameraPosition);
     const candidateDistance = toPoint.length();
+
     if (candidateDistance < 1e-8) return true;
 
-    raycaster.set(cameraPosition, toPoint.normalize());
-    raycaster.near = 0;
-    raycaster.far = candidateDistance + Math.max(1e-4, worldPerPixel() * 0.5);
-    const hits = raycaster.intersectObjects(
-        drawnObjects.filter(o => o && o.visible), true
-    );
-    raycaster.near = 0;
-    raycaster.far = Infinity;
+    const oldNear = raycaster.near;
+    const oldFar = raycaster.far;
 
-    const depthTolerance = Math.max(1e-3, worldPerPixel() * 1.5);
-    const firstHit = hits.find(hit => cadSnapTopLevelObject(hit.object));
-    if (!firstHit) return true;
+    try {
+        raycaster.set(cameraPosition, toPoint.normalize());
+        raycaster.near = 0;
+        raycaster.far = candidateDistance + Math.max(
+            1e-4,
+            worldPerPixel() * 5
+        );
 
-    const firstEntity = cadSnapTopLevelObject(firstHit.object);
-    // Even a hit on the SAME solid blocks a candidate if it is materially
-    // nearer than the candidate. This is the key same-solid backside fix.
-    if (firstHit.distance < candidateDistance - depthTolerance) return false;
+        const hits = raycaster.intersectObjects(
+            drawnObjects.filter(o => o && o.visible),
+            true
+        );
 
-    // At essentially the same depth, require the hit to belong to the
-    // candidate entity. Otherwise a coincident foreground object wins.
-    if (Math.abs(firstHit.distance - candidateDistance) <= depthTolerance) {
-        return firstEntity === entry.object;
+        const firstHit = hits.find(hit => cadSnapTopLevelObject(hit.object));
+
+        if (!firstHit) return true;
+
+        const firstEntity = cadSnapTopLevelObject(firstHit.object);
+
+        // Allow a small depth tolerance for numerical differences
+        // at visible corners and edges of the same solid.
+        const depthTolerance = Math.max(
+            1e-3,
+            worldPerPixel() * 4
+        );
+
+        const depthDifference = candidateDistance - firstHit.distance;
+
+        // The first surface belongs to another object:
+        // reject it if that object is clearly in front.
+        if (firstEntity !== entry.object) {
+            return depthDifference <= depthTolerance;
+        }
+
+        // Same solid: accept only when the first surface is
+        // sufficiently close to the actual candidate depth.
+        return Math.abs(depthDifference) <= depthTolerance;
+
+    } catch (error) {
+        console.warn('OSNAP visibility check failed:', error);
+        return false;
+    } finally {
+        raycaster.near = oldNear;
+        raycaster.far = oldFar;
     }
-    return false;
 }
 
 function getCursorSurfaceSnapHit() {
@@ -892,73 +920,89 @@ function getCursorSurfaceSnapHit() {
 
 function findMoveNodeSnap() {
     if (!osnapOn || !renderer || !camera || !mouse) return null;
+
     const rect = renderer.domElement.getBoundingClientRect();
     if (!rect.width || !rect.height) return null;
+
+    // Actual pointer position in renderer-local screen pixels.
     const cursorX = (mouse.x + 1) * 0.5 * rect.width;
     const cursorY = (1 - mouse.y) * 0.5 * rect.height;
-    const drawingFrame = window.SafarEdge3D &&
-        typeof window.SafarEdge3D.getDrawingFrame === 'function'
-        ? window.SafarEdge3D.getDrawingFrame() : null;
-    const isFirstSurfacePoint = !!(
-        drawingFrame && drawingFrame.name === 'SURFACE' && !isDrawing
-    );
-    // A face click should normally establish its own cursor point. Only acquire
-    // an endpoint when the user deliberately clicks very close to that marker.
-    // Keep acquisition deliberately tight. Projected points on the rear or
-    // opposite side of a solid can overlap the cursor in screen space.
-    const aperture = Math.min(OSNAP_APERTURE_PX, 5);
-    const cursorSurfaceHit = drawingFrame && drawingFrame.name === 'SURFACE'
-        ? getCursorSurfaceSnapHit() : null;
+
+    // Strict local acquisition radius.
+    const aperture = Math.min(OSNAP_APERTURE_PX, 8);
+
     ensureMoveScreenIndex(rect);
+    camera.updateMatrixWorld(true);
+
     const cellSize = 32;
     const x0 = Math.floor((cursorX - aperture) / cellSize);
     const x1 = Math.floor((cursorX + aperture) / cellSize);
     const y0 = Math.floor((cursorY - aperture) / cellSize);
     const y1 = Math.floor((cursorY + aperture) / cellSize);
+
     let best = null;
+
     for (let x = x0; x <= x1; x++) {
         for (let y = y0; y <= y1; y++) {
+
             const bucket = cadMoveScreenIndex.get(`${x},${y}`);
             if (!bucket) continue;
+
             bucket.forEach(entry => {
+
+                if (!entry.object || !entry.object.visible) return;
+
                 if (entry.type === 'midpoint' && !osnapModes.midpoint) return;
                 if (entry.type === 'endpoint' && !osnapModes.endpoint) return;
                 if (entry.type === 'node' && !osnapModes.node) return;
-                const frame = window.SafarEdge3D &&
-                    typeof window.SafarEdge3D.getDrawingFrame === 'function'
-                    ? window.SafarEdge3D.getDrawingFrame() : null;
-                if (frame && frame.normal && frame.origin) {
-                    const planeOffset = Math.abs(entry.point.clone().sub(frame.origin).dot(frame.normal));
-                    const planeTolerance = Math.max(1e-3, worldPerPixel() * OSNAP_APERTURE_PX * 1.25);
-                    if (planeOffset > planeTolerance) return;
+                if (entry.type === 'center' && !osnapModes.center) return;
+                if (entry.type === 'quadrant' && !osnapModes.quadrant) return;
+
+                // IMPORTANT:
+                // Reproject the actual candidate using the current camera.
+                // Do not trust previously cached screen coordinates.
+                const projected = entry.point.clone().project(camera);
+
+                if (
+                    !Number.isFinite(projected.x) ||
+                    !Number.isFinite(projected.y) ||
+                    !Number.isFinite(projected.z) ||
+                    projected.z < -1 ||
+                    projected.z > 1
+                ) {
+                    return;
                 }
-                const distance = Math.hypot(entry.screenX - cursorX, entry.screenY - cursorY);
+
+                const screenX = (projected.x + 1) * 0.5 * rect.width;
+                const screenY = (1 - projected.y) * 0.5 * rect.height;
+
+                // Measure actual cursor-to-candidate distance.
+                const distance = Math.hypot(
+                    screenX - cursorX,
+                    screenY - cursorY
+                );
+
+                // Never acquire a distant snap point.
                 if (distance > aperture) return;
 
-                // On a picked solid face, require the candidate to be close to
-                // the actual 3D point under the cursor, not merely close in the
-                // camera projection. This rejects rear-face/adjacent-wall nodes
-                // that appear at the same screen coordinate due to perspective.
-                if (cursorSurfaceHit) {
-                    const surfaceTolerance = Math.max(
-                        1e-3,
-                        worldPerPixel() * aperture * 1.35
-                    );
-                    if (entry.object !== cursorSurfaceHit.object) return;
-                    if (entry.point.distanceTo(cursorSurfaceHit.point) > surfaceTolerance) return;
-                }
-
-                if ((!best || distance < best.distance) &&
-                    isCadSnapCandidateVisible(entry, distance)) {
+                if (!best || distance < best.distance) {
                     best = {
-                        x: entry.point.x, y: entry.point.y, z: entry.point.z,
-                        type: entry.type, distance,
-                        screenX: entry.screenX, screenY: entry.screenY
+                        x: entry.point.x,
+                        y: entry.point.y,
+                        z: entry.point.z,
+                        type: entry.type,
+                        distance,
+                        screenX,
+                        screenY,
+                        cursorX,
+                        cursorY,
+                        aperture
                     };
                 }
             });
         }
     }
+
     return best;
 }
 
@@ -1396,30 +1440,75 @@ function setupSnapUI(container) {
     container.appendChild(snapMarkerEl);
 }
 
+
 function showSnapMarker(s) {
+    if (!s) {
+        hideSnapMarker();
+        return;
+    }
+
+    window.__osnapMarkerTrace = window.__osnapMarkerTrace || [];
+
+    // Record OSNAP acquisition diagnostics.
+    window.__osnapMarkerTrace.push({
+        action: 'SHOW',
+        tool: currentTool,
+        type: s.type,
+        x: s.x,
+        y: s.y,
+        z: s.z,
+
+        // Cursor and snap screen coordinates
+        cursorX: s.cursorX,
+        cursorY: s.cursorY,
+        screenX: s.screenX,
+        screenY: s.screenY,
+
+        // Acquisition distance
+        distance: s.distance,
+        aperture: s.aperture,
+
+        time: performance.now()
+    });
+
+    if (window.__osnapMarkerTrace.length > 100) {
+        window.__osnapMarkerTrace.shift();
+    }
+
     if (!snapMarkerEl) return;
 
-    // EXTEND and TRIM are precision modification commands. Keep OSNAP
-    // calculations active so clicks still acquire exact geometry points,
-    // but suppress the visible endpoint/midpoint/node glyphs that obscure
-    // the source and boundary objects while editing.
+    // EXTEND and TRIM: suppress visible glyphs.
     if (currentTool === 'extend' || currentTool === 'trim') {
         snapMarkerEl.style.display = 'none';
         return;
     }
 
     const sp = worldToScreen(s.x, s.y, s.z || 0);
+
     snapMarkerEl.style.left = sp.x + 'px';
     snapMarkerEl.style.top = sp.y + 'px';
+
     if (lastMarkerType !== s.type) {
         snapIconEl.innerHTML = SNAP_ICONS[s.type] || '';
         snapLabelEl.textContent = SNAP_LABELS[s.type] || s.type;
         lastMarkerType = s.type;
     }
+
     snapMarkerEl.style.display = 'block';
 }
 
 function hideSnapMarker() {
+    window.__osnapMarkerTrace = window.__osnapMarkerTrace || [];
+
+    window.__osnapMarkerTrace.push({
+        action: 'HIDE',
+        tool: currentTool,
+        time: performance.now()
+    });
+
+    if (window.__osnapMarkerTrace.length > 100) {
+        window.__osnapMarkerTrace.shift();
+    }
     currentSnap = null;
     if (snapMarkerEl) snapMarkerEl.style.display = 'none';
 }

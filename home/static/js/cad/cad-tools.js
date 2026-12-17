@@ -123,69 +123,124 @@ function setTool(toolName, toolOptions = null) {
 }
 
 // Shared geometry translation remains here for selection dragging and history.
+
 function translateCadObjects(objects, dx, dy, dz = 0) {
-    const changedObjects = Array.from(new Set((objects || []).filter(Boolean)));
-    changedObjects.forEach(obj => {
-        // THREE.Sprite uses a camera-facing quad geometry. In Three.js that
-        // quad may be shared by many Sprite instances, so translating its
-        // vertices corrupts the text geometry for every Sprite that shares it.
-        // Sprites must be moved only through Object3D.position.
-        if (obj.geometry && !obj.isSprite) {
-            obj.geometry.translate(dx, dy, dz);
-            obj.geometry.computeBoundingSphere();
-            obj.geometry.computeBoundingBox();
+    const worldDelta = new THREE.Vector3(dx, dy, dz);
+    const changedObjects = [];
+
+    if (worldDelta.lengthSq() === 0) return;
+
+    objects.forEach(object => {
+        if (!object) return;
+
+        object.updateWorldMatrix(true, true);
+
+        const rootWorldOrigin = object.getWorldPosition(
+            new THREE.Vector3()
+        );
+
+        const rootWorldTarget = rootWorldOrigin.clone().add(worldDelta);
+
+        const rootLocalOrigin = object.parent
+            ? object.parent.worldToLocal(rootWorldOrigin.clone())
+            : rootWorldOrigin.clone();
+
+        const rootLocalTarget = object.parent
+            ? object.parent.worldToLocal(rootWorldTarget.clone())
+            : rootWorldTarget.clone();
+
+        const rootLocalDelta = rootLocalTarget.sub(rootLocalOrigin);
+
+        object.traverse(node => {
+            if (!node.geometry) return;
+
+            node.updateWorldMatrix(true, false);
+
+            const worldOrigin = node.getWorldPosition(
+                new THREE.Vector3()
+            );
+
+            const worldTarget = worldOrigin.clone().add(worldDelta);
+
+            const localOrigin = node.worldToLocal(worldOrigin.clone());
+            const localTarget = node.worldToLocal(worldTarget.clone());
+
+            const localDelta = localTarget.sub(localOrigin);
+
+            node.geometry.translate(
+                localDelta.x,
+                localDelta.y,
+                localDelta.z
+            );
+
+            node.geometry.computeBoundingBox();
+            node.geometry.computeBoundingSphere();
+        });
+
+        // Move sprites in their parent's local coordinate system.
+        object.traverse(node => {
+            if (!node.isSprite) return;
+
+            const spriteWorldOrigin = node.getWorldPosition(
+                new THREE.Vector3()
+            );
+
+            const spriteWorldTarget = spriteWorldOrigin.clone().add(worldDelta);
+
+            const spriteLocalTarget = node.parent
+                ? node.parent.worldToLocal(spriteWorldTarget.clone())
+                : spriteWorldTarget.clone();
+
+            node.position.copy(spriteLocalTarget);
+        });
+
+        // Keep associated metadata aligned with the moved object.
+        const data = object.userData || {};
+
+        if (data.center) {
+            data.center.x += rootLocalDelta.x;
+            data.center.y += rootLocalDelta.y;
+            data.center.z += rootLocalDelta.z;
         }
-        if (obj.traverse) {
-            obj.traverse(child => {
-                if (child !== obj && child.geometry && !child.isSprite) {
-                    child.geometry.translate(dx, dy, dz);
-                    child.geometry.computeBoundingSphere();
-                    child.geometry.computeBoundingBox();
-                }
-                if (child !== obj && child.isSprite) {
-                    child.position.x += dx; child.position.y += dy; child.position.z += dz;
-                }
+
+        if (data.arcData && data.arcData.center) {
+            data.arcData.center.x += rootLocalDelta.x;
+            data.arcData.center.y += rootLocalDelta.y;
+            data.arcData.center.z += rootLocalDelta.z;
+        }
+
+        if (Array.isArray(data.points)) {
+            data.points.forEach(point => {
+                point.x += rootLocalDelta.x;
+                point.y += rootLocalDelta.y;
+                point.z = (point.z || 0) + rootLocalDelta.z;
             });
         }
-        if (obj.userData && obj.userData.center) {
-            obj.userData.center.x += dx;
-            obj.userData.center.y += dy;
-            obj.userData.center.z = (obj.userData.center.z || 0) + dz;
-        }
-        // Keep analytic arc metadata aligned with the translated geometry.
-        if (obj.userData && obj.userData.arcData && obj.userData.arcData.center) {
-            const arcCenter = obj.userData.arcData.center;
-            arcCenter.x += dx;
-            arcCenter.y += dy;
-            arcCenter.z = (arcCenter.z || 0) + dz;
-        }
-        if (obj.userData && Array.isArray(obj.userData.points)) {
-            obj.userData.points.forEach(point => {
-                point.x += dx; point.y += dy; point.z = (point.z || 0) + dz;
+
+        if (data.dimensionData) {
+            const dimension = data.dimensionData;
+
+            ["start", "end", "position", "center"].forEach(key => {
+                const point = dimension[key];
+
+                if (!point) return;
+
+                point.x += rootLocalDelta.x;
+                point.y += rootLocalDelta.y;
+                point.z = (point.z || 0) + rootLocalDelta.z;
             });
         }
-        if (obj.userData && obj.userData.dimensionData) {
-            const d = obj.userData.dimensionData;
-            ['p1','p2','location','vertex','ray1','ray2','arcPoint','center','point'].forEach(key => {
-                const value = d[key];
-                if (Array.isArray(value) && value.length >= 2) {
-                    value[0] += dx; value[1] += dy;
-                    if (value.length >= 3) value[2] += dz;
-                } else if (value && typeof value === 'object') {
-                    value.x = (value.x || 0) + dx;
-                    value.y = (value.y || 0) + dy;
-                    value.z = (value.z || 0) + dz;
-                }
-            });
-        }
-        if (obj.isSprite) {
-            obj.position.x += dx; obj.position.y += dy; obj.position.z += dz;
-        }
+
+        object.updateWorldMatrix(true, true);
+        changedObjects.push(object);
     });
-    if (window.CADSnapping && typeof window.CADSnapping.update === 'function') {
-        window.CADSnapping.update(changedObjects);
-    } else if (window.CADSnapping && typeof window.CADSnapping.invalidate === 'function') {
-        window.CADSnapping.invalidate('objects-translated');
+
+    if (window.CADSnapping) {
+        if (typeof window.CADSnapping.update === "function") {
+            window.CADSnapping.update(changedObjects);
+        } else if (typeof window.CADSnapping.invalidate === "function") {
+            window.CADSnapping.invalidate();
+        }
     }
 }
 

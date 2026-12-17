@@ -1465,9 +1465,848 @@
         };
     }
 
+    // Non-destructive B-Rep face inspection. Returned coordinates are mapped
+    // from OCCT (x,y,z) back to SAFAR EDGE / Three.js (x,z,y).
+    async function inspectFaces(object, options) {
+        options = options || {};
+        const kernel = await getKernel();
+        const shape = object && object.isObject3D
+            ? await objectToShape(object, kernel)
+            : object;
+
+        if (!shape || (typeof kernel.isNull === "function" && kernel.isNull(shape))) {
+            throw new TypeError("A valid OCCT solid or CAD object is required.");
+        }
+
+        const maxFaces = Number.isFinite(options.maxFaces)
+            ? Math.max(1, Math.floor(options.maxFaces))
+            : 20000;
+        const faceCount = Number(kernel.subShapeCount(shape, "face"));
+        if (!Number.isFinite(faceCount) || faceCount < 1) {
+            throw new Error("OCCT shape contains no inspectable faces.");
+        }
+        if (faceCount > maxFaces) {
+            throw new Error("Face inspection limit exceeded: " + faceCount + " faces; limit is " + maxFaces + ".");
+        }
+
+        const faces = kernel.getSubShapes(shape, "face");
+        if (!Array.isArray(faces)) {
+            throw new Error("OCCT getSubShapes('face') did not return a face array.");
+        }
+
+        const safeVec = (value) => {
+            if (Array.isArray(value) || ArrayBuffer.isView(value)) {
+                return { x: Number(value[0]), y: Number(value[1]), z: Number(value[2]) };
+            }
+            return value && typeof value === "object"
+                ? { x: Number(value.x), y: Number(value.y), z: Number(value.z) }
+                : null;
+        };
+        const toThreeVec = (value) => {
+            const v = safeVec(value);
+            return v && Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.z)
+                ? { x: v.x, y: v.z, z: v.y }
+                : null;
+        };
+        const toThreeBounds = (box) => box && ({
+            min: { x: Number(box.xmin), y: Number(box.zmin), z: Number(box.ymin) },
+            max: { x: Number(box.xmax), y: Number(box.zmax), z: Number(box.ymax) }
+        });
+
+        const results = [];
+        const totalsBySurfaceType = Object.create(null);
+        let totalAreaMm2 = 0;
+        let failedFaces = 0;
+
+        try {
+            for (let i = 0; i < faces.length; i++) {
+                const face = faces[i];
+                let adjacent = [];
+                try {
+                    const surfaceType = String(kernel.surfaceType(face) || "unknown");
+                    const orientation = String(kernel.shapeOrientation(face) || "unknown");
+                    const areaMm2 = Number(kernel.getSurfaceArea(face));
+                    const centerOcct = kernel.getSurfaceCenterOfMass(face);
+                    const uv = kernel.uvBounds(face);
+                    let normalOcct = null;
+                    let normalError = null;
+
+                    if (uv && Number.isFinite(uv.uMin) && Number.isFinite(uv.uMax) &&
+                        Number.isFinite(uv.vMin) && Number.isFinite(uv.vMax)) {
+                        try {
+                            normalOcct = kernel.surfaceNormal(
+                                face,
+                                (uv.uMin + uv.uMax) / 2,
+                                (uv.vMin + uv.vMax) / 2
+                            );
+                        } catch (error) {
+                            normalError = error && error.message ? error.message : String(error);
+                        }
+                    }
+
+                    let normal = safeVec(normalOcct);
+                    if (normal && orientation === "reversed") {
+                        normal = { x: -normal.x, y: -normal.y, z: -normal.z };
+                    }
+
+                    let surfaceData = null;
+                    try { surfaceData = kernel.surfaceData(face); } catch (_) { /* optional diagnostic */ }
+
+                    try {
+                        adjacent = kernel.adjacentFaces(shape, face) || [];
+                    } catch (_) {
+                        adjacent = [];
+                    }
+
+                    const faceArea = Number.isFinite(areaMm2) && areaMm2 >= 0 ? areaMm2 : null;
+                    if (faceArea !== null) {
+                        totalAreaMm2 += faceArea;
+                        totalsBySurfaceType[surfaceType] =
+                            (totalsBySurfaceType[surfaceType] || 0) + faceArea;
+                    }
+
+                    let edgeCount = null;
+                    try { edgeCount = Number(kernel.subShapeCount(face, "edge")); } catch (_) { /* optional */ }
+
+                    let hash = null;
+                    try { hash = Number(kernel.hashCode(face, 2147483647)); } catch (_) { /* optional */ }
+
+                    let bbox = null;
+                    try { bbox = toThreeBounds(kernel.getBoundingBox(face)); } catch (_) { /* optional */ }
+
+                    results.push({
+                        faceIndex: i,
+                        faceHash: Number.isFinite(hash) ? hash : null,
+                        surfaceType: surfaceType,
+                        orientation: orientation,
+                        areaMm2: faceArea,
+                        areaM2: faceArea === null ? null : faceArea / 1000000,
+                        center: toThreeVec(centerOcct),
+                        normal: toThreeVec(normal),
+                        uvBounds: uv || null,
+                        edgeCount: Number.isFinite(edgeCount) ? edgeCount : null,
+                        adjacentFaceCount: Array.isArray(adjacent) ? adjacent.length : 0,
+                        boundingBox: bbox,
+                        surfaceData: surfaceData || null,
+                        normalError: normalError
+                    });
+                } catch (error) {
+                    failedFaces++;
+                    results.push({
+                        faceIndex: i,
+                        inspectionError: error && error.message ? error.message : String(error)
+                    });
+                } finally {
+                    if (Array.isArray(adjacent)) {
+                        adjacent.forEach(item => releaseIfSupported(kernel, item));
+                    }
+                    releaseIfSupported(kernel, face);
+                }
+            }
+        } finally {
+            // getSubShapes returns independently-owned face handles. Each is
+            // released above; the cached parent shape remains owned by the engine.
+        }
+
+        const surfaceSummary = Object.keys(totalsBySurfaceType).sort().map(type => ({
+            surfaceType: type,
+            faceAreaMm2: totalsBySurfaceType[type],
+            faceAreaM2: totalsBySurfaceType[type] / 1000000
+        }));
+
+        return {
+            ok: failedFaces === 0,
+            version: "20261214-face-inspection-1",
+            kernel: "OCCT",
+            objectName: object && object.name ? object.name : null,
+            faceCount: faceCount,
+            inspectedFaceCount: results.filter(row => row.surfaceType).length,
+            failedFaceCount: failedFaces,
+            totalAreaMm2: totalAreaMm2,
+            totalAreaM2: totalAreaMm2 / 1000000,
+            coordinateSystem: "SAFAR EDGE / Three.js (x,y,z); converted from OCCT (x,z,y)",
+            surfaceSummary: surfaceSummary,
+            faces: results,
+            note: "Diagnostic only. Face regions are not yet merged or classified for shuttering; no CAD geometry or quantity is modified. Mesh-derived solids may report one planar B-Rep face per source triangle."
+        };
+    }
+
+
+    /**
+     * Phase 4C: build a diagnostic face-region model by asking OCCT to unify
+     * connected faces on the same geometric domain. The source/cached shape is
+     * never modified; the temporary unified result is always released.
+     */
+    async function groupCoplanarFaces(object, options) {
+        options = options || {};
+        const kernel = await getKernel();
+        const sourceShape = object && object.isObject3D
+            ? await objectToShape(object, kernel)
+            : object;
+
+        if (!sourceShape || (typeof kernel.isNull === "function" && kernel.isNull(sourceShape))) {
+            throw new TypeError("A valid OCCT solid or CAD object is required.");
+        }
+        if (typeof kernel.unifySameDomain !== "function") {
+            throw new Error("This OCCT-WASM build does not expose unifySameDomain().");
+        }
+
+        const maxFaces = Number.isFinite(options.maxFaces)
+            ? Math.max(1, Math.floor(options.maxFaces))
+            : 20000;
+        const originalFaceCount = Number(kernel.subShapeCount(sourceShape, "face"));
+        if (!Number.isFinite(originalFaceCount) || originalFaceCount < 1) {
+            throw new Error("OCCT shape contains no faces to group.");
+        }
+        if (originalFaceCount > maxFaces) {
+            throw new Error("Face grouping limit exceeded: " + originalFaceCount + " faces; limit is " + maxFaces + ".");
+        }
+
+        let groupedShape = null;
+        try {
+            groupedShape = await kernel.unifySameDomain(sourceShape);
+            if (!groupedShape || (typeof kernel.isNull === "function" && kernel.isNull(groupedShape))) {
+                throw new Error("OCCT unifySameDomain() returned an empty shape.");
+            }
+
+            const groupedFaceCount = Number(kernel.subShapeCount(groupedShape, "face"));
+            const faces = kernel.getSubShapes(groupedShape, "face");
+            if (!Array.isArray(faces)) {
+                throw new Error("OCCT could not return the grouped face list.");
+            }
+
+            const safeVec = value => {
+                if (Array.isArray(value) || ArrayBuffer.isView(value)) {
+                    return { x: Number(value[0]), y: Number(value[1]), z: Number(value[2]) };
+                }
+                return value && typeof value === "object"
+                    ? { x: Number(value.x), y: Number(value.y), z: Number(value.z) }
+                    : null;
+            };
+            const toThreeVec = value => {
+                const v = safeVec(value);
+                return v && Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.z)
+                    ? { x: v.x, y: v.z, z: v.y }
+                    : null;
+            };
+            const toThreeBounds = box => box && ({
+                min: { x: Number(box.xmin), y: Number(box.zmin), z: Number(box.ymin) },
+                max: { x: Number(box.xmax), y: Number(box.zmax), z: Number(box.ymax) }
+            });
+
+            const regions = [];
+            const surfaceCounts = Object.create(null);
+            let totalAreaMm2 = 0;
+            let failedFaces = 0;
+
+            for (let i = 0; i < faces.length; i++) {
+                const face = faces[i];
+                let adjacent = [];
+                try {
+                    const surfaceType = String(kernel.surfaceType(face) || "unknown");
+                    const orientation = String(kernel.shapeOrientation(face) || "unknown");
+                    const areaMm2 = Number(kernel.getSurfaceArea(face));
+                    const center = kernel.getSurfaceCenterOfMass(face);
+                    const surfaceData = kernel.surfaceData(face);
+                    const uv = kernel.uvBounds(face);
+                    let normal = null;
+
+                    if (uv && Number.isFinite(uv.uMin) && Number.isFinite(uv.uMax) &&
+                        Number.isFinite(uv.vMin) && Number.isFinite(uv.vMax)) {
+                        try {
+                            normal = kernel.surfaceNormal(
+                                face,
+                                (uv.uMin + uv.uMax) / 2,
+                                (uv.vMin + uv.vMax) / 2
+                            );
+                        } catch (_) {}
+                    }
+                    normal = safeVec(normal || (surfaceData && surfaceData.normal));
+                    if (normal && orientation === "reversed") {
+                        normal = { x: -normal.x, y: -normal.y, z: -normal.z };
+                    }
+
+                    adjacent = kernel.adjacentFaces(groupedShape, face) || [];
+                    const edgeCount = Number(kernel.subShapeCount(face, "edge"));
+                    const hash = Number(kernel.hashCode(face, 2147483647));
+                    const bbox = kernel.getBoundingBox(face);
+
+                    if (!Number.isFinite(areaMm2) || areaMm2 < 0) {
+                        throw new Error("OCCT returned an invalid face area.");
+                    }
+                    totalAreaMm2 += areaMm2;
+                    surfaceCounts[surfaceType] = (surfaceCounts[surfaceType] || 0) + 1;
+
+                    const adjacentFaceHashes = Array.isArray(adjacent)
+                        ? adjacent.map(item => {
+                            try {
+                                const value = Number(kernel.hashCode(item, 2147483647));
+                                return Number.isFinite(value) ? value : null;
+                            } catch (_) { return null; }
+                        }).filter(value => value !== null)
+                        : [];
+
+                    regions.push({
+                        regionIndex: i,
+                        faceHash: Number.isFinite(hash) ? hash : null,
+                        adjacentFaceHashes,
+                        surfaceType,
+                        orientation,
+                        areaMm2,
+                        areaM2: areaMm2 / 1000000,
+                        center: toThreeVec(center),
+                        normal: toThreeVec(normal),
+                        edgeCount: Number.isFinite(edgeCount) ? edgeCount : null,
+                        adjacentFaceCount: Array.isArray(adjacent) ? adjacent.length : 0,
+                        boundingBox: toThreeBounds(bbox),
+                        surfaceData: surfaceData || null
+                    });
+                } catch (error) {
+                    failedFaces++;
+                    regions.push({
+                        regionIndex: i,
+                        inspectionError: error && error.message ? error.message : String(error)
+                    });
+                } finally {
+                    if (Array.isArray(adjacent)) {
+                        adjacent.forEach(item => releaseIfSupported(kernel, item));
+                    }
+                    releaseIfSupported(kernel, face);
+                }
+            }
+
+            const regionIndexByHash = new Map();
+            regions.forEach(region => {
+                if (Number.isFinite(region.faceHash)) regionIndexByHash.set(region.faceHash, region.regionIndex);
+            });
+            regions.forEach(region => {
+                region.adjacentRegionIndices = Array.from(new Set(
+                    (region.adjacentFaceHashes || [])
+                        .map(hash => regionIndexByHash.get(hash))
+                        .filter(index => Number.isInteger(index) && index !== region.regionIndex)
+                )).sort((a, b) => a - b);
+            });
+
+            let originalAreaMm2 = null;
+            try { originalAreaMm2 = Number(kernel.getSurfaceArea(sourceShape)); } catch (_) {}
+            const areaDifferenceMm2 = Number.isFinite(originalAreaMm2)
+                ? totalAreaMm2 - originalAreaMm2
+                : null;
+
+            return {
+                ok: failedFaces === 0,
+                version: "20261214-coplanar-face-groups-1",
+                kernel: "OCCT",
+                objectName: object && object.name ? object.name : null,
+                originalFaceCount,
+                groupedFaceCount,
+                mergedFaceCount: Math.max(0, originalFaceCount - groupedFaceCount),
+                reductionPercent: originalFaceCount > 0
+                    ? (Math.max(0, originalFaceCount - groupedFaceCount) / originalFaceCount) * 100
+                    : 0,
+                inspectedRegionCount: regions.filter(region => !region.inspectionError).length,
+                failedRegionCount: failedFaces,
+                originalAreaM2: Number.isFinite(originalAreaMm2) ? originalAreaMm2 / 1000000 : null,
+                groupedAreaM2: totalAreaMm2 / 1000000,
+                areaDifferenceM2: Number.isFinite(areaDifferenceMm2) ? areaDifferenceMm2 / 1000000 : null,
+                surfaceTypes: surfaceCounts,
+                regions,
+                note: "Diagnostic only. OCCT unifies connected same-domain faces on a temporary shape. Original CAD geometry, concrete quantities, Boolean cutouts and shuttering worksheet are not modified. Review area difference and region boundaries before using these regions for takeoff."
+            };
+        } finally {
+            releaseIfSupported(kernel, groupedShape);
+        }
+    }
+
+    /**
+     * Phase 4D-1: non-destructive topology audit of the Phase 4C grouped faces.
+     * Builds a face-adjacency graph from OCCT shared-edge relationships. This
+     * reports topology only; it does not decide whether a face needs formwork.
+     */
+    async function auditFaceTopology(object, options) {
+        const grouped = await groupCoplanarFaces(object, options || {});
+        const regions = Array.isArray(grouped.regions) ? grouped.regions : [];
+        const validRegions = regions.filter(region => !region.inspectionError);
+        const adjacency = new Map();
+        validRegions.forEach(region => {
+            adjacency.set(region.regionIndex, new Set(region.adjacentRegionIndices || []));
+        });
+
+        let directedLinks = 0;
+        let asymmetricLinks = 0;
+        adjacency.forEach((neighbors, index) => {
+            neighbors.forEach(neighbor => {
+                directedLinks++;
+                const reverse = adjacency.get(neighbor);
+                if (!reverse || !reverse.has(index)) asymmetricLinks++;
+            });
+        });
+
+        const visited = new Set();
+        const components = [];
+        adjacency.forEach((_, start) => {
+            if (visited.has(start)) return;
+            const stack = [start];
+            const members = [];
+            visited.add(start);
+            while (stack.length) {
+                const current = stack.pop();
+                members.push(current);
+                (adjacency.get(current) || new Set()).forEach(next => {
+                    if (!visited.has(next) && adjacency.has(next)) {
+                        visited.add(next);
+                        stack.push(next);
+                    }
+                });
+            }
+            components.push(members.sort((a, b) => a - b));
+        });
+
+        const degreeCounts = Object.create(null);
+        let isolatedRegionCount = 0;
+        let maxAdjacentRegionCount = 0;
+        regions.forEach(region => {
+            const degree = (region.adjacentRegionIndices || []).length;
+            degreeCounts[degree] = (degreeCounts[degree] || 0) + 1;
+            if (degree === 0 && !region.inspectionError) isolatedRegionCount++;
+            maxAdjacentRegionCount = Math.max(maxAdjacentRegionCount, degree);
+            region.connectedComponent = components.findIndex(component => component.includes(region.regionIndex));
+        });
+
+        return {
+            ok: grouped.ok && asymmetricLinks === 0,
+            version: "20261214-face-topology-audit-1",
+            objectName: grouped.objectName,
+            sourceFaceCount: grouped.originalFaceCount,
+            groupedRegionCount: grouped.groupedFaceCount,
+            inspectedRegionCount: grouped.inspectedRegionCount,
+            failedRegionCount: grouped.failedRegionCount,
+            connectedComponentCount: components.length,
+            isolatedRegionCount,
+            directedAdjacencyLinkCount: directedLinks,
+            asymmetricAdjacencyLinkCount: asymmetricLinks,
+            maxAdjacentRegionCount,
+            adjacencyDegreeSummary: degreeCounts,
+            originalAreaM2: grouped.originalAreaM2,
+            groupedAreaM2: grouped.groupedAreaM2,
+            areaDifferenceM2: grouped.areaDifferenceM2,
+            regions,
+            components,
+            note: "Phase 4D-1 diagnostic only. Adjacency is derived from OCCT shared-edge topology between grouped faces. Component membership and adjacency do not classify exposure, support, concrete contact, or shuttering requirements. No CAD geometry, Boolean features, concrete quantities, or worksheets are modified."
+        };
+    }
+
+
+    /**
+     * Phase 4A restoration: exact OCCT distance/common measurement.
+     * Distances are in model units (mm); areas in mm²; volumes in mm³.
+     * No source object or cached shape is modified.
+     */
+    async function measureContact(objectA, objectB, toleranceMm) {
+        const kernel = await getKernel();
+        const tolerance = Number.isFinite(Number(toleranceMm))
+            ? Math.max(0, Number(toleranceMm)) : 0.5;
+        const shapeA = await objectToShape(objectA, kernel);
+        const shapeB = await objectToShape(objectB, kernel);
+
+        const distanceMm = Number(kernel.distanceBetween(shapeA, shapeB));
+        if (!Number.isFinite(distanceMm)) {
+            throw new Error("OCCT returned an invalid distance between the selected solids.");
+        }
+        if (distanceMm > tolerance) {
+            return {
+                ok: true, status: "SEPARATE", distanceMm,
+                commonAreaMm2: 0, commonVolumeMm3: 0,
+                contactFacePairCount: 0, toleranceMm: tolerance,
+                method: "solid-distance-and-face-common"
+            };
+        }
+
+        // A Boolean common of two solids is volume-oriented. Two solids that
+        // touch only along a face can therefore produce a null/zero-volume
+        // result. Check volumetric overlap first, then intersect their
+        // individual B-Rep faces to detect a shared 2D contact region.
+        let solidCommon = null;
+        let commonVolumeMm3 = 0;
+        try {
+            solidCommon = kernel.common(shapeA, shapeB);
+            if (solidCommon &&
+                !(typeof kernel.isNull === "function" && kernel.isNull(solidCommon))) {
+                commonVolumeMm3 = Math.max(
+                    0, Number(kernel.getVolume(solidCommon)) || 0
+                );
+            }
+        } catch (_) {
+            // Face-level test below remains useful when the solid common
+            // operation cannot represent a zero-thickness contact.
+        } finally {
+            releaseIfSupported(kernel, solidCommon);
+        }
+
+        if (commonVolumeMm3 > 1e-3) {
+            return {
+                ok: true, status: "OVERLAP", distanceMm,
+                commonAreaMm2: 0, commonVolumeMm3,
+                contactFacePairCount: 0, toleranceMm: tolerance,
+                method: "solid-volume-common"
+            };
+        }
+
+        const facesA = kernel.getSubShapes(shapeA, "face");
+        const facesB = kernel.getSubShapes(shapeB, "face");
+        if (!Array.isArray(facesA) || !Array.isArray(facesB)) {
+            (Array.isArray(facesA) ? facesA : []).forEach(f => releaseIfSupported(kernel, f));
+            (Array.isArray(facesB) ? facesB : []).forEach(f => releaseIfSupported(kernel, f));
+            return {
+                ok: false, status: "UNRESOLVED", distanceMm,
+                commonAreaMm2: 0, commonVolumeMm3,
+                contactFacePairCount: 0, toleranceMm: tolerance,
+                reason: "OCCT could not enumerate face subshapes.",
+                method: "solid-distance-and-face-common"
+            };
+        }
+
+        const boxesA = [];
+        const boxesB = [];
+        const normalsA = [];
+        const normalsB = [];
+        const faceAreaThresholdMm2 = 1e-4;
+        const maxFacePairChecks = 50000;
+        let facePairChecks = 0;
+        let commonAreaMm2 = 0;
+        let contactFacePairCount = 0;
+        let faceCheckErrors = 0;
+
+        const readFaceData = (face, boxes, normals, index) => {
+            let box = null;
+            let normal = null;
+            try { box = kernel.getBoundingBox(face); } catch (_) {}
+            try {
+                const uv = kernel.uvBounds(face);
+                if (uv && Number.isFinite(uv.uMin) && Number.isFinite(uv.uMax) &&
+                    Number.isFinite(uv.vMin) && Number.isFinite(uv.vMax)) {
+                    normal = kernel.surfaceNormal(
+                        face,
+                        (uv.uMin + uv.uMax) / 2,
+                        (uv.vMin + uv.vMax) / 2
+                    );
+                    if (String(kernel.shapeOrientation(face)) === "reversed" && normal) {
+                        const n = Array.isArray(normal) || ArrayBuffer.isView(normal)
+                            ? Array.from(normal) : [normal.x, normal.y, normal.z];
+                        normal = n.map(v => -Number(v));
+                    }
+                }
+            } catch (_) {}
+            boxes[index] = box;
+            normals[index] = normal;
+        };
+
+        const boxesOverlap = (a, b, pad) => {
+            if (!a || !b) return true; // Do not reject a pair if OCCT omitted its box.
+            return Number(a.xmin) <= Number(b.xmax) + pad &&
+                Number(a.xmax) + pad >= Number(b.xmin) &&
+                Number(a.ymin) <= Number(b.ymax) + pad &&
+                Number(a.ymax) + pad >= Number(b.ymin) &&
+                Number(a.zmin) <= Number(b.zmax) + pad &&
+                Number(a.zmax) + pad >= Number(b.zmin);
+        };
+
+        try {
+            facesA.forEach((face, i) => readFaceData(face, boxesA, normalsA, i));
+            facesB.forEach((face, i) => readFaceData(face, boxesB, normalsB, i));
+
+            for (let i = 0; i < facesA.length; i++) {
+                for (let j = 0; j < facesB.length; j++) {
+                    if (!boxesOverlap(boxesA[i], boxesB[j], tolerance)) continue;
+                    facePairChecks++;
+                    if (facePairChecks > maxFacePairChecks) {
+                        return {
+                            ok: false, status: "UNRESOLVED", distanceMm,
+                            commonAreaMm2, commonVolumeMm3, contactFacePairCount,
+                            facePairChecks, faceCheckErrors,
+                            toleranceMm: tolerance,
+                            reason: "Face-pair check limit exceeded.",
+                            method: "solid-distance-and-face-common"
+                        };
+                    }
+
+                    let pairCommon = null;
+                    try {
+                        pairCommon = kernel.common(facesA[i], facesB[j]);
+                        if (!pairCommon ||
+                            (typeof kernel.isNull === "function" && kernel.isNull(pairCommon))) {
+                            continue;
+                        }
+                        const area = Math.max(
+                            0, Number(kernel.getSurfaceArea(pairCommon)) || 0
+                        );
+                        const volume = Math.max(
+                            0, Number(kernel.getVolume(pairCommon)) || 0
+                        );
+
+                        // Face/face common should be a 2D region. A positive
+                        // area with negligible volume is verified face contact.
+                        if (area > faceAreaThresholdMm2 && volume <= 1e-3) {
+                            commonAreaMm2 += area;
+                            contactFacePairCount++;
+                        }
+                    } catch (_) {
+                        faceCheckErrors++;
+                    } finally {
+                        releaseIfSupported(kernel, pairCommon);
+                    }
+                }
+            }
+        } finally {
+            facesA.forEach(face => releaseIfSupported(kernel, face));
+            facesB.forEach(face => releaseIfSupported(kernel, face));
+        }
+
+        let status = "NEAR_CONTACT";
+        if (commonAreaMm2 > faceAreaThresholdMm2) status = "FACE_CONTACT";
+        else if (faceCheckErrors > 0) status = "UNRESOLVED";
+
+        return {
+            ok: faceCheckErrors === 0,
+            status,
+            distanceMm,
+            commonAreaMm2,
+            commonVolumeMm3,
+            contactFacePairCount,
+            facePairChecks,
+            faceCheckErrors,
+            toleranceMm: tolerance,
+            method: "solid-distance-and-face-common",
+            note: "Face contact is measured by intersecting individual B-Rep face pairs because a solid/solid Boolean common may return no volumetric shape for zero-thickness shared-face contact. A positive shared face area is required for FACE_CONTACT."
+        };
+    }
+
+    function occtBoxGap(a, b) {
+        if (!a || !b) return null;
+        const dx = Math.max(0, Number(a.xmin) - Number(b.xmax), Number(b.xmin) - Number(a.xmax));
+        const dy = Math.max(0, Number(a.ymin) - Number(b.ymax), Number(b.ymin) - Number(a.ymax));
+        const dz = Math.max(0, Number(a.zmin) - Number(b.zmax), Number(b.zmin) - Number(a.zmax));
+        return Math.hypot(dx, dy, dz);
+    }
+
+    /**
+     * Phase 4D-2: classify each grouped boundary face against other visible
+     * solid CAD objects. A single fused solid's concave boundary faces remain
+     * boundary faces; only verified coincident support contact is deducted.
+     * Near contacts and Boolean overlaps are deliberately unresolved.
+     */
+    async function classifyFaceExposure(object, options) {
+        options = options || {};
+        if (!object || !object.isObject3D) {
+            throw new TypeError("A valid Three.js CAD solid is required.");
+        }
+        const kernel = await getKernel();
+        const toleranceMm = Number.isFinite(Number(options.toleranceMm))
+            ? Math.max(0, Number(options.toleranceMm)) : 0.5;
+        const contactAreaThresholdMm2 = Number.isFinite(Number(options.contactAreaThresholdMm2))
+            ? Math.max(0, Number(options.contactAreaThresholdMm2)) : 1.0;
+        const maxCandidates = Number.isFinite(Number(options.maxCandidates))
+            ? Math.max(1, Math.floor(Number(options.maxCandidates))) : 100;
+        const sourceShape = await objectToShape(object, kernel);
+        let groupedShape = null;
+        const faceHandles = [];
+        const candidateShapes = [];
+        const skippedCandidates = [];
+        try {
+            if (typeof kernel.unifySameDomain !== "function") {
+                throw new Error("OCCT unifySameDomain() is unavailable.");
+            }
+            groupedShape = await kernel.unifySameDomain(sourceShape);
+            if (!groupedShape || (typeof kernel.isNull === "function" && kernel.isNull(groupedShape))) {
+                throw new Error("OCCT could not create grouped face regions.");
+            }
+            const faces = kernel.getSubShapes(groupedShape, "face");
+            if (!Array.isArray(faces)) throw new Error("OCCT could not enumerate grouped faces.");
+            faceHandles.push(...faces);
+
+            const ctx = global.CAD && typeof global.CAD.createContext === "function"
+                ? global.CAD.createContext() : null;
+            const allObjects = ctx && typeof ctx.getObjects === "function"
+                ? (ctx.getObjects() || []) : [];
+            const others = allObjects.filter(candidate =>
+                candidate && candidate !== object && candidate.isMesh &&
+                candidate.geometry && candidate.visible !== false &&
+                String(candidate.userData && candidate.userData.type || "").toLowerCase() === "solid"
+            );
+
+            for (const candidate of others) {
+                if (candidateShapes.length >= maxCandidates) {
+                    skippedCandidates.push({
+                        name: candidate.name || candidate.uuid || "",
+                        reason: "Candidate limit reached."
+                    });
+                    continue;
+                }
+                try {
+                    const shape = await objectToShape(candidate, kernel);
+                    candidateShapes.push({
+                        object: candidate,
+                        shape,
+                        bbox: kernel.getBoundingBox(shape)
+                    });
+                } catch (error) {
+                    skippedCandidates.push({
+                        name: candidate.name || candidate.uuid || "",
+                        reason: error && error.message ? error.message : String(error)
+                    });
+                }
+            }
+
+            const regions = [];
+            let failedRegionCount = 0;
+            for (let i = 0; i < faceHandles.length; i++) {
+                const face = faceHandles[i];
+                try {
+                    const areaMm2 = Math.max(0, Number(kernel.getSurfaceArea(face)) || 0);
+                    const hash = Number(kernel.hashCode(face, 2147483647));
+                    const bbox = kernel.getBoundingBox(face);
+                    const nearby = [];
+                    let unresolvedReason = null;
+
+                    for (const candidate of candidateShapes) {
+                        const broadGap = occtBoxGap(bbox, candidate.bbox);
+                        if (broadGap !== null && broadGap > toleranceMm) continue;
+                        let distanceMm;
+                        try {
+                            distanceMm = Number(kernel.distanceBetween(face, candidate.shape));
+                        } catch (error) {
+                            unresolvedReason = error && error.message
+                                ? error.message : "OCCT face-to-solid distance failed.";
+                            continue;
+                        }
+                        if (!Number.isFinite(distanceMm)) {
+                            unresolvedReason = "OCCT returned an invalid face-to-solid distance.";
+                            continue;
+                        }
+                        if (distanceMm > toleranceMm) continue;
+
+                        let commonShape = null;
+                        try {
+                            commonShape = kernel.common(face, candidate.shape);
+                            const commonAreaMm2 = commonShape &&
+                                !(typeof kernel.isNull === "function" && kernel.isNull(commonShape))
+                                ? Math.max(0, Number(kernel.getSurfaceArea(commonShape)) || 0) : 0;
+                            const commonVolumeMm3 = commonShape &&
+                                !(typeof kernel.isNull === "function" && kernel.isNull(commonShape))
+                                ? Math.max(0, Number(kernel.getVolume(commonShape)) || 0) : 0;
+                            nearby.push({
+                                objectUuid: candidate.object.uuid || "",
+                                objectName: candidate.object.name || "",
+                                distanceMm,
+                                commonAreaMm2,
+                                commonVolumeMm3
+                            });
+                        } catch (error) {
+                            unresolvedReason = error && error.message
+                                ? error.message : "OCCT face contact intersection failed.";
+                        } finally {
+                            releaseIfSupported(kernel, commonShape);
+                        }
+                    }
+
+                    const overlap = nearby.find(item => item.commonVolumeMm3 > 1e-3);
+                    const supported = nearby.filter(item =>
+                        item.commonAreaMm2 >= contactAreaThresholdMm2 &&
+                        item.commonVolumeMm3 <= 1e-3 &&
+                        item.commonAreaMm2 >= areaMm2 - Math.max(contactAreaThresholdMm2, areaMm2 * 1e-5)
+                    );
+                    const partialContacts = nearby.filter(item =>
+                        item.commonAreaMm2 >= contactAreaThresholdMm2 &&
+                        item.commonVolumeMm3 <= 1e-3 &&
+                        item.commonAreaMm2 < areaMm2 - Math.max(contactAreaThresholdMm2, areaMm2 * 1e-5)
+                    );
+                    let classification;
+                    let reason;
+                    if (overlap) {
+                        classification = "UNRESOLVED";
+                        reason = "A neighbouring solid overlaps this face; review the CAD solids.";
+                    } else if (supported.length) {
+                        classification = "SUPPORTED";
+                        reason = "The full face area is coincident with a neighbouring solid, verified by OCCT common().";
+                    } else if (partialContacts.length) {
+                        classification = "UNRESOLVED";
+                        reason = "Partial face contact detected. Split the face/contact region before deducting shuttering.";
+                    } else if (unresolvedReason) {
+                        classification = "UNRESOLVED";
+                        reason = unresolvedReason;
+                    } else if (nearby.length) {
+                        classification = "UNRESOLVED";
+                        reason = "A neighbouring solid is within tolerance but no reliable shared face area was found.";
+                    } else {
+                        classification = "EXPOSED";
+                        reason = "No other visible solid was found in face contact within the configured tolerance.";
+                    }
+
+                    regions.push({
+                        regionIndex: i,
+                        faceHash: Number.isFinite(hash) ? hash : null,
+                        areaMm2,
+                        areaM2: areaMm2 / 1000000,
+                        classification,
+                        reason,
+                        contactCandidates: nearby,
+                        partialContactAreaM2: partialContacts.reduce(
+                            (sum, item) => sum + item.commonAreaMm2, 0
+                        ) / 1000000,
+                        supportedBy: supported.map(item => ({
+                            objectUuid: item.objectUuid,
+                            objectName: item.objectName,
+                            contactAreaM2: item.commonAreaMm2 / 1000000
+                        }))
+                    });
+                } catch (error) {
+                    failedRegionCount++;
+                    regions.push({
+                        regionIndex: i,
+                        classification: "UNRESOLVED",
+                        reason: error && error.message ? error.message : String(error)
+                    });
+                }
+            }
+
+            const counts = { EXPOSED: 0, SUPPORTED: 0, INTERNAL_INTERFACE: 0, UNRESOLVED: 0 };
+            let exposedAreaM2 = 0, supportedAreaM2 = 0, unresolvedAreaM2 = 0;
+            regions.forEach(region => {
+                if (counts[region.classification] !== undefined) counts[region.classification]++;
+                if (region.classification === "EXPOSED") exposedAreaM2 += region.areaM2 || 0;
+                else if (region.classification === "SUPPORTED") supportedAreaM2 += region.areaM2 || 0;
+                else if (region.classification === "UNRESOLVED") unresolvedAreaM2 += region.areaM2 || 0;
+            });
+
+            return {
+                ok: failedRegionCount === 0 && skippedCandidates.length === 0,
+                version: "20261214-face-exposure-classifier-1",
+                objectName: object.name || null,
+                toleranceMm,
+                contactAreaThresholdMm2,
+                sourceFaceCount: Number(kernel.subShapeCount(sourceShape, "face")),
+                groupedRegionCount: regions.length,
+                inspectedRegionCount: regions.length - failedRegionCount,
+                failedRegionCount,
+                candidateSolidCount: others.length,
+                testedCandidateCount: candidateShapes.length,
+                skippedCandidates,
+                classificationCounts: counts,
+                exposedAreaM2,
+                supportedAreaM2,
+                unresolvedAreaM2,
+                regions,
+                note: "Diagnostic only. EXPOSED means no verified contact was found against other visible solid objects; it does not mean every exposed face necessarily needs shuttering. SUPPORTED requires OCCT common face area. UNRESOLVED contacts and overlaps must be reviewed. A single fused solid's concave boundary faces remain boundary faces. No CAD geometry, Boolean features, concrete quantities, or worksheets are modified."
+            };
+        } finally {
+            faceHandles.forEach(face => releaseIfSupported(kernel, face));
+            releaseIfSupported(kernel, groupedShape);
+        }
+    }
+
     const engine = Object.freeze({
         name: "occt-wasm",
-        version: "1.5.0-cutout-editable-rebuild-1",
+        version: "1.6.0-face-contact-pair-2",
         ready: async function () {
             await getKernel();
             return global.SafarEdgeOCCTStatus;
@@ -1491,6 +2330,11 @@
         cutoutFromProfile: cutoutFromProfile,
         cutoutFeatures: cutoutFeatureManager,
         validateSolid: validateSolid,
+        inspectFaces: inspectFaces,
+        groupCoplanarFaces: groupCoplanarFaces,
+        auditFaceTopology: auditFaceTopology,
+        measureContact: measureContact,
+        classifyFaceExposure: classifyFaceExposure,
         releaseObject: async function (object) {
             const kernel = await getKernel();
             const shape = shapeHandles.get(object);

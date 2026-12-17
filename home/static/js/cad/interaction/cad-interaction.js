@@ -324,24 +324,30 @@ function onMouseMove(event) {
         }
 
         // Calculate movement in drawing coordinates
+
+        // Calculate movement in drawing coordinates
         const dx = pt.x - objectDrag.lastPoint.x;
         const dy = pt.y - objectDrag.lastPoint.y;
+        const dz = (pt.z || 0) - (objectDrag.lastPoint.z || 0);
 
-        if (Math.abs(dx) > 0 || Math.abs(dy) > 0) {
-
+        if (dx !== 0 || dy !== 0 || dz !== 0) {
             translateCadObjects(
                 objectDrag.objects,
                 dx,
-                dy
+                dy,
+                dz
             );
 
-            objectDrag.dx += dx;
-            objectDrag.dy += dy;
-
-            objectDrag.lastPoint.copy(pt);
+            objectDrag.dx = (objectDrag.dx || 0) + dx;
+            objectDrag.dy = (objectDrag.dy || 0) + dy;
+            objectDrag.dz = (objectDrag.dz || 0) + dz;
         }
 
+        // Update the previous cursor position after every movement.
+        objectDrag.lastPoint.copy(pt);
+
         return;
+
     }
 
     // WINDOW / CROSSING SELECTION
@@ -881,13 +887,15 @@ function onMouseUp(event) {
 
         if (drag.moved &&
             (Math.abs(drag.dx) > 0.000001 ||
-            Math.abs(drag.dy) > 0.000001)) {
+             Math.abs(drag.dy) > 0.000001 ||
+             Math.abs(drag.dz || 0) > 0.000001)) {
 
             undoStack.push({
                 type: 'move',
                 objs: drag.objects,
-                dx: drag.dx,
-                dy: drag.dy
+                dx: drag.dx || 0,
+                dy: drag.dy || 0,
+                dz: drag.dz || 0
             });
 
             redoStack = [];

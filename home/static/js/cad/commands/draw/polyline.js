@@ -181,8 +181,8 @@
 
     function onClick(point, context) {
 
-        context.clearPreview();
-
+        // Keep the existing preview visible until setPreview()
+        // replaces it with the updated connected polyline.
         const state = context.getState();
 
         // First vertex
