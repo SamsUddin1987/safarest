@@ -101,6 +101,7 @@
     let layerQuickSelect = null;
     let extrudeHeightInput = null;
     let extrudeHeightMm = 3000;
+    let depthAnchorMode = 'BOTTOM'; // BOTTOM keeps Bottom RL fixed; TOP keeps Top RL fixed.
     // EXTRUDE direction configuration
     let extrudeDirectionMode = 'NORMAL';
     let extrudeSideMode = 'ONE_SIDE';
@@ -215,74 +216,339 @@
         return layer && layer.color ? layer.color : '#ffffff';
     }
 
-    function ensureSolidEdges(object) {
-        if (!object || !object.geometry || !object.children) return null;
+    function isRccSlabForDisplay(object) {
+        const layer = String(object && object.userData && object.userData.layer || '').toLowerCase();
+        const memberType = String(object && object.userData &&
+            (object.userData.memberType || object.userData.structuralMemberType) || '').toLowerCase();
+        return layer.includes('slab') || memberType === 'slab';
+    }
 
-        let edgeLines = object.children.find(child =>
-            child && child.userData && child.userData.isCadSolidEdges
+    function getRccColumnWorldBoxes(exceptObject) {
+        // Use one active CAD context for both object-list and scene access.
+        // Earlier versions repeatedly created context wrappers and silently
+        // fell back to the uncut outline when no owner was discovered.
+        const boxes = [];
+        const seen = new Set();
+        let cadContext = null;
+        try { cadContext = context(); } catch (_) {}
+
+        const isColumnMetadata = data => {
+            if (!data) return false;
+            return [
+                data.layer, data.layerName, data.layer_name,
+                data.memberType, data.structuralMemberType,
+                data.member_type, data.structural_type, data.category
+            ].some(value => String(value || '').trim().toLowerCase().includes('column'));
+        };
+
+        const candidates = [];
+        const add = obj => {
+            if (obj && obj !== exceptObject && !candidates.includes(obj)) candidates.push(obj);
+        };
+        try {
+            const list = cadContext && typeof cadContext.getObjects === 'function'
+                ? cadContext.getObjects() : [];
+            if (Array.isArray(list)) list.forEach(add);
+        } catch (_) {}
+        try {
+            const root = cadContext && typeof cadContext.getScene === 'function'
+                ? cadContext.getScene() : null;
+            if (root && typeof root.updateMatrixWorld === 'function') root.updateMatrixWorld(true);
+            if (root && typeof root.traverse === 'function') root.traverse(add);
+        } catch (_) {}
+
+        candidates.forEach(candidate => {
+            if (!candidate || candidate === exceptObject) return;
+            let owner = candidate;
+            let cursor = candidate;
+            while (cursor) {
+                if (isColumnMetadata(cursor.userData)) { owner = cursor; break; }
+                cursor = cursor.parent;
+            }
+            if (!isColumnMetadata(owner.userData) || seen.has(owner)) return;
+            seen.add(owner);
+            try {
+                if (typeof owner.updateWorldMatrix === 'function') owner.updateWorldMatrix(true, true);
+                else if (typeof owner.updateMatrixWorld === 'function') owner.updateMatrixWorld(true);
+                const box = new THREE.Box3().setFromObject(owner);
+                if (!box.isEmpty() && [box.min.x,box.min.y,box.min.z,box.max.x,box.max.y,box.max.z].every(Number.isFinite)) {
+                    boxes.push(box);
+                }
+            } catch (_) {}
+        });
+        return boxes;
+    }
+
+    function createSlabEdgesClippedAtColumns(object, sourceGeometry) {
+        const columns = getRccColumnWorldBoxes(object);
+        if (!columns.length) return sourceGeometry;
+        if (typeof object.updateMatrixWorld === 'function') object.updateMatrixWorld(true);
+        const attr = sourceGeometry && sourceGeometry.getAttribute && sourceGeometry.getAttribute('position');
+        if (!attr || attr.count < 2) return sourceGeometry;
+
+        const out = [];
+        const toWorld = p => object.localToWorld(p.clone());
+        const toLocal = p => object.worldToLocal(p.clone());
+        const pointAt = (a, b, t) => new THREE.Vector3(
+            a.x + (b.x-a.x)*t, a.y + (b.y-a.y)*t, a.z + (b.z-a.z)*t
+        );
+        function intervalForBox(a, b, box) {
+            // Slab perimeter clipping is a plan-footprint operation. Do not
+            // require Z overlap: column/slab top levels can differ by tiny
+            // modelling tolerances, while their XY junction must remain clean.
+            const e = 1.0;
+            const lo = [box.min.x-e, box.min.y-e];
+            const hi = [box.max.x+e, box.max.y+e];
+            const av = [a.x,a.y], bv = [b.x,b.y];
+            let t0=0, t1=1;
+            for (let k=0;k<2;k++) {
+                const d=bv[k]-av[k];
+                if (Math.abs(d)<1e-10) {
+                    if (av[k]<lo[k] || av[k]>hi[k]) return null;
+                } else {
+                    let x=(lo[k]-av[k])/d, y=(hi[k]-av[k])/d;
+                    if (x>y) { const q=x; x=y; y=q; }
+                    t0=Math.max(t0,x);
+                    t1=Math.min(t1,y);
+                    if (t0>=t1) return null;
+                }
+            }
+            return [Math.max(0,t0),Math.min(1,t1)];
+        }
+
+        // EdgesGeometry is a sequence of independent line segments. Remove only
+        // the portions inside column world-space footprints, leaving all other
+        // slab edges and all solid surfaces/materials unchanged.
+        for (let i=0;i+1<attr.count;i+=2) {
+            const a=toWorld(new THREE.Vector3(attr.getX(i),attr.getY(i),attr.getZ(i)));
+            const b=toWorld(new THREE.Vector3(attr.getX(i+1),attr.getY(i+1),attr.getZ(i+1)));
+            const cuts=[];
+            columns.forEach(box => { const r=intervalForBox(a,b,box); if (r && r[1]-r[0]>1e-8) cuts.push(r); });
+            if (!cuts.length) {
+                const p=toLocal(a), q=toLocal(b); out.push(p.x,p.y,p.z,q.x,q.y,q.z); continue;
+            }
+            cuts.sort((x,y)=>x[0]-y[0]);
+            const merged=[];
+            cuts.forEach(r=>{
+                const last=merged[merged.length-1];
+                if (last && r[0]<=last[1]+1e-8) last[1]=Math.max(last[1],r[1]);
+                else merged.push([r[0],r[1]]);
+            });
+            let cursor=0;
+            const emit=(t0,t1)=>{
+                if (t1-t0<=1e-8) return;
+                const p=toLocal(pointAt(a,b,t0)), q=toLocal(pointAt(a,b,t1));
+                out.push(p.x,p.y,p.z,q.x,q.y,q.z);
+            };
+            merged.forEach(r=>{ emit(cursor,r[0]); cursor=Math.max(cursor,r[1]); });
+            emit(cursor,1);
+        }
+        const geometry=new THREE.BufferGeometry();
+        geometry.setAttribute('position',new THREE.Float32BufferAttribute(out,3));
+        return geometry;
+    }
+
+
+    // Build a display-only slab mesh with RCC column footprints removed.
+    // The source CAD mesh remains intact for selection, editing and takeoff.
+    function clipSlabTriangleAgainstColumnBoxes(object, sourceGeometry, boxes) {
+        if (typeof object.updateMatrixWorld === 'function') object.updateMatrixWorld(true);
+        const pos = sourceGeometry && sourceGeometry.getAttribute && sourceGeometry.getAttribute('position');
+        if (!pos || pos.count < 3) return null;
+        const index = sourceGeometry.index;
+        const triangleCount = index ? index.count / 3 : pos.count / 3;
+        const out = [];
+
+        const readVertex = n => {
+            const i = index ? index.getX(n) : n;
+            const local = new THREE.Vector3(pos.getX(i), pos.getY(i), pos.getZ(i));
+            return object.localToWorld(local);
+        };
+        const interpolate = (a, b, t) => new THREE.Vector3(
+            a.x + (b.x-a.x)*t, a.y + (b.y-a.y)*t, a.z + (b.z-a.z)*t
         );
 
-        // Outlines are derived display helpers. Avoid generating a potentially
-        // expensive line mesh while FILL is ON; build it only for FILL OFF.
-        if (solidFillEnabled) {
-            if (edgeLines) edgeLines.visible = false;
-            return edgeLines;
+        function clipHalfSpace(poly, axis, value, keepLess) {
+            if (!poly.length) return [];
+            const result = [];
+            const inside = p => keepLess ? p[axis] <= value + 1e-7 : p[axis] >= value - 1e-7;
+            for (let i=0; i<poly.length; i++) {
+                const a = poly[i], b = poly[(i+1)%poly.length];
+                const ia = inside(a), ib = inside(b);
+                if (ia && ib) result.push(b.clone());
+                else if (ia && !ib) {
+                    const d = b[axis]-a[axis];
+                    if (Math.abs(d)>1e-12) result.push(interpolate(a,b,(value-a[axis])/d));
+                } else if (!ia && ib) {
+                    const d = b[axis]-a[axis];
+                    if (Math.abs(d)>1e-12) result.push(interpolate(a,b,(value-a[axis])/d));
+                    result.push(b.clone());
+                }
+            }
+            return result;
         }
 
-        const position = object.geometry.getAttribute('position');
+        // Return polygon fragments outside one AABB; the remaining inside
+        // fragment is intentionally discarded.
+        function subtractBox(poly, box) {
+            let candidates = [poly];
+            const outside = [];
+            const planes = [
+                ['x', box.min.x, false], ['x', box.max.x, true],
+                ['y', box.min.y, false], ['y', box.max.y, true],
+                ['z', box.min.z, false], ['z', box.max.z, true]
+            ];
+            planes.forEach(([axis, value, keepLess]) => {
+                const next = [];
+                candidates.forEach(candidate => {
+                    const outSide = clipHalfSpace(candidate, axis, value, !keepLess);
+                    if (outSide.length >= 3) outside.push(outSide);
+                    const inSide = clipHalfSpace(candidate, axis, value, keepLess);
+                    if (inSide.length >= 3) next.push(inSide);
+                });
+                candidates = next;
+            });
+            return outside;
+        }
+
+        for (let t=0; t<triangleCount; t++) {
+            let pieces = [[readVertex(t*3), readVertex(t*3+1), readVertex(t*3+2)]];
+            boxes.forEach(box => {
+                const next = [];
+                pieces.forEach(poly => next.push(...subtractBox(poly, box)));
+                pieces = next;
+            });
+            pieces.forEach(poly => {
+                if (poly.length < 3) return;
+                const first = object.worldToLocal(poly[0].clone());
+                for (let i=1; i<poly.length-1; i++) {
+                    const b = object.worldToLocal(poly[i].clone());
+                    const c = object.worldToLocal(poly[i+1].clone());
+                    out.push(first.x,first.y,first.z,b.x,b.y,b.z,c.x,c.y,c.z);
+                }
+            });
+        }
+
+        const geometry = new THREE.BufferGeometry();
+        geometry.setAttribute('position', new THREE.Float32BufferAttribute(out, 3));
+        if (geometry.computeVertexNormals) geometry.computeVertexNormals();
+        if (geometry.computeBoundingSphere) geometry.computeBoundingSphere();
+        return geometry;
+    }
+
+    function ensureSlabDisplaySurface(object) {
+        if (!object || !object.geometry || !object.children || !isRccSlabForDisplay(object)) return null;
+        let display = object.children.find(child =>
+            child && child.userData && child.userData.isSafarSlabDisplaySurface
+        );
+        if (typeof object.updateMatrixWorld === 'function') object.updateMatrixWorld(true);
+        const boxes = getRccColumnWorldBoxes(object);
+        const sourceVersion = object.geometry.getAttribute('position') &&
+            (object.geometry.getAttribute('position').version || 0);
+        const objectTransform = object.matrixWorld && object.matrixWorld.elements
+            ? object.matrixWorld.elements.map(v => Number(v).toFixed(5)).join(',')
+            : '';
+        const signature = [
+            object.geometry.uuid, sourceVersion, objectTransform,
+            ...boxes.map(box => [
+                box.min.x,box.min.y,box.min.z,box.max.x,box.max.y,box.max.z
+            ].map(v => Number(v).toFixed(3)).join(','))
+        ].join('|');
+
+        if (!display) {
+            display = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial({
+                color: 0xffffff, side: THREE.DoubleSide,
+                depthTest: true, depthWrite: true,
+                transparent: false, toneMapped: false
+            }));
+            display.name = 'SAFAR_EDGE_SLAB_DISPLAY_SURFACE';
+            display.userData = display.userData || {};
+            display.userData.isSafarSlabDisplaySurface = true;
+            display.renderOrder = 0;
+            display.frustumCulled = false;
+            object.add(display);
+        }
+
+        if (display.userData.sourceSignature !== signature) {
+            const clipped = boxes.length
+                ? clipSlabTriangleAgainstColumnBoxes(object, object.geometry, boxes)
+                : object.geometry.clone();
+            if (clipped) {
+                if (display.geometry) display.geometry.dispose();
+                display.geometry = clipped;
+                display.userData.sourceSignature = signature;
+            }
+        }
+
+        const sourceMaterial = Array.isArray(object.material) ? object.material[0] : object.material;
+        if (sourceMaterial && sourceMaterial.color && display.material) {
+            display.material.color.copy(sourceMaterial.color);
+            display.material.opacity = sourceMaterial.opacity === undefined ? 1 : sourceMaterial.opacity;
+            display.material.transparent = !!sourceMaterial.transparent;
+            display.material.needsUpdate = true;
+        }
+        display.visible = solidFillEnabled;
+        return display;
+    }
+
+    function ensureSolidEdges(object) {
+        if (!object || !object.geometry || !object.children) return null;
+        let edgeLines=object.children.find(child=>child && child.userData && child.userData.isCadSolidEdges);
+        if (solidFillEnabled) { if (edgeLines) edgeLines.visible=false; return edgeLines; }
+
+        const position=object.geometry.getAttribute('position');
         if (!position || !position.count) return null;
-        const positionVersion = position.version || 0;
-
-        const edgePosition = edgeLines && edgeLines.geometry &&
-            edgeLines.geometry.getAttribute &&
-            edgeLines.geometry.getAttribute('position');
-        const edgeGeometryInvalid = !edgePosition || !edgePosition.count;
-
-        const needsGeometry = !edgeLines ||
-            edgeGeometryInvalid ||
-            edgeLines.userData.sourceGeometryId !== object.geometry.uuid ||
-            edgeLines.userData.sourcePositionVersion !== positionVersion;
+        const positionVersion=position.version || 0;
+        const needsBase=!edgeLines || !edgeLines.userData.baseEdgeGeometry ||
+            edgeLines.userData.sourceGeometryId!==object.geometry.uuid ||
+            edgeLines.userData.sourcePositionVersion!==positionVersion;
 
         if (!edgeLines) {
-            edgeLines = new THREE.LineSegments(
-                new THREE.EdgesGeometry(object.geometry, 5),
-                new THREE.LineBasicMaterial({
-                    color: getSolidLayerColor(object),
-                    depthTest: true,
-                    depthWrite: false,
-                    transparent: false,
-                    toneMapped: false
-                })
-            );
-            edgeLines.name = 'SAFAR_EDGE_SOLID_OUTLINES';
-            edgeLines.userData = edgeLines.userData || {};
-            edgeLines.userData.isCadSolidEdges = true;
+            edgeLines=new THREE.LineSegments(new THREE.BufferGeometry(),new THREE.LineBasicMaterial({
+                color:getSolidLayerColor(object), depthTest:true, depthWrite:false,
+                transparent:false, toneMapped:false
+            }));
+            edgeLines.name='SAFAR_EDGE_SOLID_OUTLINES';
+            edgeLines.userData=edgeLines.userData || {};
+            edgeLines.userData.isCadSolidEdges=true;
             object.add(edgeLines);
-        } else if (needsGeometry) {
-            if (edgeLines.geometry) edgeLines.geometry.dispose();
-            edgeLines.geometry = new THREE.EdgesGeometry(object.geometry, 5);
+        }
+        if (needsBase) {
+            if (edgeLines.userData.baseEdgeGeometry) edgeLines.userData.baseEdgeGeometry.dispose();
+            edgeLines.userData.baseEdgeGeometry=new THREE.EdgesGeometry(object.geometry,5);
+            edgeLines.userData.sourceGeometryId=object.geometry.uuid;
+            edgeLines.userData.sourcePositionVersion=positionVersion;
         }
 
-        const rebuiltPosition = edgeLines.geometry &&
-            edgeLines.geometry.getAttribute('position');
-        if (!rebuiltPosition || !rebuiltPosition.count) {
-            edgeLines.visible = false;
-            return edgeLines;
+        const base=edgeLines.userData.baseEdgeGeometry;
+        let display=base;
+        if (isRccSlabForDisplay(object)) {
+            display=createSlabEdgesClippedAtColumns(object,base);
         }
-
-        edgeLines.userData.sourceGeometryId = object.geometry.uuid;
-        edgeLines.userData.sourcePositionVersion = positionVersion;
-        edgeLines.visible = !solidFillEnabled;
-        edgeLines.renderOrder = 1000;
-        edgeLines.frustumCulled = false;
+        if (edgeLines.userData.displayEdgeGeometry && edgeLines.userData.displayEdgeGeometry!==base) {
+            edgeLines.userData.displayEdgeGeometry.dispose();
+        }
+        edgeLines.userData.displayEdgeGeometry=display===base ? null : display;
+        edgeLines.userData.columnClipDiagnostics = {
+            slabRecognized: isRccSlabForDisplay(object),
+            columnBoxCount: isRccSlabForDisplay(object) ? getRccColumnWorldBoxes(object).length : 0,
+            baseSegmentCount: base && base.getAttribute('position') ? base.getAttribute('position').count / 2 : 0,
+            displaySegmentCount: display && display.getAttribute('position') ? display.getAttribute('position').count / 2 : 0,
+            clippedGeometryAssigned: display !== base
+        };
+        edgeLines.geometry=display;
+        const rebuilt=display && display.getAttribute && display.getAttribute('position');
+        edgeLines.visible=!!(rebuilt && rebuilt.count);
+        edgeLines.renderOrder=1000;
+        edgeLines.frustumCulled=false;
         if (edgeLines.material) {
-            edgeLines.material.visible = true;
+            edgeLines.material.visible=true;
             edgeLines.material.color.set(getSolidLayerColor(object));
-            edgeLines.material.depthTest = true;
-            edgeLines.material.depthWrite = false;
-            edgeLines.material.transparent = false;
-            edgeLines.material.toneMapped = false;
-            edgeLines.material.needsUpdate = true;
+            edgeLines.material.depthTest=true;
+            edgeLines.material.depthWrite=false;
+            edgeLines.material.transparent=false;
+            edgeLines.material.toneMapped=false;
+            edgeLines.material.needsUpdate=true;
         }
         return edgeLines;
     }
@@ -390,16 +656,21 @@
             if (!object || !object.userData ||
                 String(object.userData.type || '').toLowerCase() !== 'solid') return;
             object.visible = true;
+            const isSlab = isRccSlabForDisplay(object);
             const materials = Array.isArray(object.material)
                 ? object.material
                 : (object.material ? [object.material] : []);
             materials.forEach(material => {
                 if (!material) return;
                 material.visible = true;
-                material.colorWrite = solidFillEnabled;
-                material.depthWrite = true;
+                // Slab source geometry is retained for CAD operations but is
+                // not rendered. Its clipped display-only child is rendered in
+                // FILL ON, preventing slab faces from covering RCC columns.
+                material.colorWrite = isSlab ? false : solidFillEnabled;
+                material.depthWrite = isSlab ? false : true;
                 material.needsUpdate = true;
             });
+            if (isSlab) ensureSlabDisplaySurface(object);
             const edgeLines = ensureSolidEdges(object);
             if (edgeLines) edgeLines.visible = !solidFillEnabled;
         });
@@ -549,26 +820,130 @@
         });
     }
 
+    function placeCadGeneralPropertiesOnRibbon() {
+        const propertiesRow = global.document.getElementById(
+            'sop-general-properties'
+        );
+
+        const ribbonHost = global.document.getElementById(
+            'safar-cad-ribbon-properties-host'
+        );
+
+        if (!propertiesRow || !ribbonHost) return;
+
+        // Move only the four general controls to the ribbon.
+        // Keep the remaining specialised controls in the side panel.
+        if (propertiesRow.parentElement !== ribbonHost) {
+            ribbonHost.appendChild(propertiesRow);
+        }
+    }
+
     function getOrCreateCadSidePanel() {
         const pane = global.document.getElementById('cad-pane');
         if (!pane) return null;
-        if (sidePanel && sidePanel.isConnected) return sidePanel;
-        sidePanel = global.document.getElementById('safar-cad-side-panel');
-        if (!sidePanel) {
-            sidePanel = global.document.createElement('div');
-            sidePanel.id = 'safar-cad-side-panel';
-            sidePanel.setAttribute('aria-label', 'CAD Side Panel');
-            sidePanel.style.cssText = 'position:absolute;right:6px;top:6px;z-index:1200;display:flex;flex-direction:column;align-items:stretch;gap:5px;width:178px;max-width:calc(100% - 12px);max-height:calc(100% - 12px);overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;box-sizing:border-box;padding:3px;background:rgba(10,16,24,.22);border:1px solid rgba(110,130,150,.35);border-radius:7px;backdrop-filter:blur(5px);font:9px Segoe UI,Arial,sans-serif;pointer-events:auto;scrollbar-width:thin;';
-            const panelTitle = global.document.createElement('div');
-            panelTitle.textContent = 'CAD SIDE PANEL';
-            panelTitle.style.cssText = 'flex:none;padding:5px 7px;text-align:center;background:rgba(20,29,40,.97);border:1px solid #435367;border-radius:5px;color:#dce6f2;font-size:9px;font-weight:700;letter-spacing:.12em;box-shadow:0 2px 8px rgba(0,0,0,.22);pointer-events:auto;';
-            sidePanel.appendChild(panelTitle);
-            pane.appendChild(sidePanel);
+
+        if (!sidePanel || !sidePanel.isConnected) {
+            sidePanel = global.document.getElementById('safar-cad-side-panel');
+
+            if (!sidePanel) {
+                sidePanel = global.document.createElement('div');
+                sidePanel.id = 'safar-cad-side-panel';
+                sidePanel.setAttribute('aria-label', 'CAD Side Panel');
+
+                sidePanel.style.cssText =
+                    'position:absolute;right:6px;top:42px;z-index:1200;' +
+                    'display:flex;flex-direction:column;align-items:stretch;' +
+                    'gap:5px;width:clamp(360px,27vw,410px);' +
+                    'min-width:min(340px,calc(100vw - 24px));' +
+                    'max-width:calc(100% - 12px);' +
+                    'max-height:calc(100% - 48px);resize:horizontal;' +
+                    'overflow:auto;overscroll-behavior:contain;' +
+                    'box-sizing:border-box;padding:3px;' +
+                    'background:rgba(10,16,24,.22);' +
+                    'border:1px solid rgba(110,130,150,.35);' +
+                    'border-radius:7px;backdrop-filter:blur(5px);' +
+                    'font:9px Segoe UI,Arial,sans-serif;' +
+                    'pointer-events:auto;scrollbar-width:thin;';
+
+                const panelTitle = global.document.createElement('div');
+                panelTitle.textContent = 'CAD SIDE PANEL';
+                panelTitle.style.cssText =
+                    'flex:none;padding:5px 7px;text-align:center;' +
+                    'background:rgba(20,29,40,.97);' +
+                    'border:1px solid #435367;border-radius:5px;' +
+                    'color:#dce6f2;font-size:9px;font-weight:700;' +
+                    'letter-spacing:.12em;box-shadow:0 2px 8px rgba(0,0,0,.22);';
+
+                sidePanel.appendChild(panelTitle);
+                pane.appendChild(sidePanel);
+            }
         }
-        // Add object properties inside the established side panel. Never create
-        // a second floating panel over the existing navigation/layer controls.
-        if (global.SafarEdgeObjectProperties && typeof global.SafarEdgeObjectProperties.mountInto === 'function') {
+
+        // Create one persistent button outside the panel.
+        let toggleButton = global.document.getElementById(
+            'safar-cad-side-panel-toggle'
+        );
+
+        if (!toggleButton) {
+            toggleButton = global.document.createElement('button');
+            toggleButton.id = 'safar-cad-side-panel-toggle';
+            toggleButton.type = 'button';
+            toggleButton.textContent = '☰';
+            toggleButton.title = 'Expand CAD side panel';
+            toggleButton.setAttribute('aria-label', 'Expand CAD side panel');
+            toggleButton.setAttribute('aria-expanded', 'false');
+
+            toggleButton.style.cssText =
+                'position:absolute;right:8px;top:40px;z-index:2100;' +
+                'width:30px;height:30px;padding:0;' +
+                'display:flex;align-items:center;justify-content:center;' +
+                'background:#263747;color:#ffffff;' +
+                'border:1px solid #71869b;border-radius:5px;' +
+                'font: bold 17px Segoe UI,Arial,sans-serif;' +
+                'cursor:pointer;box-shadow:0 2px 7px rgba(0,0,0,.35);';
+
+            toggleButton.addEventListener('click', function () {
+                const expanded = sidePanel.style.display !== 'none';
+
+                if (expanded) {
+                    sidePanel.style.display = 'none';
+                    toggleButton.textContent = '☰';
+                    toggleButton.title = 'Expand CAD side panel';
+                    toggleButton.setAttribute(
+                        'aria-label',
+                        'Expand CAD side panel'
+                    );
+                    toggleButton.setAttribute('aria-expanded', 'false');
+                } else {
+                    sidePanel.style.display = 'flex';
+                    toggleButton.textContent = '×';
+                    toggleButton.title = 'Minimize CAD side panel';
+                    toggleButton.setAttribute(
+                        'aria-label',
+                        'Minimize CAD side panel'
+                    );
+                    toggleButton.setAttribute('aria-expanded', 'true');
+                }
+            });
+
+            pane.appendChild(toggleButton);
+
+            // Start minimized.
+            sidePanel.style.display = 'none';
+        }
+
+        // Mount Object Properties in the ribbon, not in the side panel.
+        const propertiesHost = global.document.getElementById(
+            'safar-cad-ribbon-properties-host'
+        );
+
+        // Keep the full properties module in the side panel.
+        if (
+            global.SafarEdgeObjectProperties &&
+            typeof global.SafarEdgeObjectProperties.mountInto === 'function'
+        ) {
             global.SafarEdgeObjectProperties.mountInto(sidePanel);
+            placeCadGeneralPropertiesOnRibbon();
         }
         return sidePanel;
     }
@@ -680,6 +1055,19 @@
             object.userData = object.userData || {};
             object.userData.layer = layerName;
             object.userData.layerName = layerName;
+            // A colour override belongs to the previous layer assignment.
+            // Clear it so the object inherits the new layer colour.
+            object.userData.propertyOverrides =
+                object.userData.propertyOverrides || {};
+
+            delete object.userData.propertyOverrides.color;
+
+            if (!Object.keys(object.userData.propertyOverrides).length) {
+                delete object.userData.propertyOverrides;
+            }
+
+            object.userData.colorMode = 'ByLayer';
+            delete object.userData.colorIndex;
             // Update the live material/visibility/linetype immediately.
             // Updating only userData leaves the old rendered colour until reload.
             if (CAD.Dimension && typeof CAD.Dimension.applyLayerState === 'function') {
@@ -690,6 +1078,11 @@
         if (global.SafarEdgeProjectFiles) global.SafarEdgeProjectFiles.markDirty();
         if (CAD.Dimension && typeof CAD.Dimension.applyLayerStates === 'function') {
             CAD.Dimension.applyLayerStates();
+        }
+        // Immediately synchronise the ribbon properties with the new layer.
+        if (global.SafarEdgeObjectProperties &&
+            typeof global.SafarEdgeObjectProperties.refresh === 'function') {
+            global.SafarEdgeObjectProperties.refresh();
         }
         refreshObjectLayerOptions();
         ctx.setPrompt(`LAYER — Assigned ${selected.length} selected object(s) to layer "${layerName}".`);
@@ -832,7 +1225,6 @@
         if (!panel) return;
         keepExtrudeHeightVisible(panel);
         compactSidePanelSection(panel, 'safar-cad-work-plane', 'DRAWING PLANE');
-        compactSidePanelSection(panel, 'safar-cad-side-panel-object-layer', 'LAYER');
         compactSidePanelSection(panel, 'safar-cad-side-panel-extrude', 'MORE DIMENSIONS & EXTRUDE OPTIONS');
         const nav = global.document.getElementById('safar-cad-side-panel-navigation');
         if (nav) {
@@ -841,20 +1233,17 @@
             nav.style.zIndex = '10';
             nav.style.flex = 'none';
         }
-        // Keep all pre-existing navigation/layer/work-plane/dimension controls
-        // ahead of the new properties section. The section is integrated into
-        // this same scrollable panel, never floated over the drawing or controls.
-        const objectProperties = global.document.getElementById('safar-object-properties');
-        if (objectProperties && objectProperties.parentElement === panel) {
-            panel.appendChild(objectProperties);
-        }
     }
 
     function createQuickLayerSelector() {
         const panel = getOrCreateCadSidePanel();
         const nav = createViewCube();
-        if (!panel || !nav) return null;
-        createWorkPlaneControl(panel);
+
+        const ribbonLayerHost = global.document.getElementById(
+            'safar-cad-ribbon-layer-host'
+        );
+
+        if (!panel || !nav || !ribbonLayerHost) return null;
         if (layerQuickPanel && layerQuickPanel.isConnected) {
             refreshObjectLayerOptions();
             compactSidePanelSections(panel);
@@ -886,16 +1275,53 @@
             if (selected.length) {
                 assignSelectedObjectsToLayer(value);
             } else if (CAD.Dimension && CAD.Dimension.setCurrentLayer(value)) {
-                if (global.SafarEdgeProjectFiles) global.SafarEdgeProjectFiles.markDirty();
+                if (global.SafarEdgeProjectFiles) {
+                    global.SafarEdgeProjectFiles.markDirty();
+                }
+
+                // Changing the current layer resets the drawing colour mode.
+                // A new current layer starts in ByLayer mode.
+                global.SafarEdgeCurrentObjectProperties =
+                    global.SafarEdgeCurrentObjectProperties || {};
+
+                global.SafarEdgeCurrentObjectProperties.color = 'ByLayer';
+                delete global.SafarEdgeCurrentObjectProperties.colorIndex;
+
+                // Refresh the ribbon after the current layer has changed.
                 refreshObjectLayerOptions();
+
+                if (global.SafarEdgeObjectProperties &&
+                    typeof global.SafarEdgeObjectProperties.refresh === 'function') {
+                    global.SafarEdgeObjectProperties.refresh();
+                }
             }
         });
 
         layerQuickPanel.append(label, layerQuickSelect);
-        panel.appendChild(layerQuickPanel);
+
+        // Place Layer label and selector on one horizontal line.
+        ribbonLayerHost.appendChild(layerQuickPanel);
+
+        layerQuickPanel.style.cssText =
+            'display:flex;flex-direction:row;align-items:center;' +
+            'gap:6px;min-width:0;padding:0;background:transparent;' +
+            'border:0;box-shadow:none;font:10px Segoe UI,Arial,sans-serif;';
+
+        label.textContent = 'LAYER';
+        label.style.cssText =
+            'font-size:9px;font-weight:600;color:#cbd5df;' +
+            'white-space:nowrap;padding:0;margin:0;';
+
+        layerQuickSelect.style.cssText =
+            'box-sizing:border-box;width:135px;min-width:110px;' +
+            'height:23px;padding:2px 5px;background:#263545;' +
+            'color:#edf3f9;border:1px solid #50647a;' +
+            'border-radius:3px;font:10px Segoe UI,Arial,sans-serif;';
+
         createExtrudeHeightControl(panel);
         refreshObjectLayerOptions();
         compactSidePanelSections(panel);
+
         return layerQuickPanel;
     }
 
@@ -908,6 +1334,7 @@
             dimensionInputs = {
                 length: section.querySelector('#safar-object-length-input'),
                 width: section.querySelector('#safar-object-width-input'),
+                depth: section.querySelector('#safar-object-depth-input'),
                 radius: section.querySelector('#safar-object-radius-input'),
                 benchmark: section.querySelector('#safar-benchmark-rl-input'),
                 bottomRL: section.querySelector('#safar-bottom-rl-input'),
@@ -1105,12 +1532,31 @@
         });
         dimensionInputs.length = makeField('safar-object-length-input', 'LENGTH (mm)', 'Selected object overall length. Edit and press Enter to apply.');
         dimensionInputs.width = makeField('safar-object-width-input', 'WIDTH (mm)', 'Selected object overall width. Edit and press Enter to apply.');
+        dimensionInputs.depth = makeField('safar-object-depth-input', 'DEPTH (mm)', 'Selected solid extrusion depth. Edit and press Enter to apply.');
+        const depthAnchorLabel = global.document.createElement('label');
+        depthAnchorLabel.textContent = 'FIXED LEVEL WHEN DEPTH CHANGES';
+        depthAnchorLabel.style.cssText = 'display:flex;flex-direction:column;gap:4px;color:#b7c7d8;font-size:9px;font-weight:650;';
+        const depthAnchorSelect = global.document.createElement('select');
+        depthAnchorSelect.id = 'safar-depth-anchor-select';
+        depthAnchorSelect.style.cssText = extrudeDirectionSelect.style.cssText;
+        [['BOTTOM','Lock Bottom RL'],['TOP','Lock Top RL']].forEach(([value,label]) => {
+            const option = global.document.createElement('option');
+            option.value = value;
+            option.textContent = label;
+            depthAnchorSelect.appendChild(option);
+        });
+        depthAnchorSelect.value = depthAnchorMode;
+        depthAnchorSelect.addEventListener('mousedown', event => event.stopPropagation());
+        depthAnchorSelect.addEventListener('click', event => event.stopPropagation());
+        depthAnchorSelect.addEventListener('change', () => { depthAnchorMode = depthAnchorSelect.value; });
+        depthAnchorLabel.appendChild(depthAnchorSelect);
+        section.appendChild(depthAnchorLabel);
         dimensionInputs.radius = makeField('safar-object-radius-input', 'RADIUS (mm)', 'Selected circle/cylinder radius. Edit and press Enter to apply.');
         dimensionInputs.benchmark = makeField('safar-benchmark-rl-input', 'DATUM RL (m)', 'Editable project benchmark. World Z=0 corresponds to this RL.');
         dimensionInputs.bottomRL = makeField('safar-bottom-rl-input', 'BOTTOM RL (m)', 'Selected solid bottom reduced level. Edit and press Enter to move vertically.');
         dimensionInputs.topRL = makeField('safar-top-rl-input', 'TOP RL (m)', 'Selected solid top reduced level. Edit and press Enter to adjust its height.');
         dimensionInputs.benchmark.value = benchmarkRL.toFixed(3);
-        [dimensionInputs.length, dimensionInputs.width, dimensionInputs.radius, dimensionInputs.benchmark, dimensionInputs.bottomRL, dimensionInputs.topRL].forEach(input => {
+        [dimensionInputs.length, dimensionInputs.width, dimensionInputs.depth, dimensionInputs.radius, dimensionInputs.benchmark, dimensionInputs.bottomRL, dimensionInputs.topRL].forEach(input => {
             input.addEventListener('keydown', event => {
                 if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); applyDimensionInput(input); }
             });
@@ -1308,6 +1754,16 @@
         const extrusionCapInfo = showLevels
             ? getSolidExtrusionCapInfo(single)
             : null;
+        if (dimensionInputs.depth) {
+            const depthValue = isSolid && extrusionCapInfo && Number.isFinite(extrusionCapInfo.currentHeight)
+                ? extrusionCapInfo.currentHeight
+                : (dims ? dims.height : null);
+            dimensionInputs.depth.value = depthValue == null ? '' : String(Number(depthValue.toFixed(6)));
+            dimensionInputs.depth.disabled = !isSolid || !extrusionCapInfo;
+            dimensionInputs.depth.title = isSolid
+                ? 'Extrusion depth in mm. The selected fixed RL controls which end remains stationary.'
+                : 'Select one extruded solid to edit its depth.';
+        }
         if (dimensionInputs.benchmark) {
             if (global.document.activeElement !== dimensionInputs.benchmark) dimensionInputs.benchmark.value = benchmarkRL.toFixed(3);
         }
@@ -1439,6 +1895,15 @@
         const before = context().captureObjects([object]);
         let resized = false;
 
+        if (input === dimensionInputs.depth) {
+            if (String(data.type || '').toLowerCase() !== 'solid') {
+                context().setPrompt('DEPTH — Select one extruded solid to edit its depth.');
+                return;
+            }
+            setSelectedSolidHeight(value, depthAnchorMode);
+            return;
+        }
+
         if (input === dimensionInputs.radius && isCircle) resized = resizeGeometryAroundCenter(object, value, value);
         else if (input === dimensionInputs.length) resized = resizeGeometryAroundCenter(object, value, null);
         else if (input === dimensionInputs.width) resized = resizeGeometryAroundCenter(object, null, value);
@@ -1501,12 +1966,24 @@
 
     global.SafarEdgeRefreshSidePanel = function () {
         refreshObjectLayerOptions();
-        // Keep this public refresh hook aligned with the actual side-panel
-        // implementation. It is called during project open and AutoSave restore.
+
+        const panel = getOrCreateCadSidePanel();
+
+        if (
+            panel &&
+            global.SafarEdgeObjectProperties &&
+            typeof global.SafarEdgeObjectProperties.mountInto === 'function'
+        ) {
+            global.SafarEdgeObjectProperties.mountInto(panel);
+            placeCadGeneralPropertiesOnRibbon();
+        }
+
         refreshDimensionPanel();
-        // SEIE 0.4.0: refresh the PDF recognition review panel on selection changes.
-        if (global.SAFARESTPdfReviewPanel &&
-            typeof global.SAFARESTPdfReviewPanel.refresh === 'function') {
+
+        if (
+            global.SAFARESTPdfReviewPanel &&
+            typeof global.SAFARESTPdfReviewPanel.refresh === 'function'
+        ) {
             global.SAFARESTPdfReviewPanel.refresh();
         }
     };
@@ -1576,16 +2053,43 @@
         return direction.x > 0 ? 'left' : 'right';
     }
 
-    function syncStandardViewFromCamera() {
-        const inferred = inferStandardViewFromCamera();
-        if (!inferred) return activeStandardView;
-        activeStandardView = inferred;
-        activeWorkPlane = workPlaneForStandardView(inferred) || 'XY';
-        orbitEnabled = inferred === 'iso' || inferred === 'home';
-        updateViewButtonStates();
+    function applyActiveViewPlaneVisibility(source) {
+        const plane = String(activeWorkPlane || 'XY').toUpperCase();
+        // The explicit navigation mode is authoritative. Camera orientation is
+        // deliberately not consulted here: an orbit must never reactivate an
+        // orthographic view or its annotations.
         if (CAD.Dimension && typeof CAD.Dimension.setActiveWorkPlane === 'function') {
-            CAD.Dimension.setActiveWorkPlane(activeWorkPlane);
+            CAD.Dimension.setActiveWorkPlane(plane);
         }
+        if (global.SafarEdgeGridSystem &&
+            typeof global.SafarEdgeGridSystem.refreshAll === 'function') {
+            global.SafarEdgeGridSystem.refreshAll();
+        }
+        try {
+            if (global.document && typeof global.CustomEvent === 'function') {
+                global.document.dispatchEvent(new global.CustomEvent('safar:standard-view-changed', {
+                    detail: { view: activeStandardView, workPlane: plane, source: source || 'view-command' }
+                }));
+            }
+        } catch (_) {}
+    }
+
+    function syncStandardViewFromCamera() {
+        // A completed left+right orbit is an explicit request for free ISO
+        // navigation, not a request to select whichever orthographic axis the
+        // camera happens to resemble. Keep ISO locked until the user clicks a
+        // standard-view button. In particular, never infer TOP/FRONT/LEFT etc.
+        // from camera angles during or after an orbit.
+        activeStandardView = 'iso';
+        activeWorkPlane = 'ISO';
+        orbitEnabled = true;
+
+        const workPlaneSelect = global.document &&
+            global.document.getElementById('safar-work-plane-select');
+        if (workPlaneSelect) workPlaneSelect.value = activeWorkPlane;
+
+        updateViewButtonStates();
+        applyActiveViewPlaneVisibility('orbit-iso');
         return activeStandardView;
     }
 
@@ -1627,20 +2131,12 @@
             else if (view === 'bottom') setCameraPose(new THREE.Vector3(0, 0, -1), yUp);
             else if (view === 'iso' || view === 'home') setCameraPose(new THREE.Vector3(1, -1, 0.85), zUp);
         }
-        // Dimensions are visible only in the plane in which they were created.
-        // Keep the entities in the drawing; this changes visibility only.
-        if (CAD.Dimension && typeof CAD.Dimension.setActiveWorkPlane === 'function') {
-            CAD.Dimension.setActiveWorkPlane(activeWorkPlane);
-        }
+        // Apply the selected view's drafting plane immediately. This is based
+        // on the explicitly clicked button, never on a camera-angle inference.
+        // XY (Top/Bottom) shows all grids; XZ (Front/Back) and YZ (Left/Right)
+        // show only their matching grid plane; ISO hides all annotations.
         updateViewButtonStates();
-        // Persist the chosen view after the camera and plane state have settled.
-        try {
-            if (global.document && typeof global.CustomEvent === 'function') {
-                global.document.dispatchEvent(new global.CustomEvent('safar:standard-view-changed', {
-                    detail: { view: activeStandardView, workPlane: activeWorkPlane }
-                }));
-            }
-        } catch (_) {}
+        applyActiveViewPlaneVisibility('view-button');
     }
 
     function fitModel(extraBounds) {
@@ -1858,9 +2354,13 @@
         // orbit session alive until BOTH left and right buttons are released.
         if (navigationGestureActive && event.buttons !== 0) return;
         const el = renderer()?.domElement;
+        // A left+right click without pointer movement is not an orbit and must
+        // not change the active view or hide/show any annotations.
+        const completedOrbit = !!(navigationGestureActive && drag && drag.kind === 'orbit' && drag.moved);
         drag = null;
         if (navigationGestureActive) {
             navigationGestureActive = false;
+            if (completedOrbit) syncStandardViewFromCamera();
             suppressNavigationClick = true;
             global.setTimeout(() => { suppressNavigationClick = false; }, 0);
             cancelCorePointerGesture();
@@ -2867,7 +3367,7 @@
         });
     }
 
-    function setSelectedSolidHeight(height) {
+    function setSelectedSolidHeight(height, anchorMode) {
         const ctx = context();
 
         const solids = ctx.getSelectedObjects().filter(object =>
@@ -3002,11 +3502,17 @@
                 return;
             }
 
-            // Positive dot: top cap is at maximum normal projection.
-            // Negative dot: top cap is at minimum normal projection.
+            // Select the cap opposite the fixed reference level. Lock Bottom
+            // moves the extrusion/top cap; Lock Top moves the profile/bottom cap.
             const topProjection = directionDot > 0
                 ? maxProjection
                 : minProjection;
+            const bottomProjection = directionDot > 0
+                ? minProjection
+                : maxProjection;
+            const lockTop = String(anchorMode || 'BOTTOM').toUpperCase() === 'TOP';
+            const movingCapProjection = lockTop ? bottomProjection : topProjection;
+            const movementSign = lockTop ? -1 : 1;
 
             const tolerance = Math.max(
                 1e-7,
@@ -3015,12 +3521,12 @@
 
             // Move only the vertices belonging to the extrusion cap.
             for (let i = 0; i < position.count; i++) {
-                if (Math.abs(projections[i] - topProjection) > tolerance) {
+                if (Math.abs(projections[i] - movingCapProjection) > tolerance) {
                     continue;
                 }
 
                 const movedWorldPoint = worldVertices[i].clone()
-                    .addScaledVector(worldDirection, delta);
+                    .addScaledVector(worldDirection, delta * movementSign);
 
                 const movedLocalPoint = solid.worldToLocal(movedWorldPoint);
 
@@ -3186,9 +3692,13 @@
             activeStandardView = savedView;
             activeWorkPlane = workPlaneForStandardView(savedView) || String(state.activeWorkPlane || 'XY').toUpperCase();
         } else {
-            // Older projects did not store the selected view. Infer it from the
-            // restored camera so the highlighted navigation button matches the model.
-            syncStandardViewFromCamera();
+            // Older projects did not store an explicit navigation mode. Do not
+            // infer one from camera orientation: orbiting must never reactivate
+            // an orthographic button automatically. Start from the neutral
+            // default mode; subsequent mode changes require an explicit button click.
+            activeStandardView = 'top';
+            activeWorkPlane = 'XY';
+            orbitEnabled = false;
         }
         updateViewButtonStates();
         if (CAD.Dimension && typeof CAD.Dimension.setActiveWorkPlane === 'function') {
@@ -3417,15 +3927,48 @@
         if (!object || !preset || !object.isMesh) return false;
         if (object.geometry && !object.geometry.boundingBox && object.geometry.computeBoundingBox) object.geometry.computeBoundingBox();
         const textures = makeMaterialTextureSet(preset);
-        object.material = new THREE.MeshStandardMaterial({
-            color: preset.color, map: textures.map, bumpMap: textures.bumpMap,
-            normalMap: textures.normalMap, roughnessMap: textures.roughnessMap,
-            bumpScale: preset.bumpScale !== undefined ? preset.bumpScale : 0.075,
-            normalScale: new THREE.Vector2(0.65, 0.65),
-            roughness: preset.roughness, metalness: preset.metalness || 0,
-            transparent: !!preset.transparent, opacity: preset.opacity || 1,
-            side: THREE.DoubleSide
-        });
+        const layerName = String(object.userData && object.userData.layer || '').trim().toLowerCase();
+        const memberType = String(object.userData && (object.userData.memberType || object.userData.structuralMemberType || '')).trim().toLowerCase();
+        const isRccSlab = layerName.includes('slab') || memberType === 'slab';
+        const isRccColumn = layerName.includes('column') || memberType === 'column';
+
+        if (isRccSlab) {
+            // Slabs participate in the normal depth buffer in FILL ON mode.
+            // This lets a nearer slab correctly occlude a column behind it,
+            // while a nearer column still remains visible at the junction.
+            // FILL OFF outline clipping is handled separately by the derived
+            // slab edge geometry and does not alter solid depth behaviour.
+            object.material = new THREE.MeshBasicMaterial({
+                color: preset.color,
+                transparent: !!preset.transparent,
+                opacity: preset.opacity || 1,
+                side: THREE.DoubleSide,
+                depthTest: true,
+                depthWrite: false,
+                colorWrite: false,
+                toneMapped: false
+            });
+            object.renderOrder = 0;
+            object.userData = object.userData || {};
+            object.userData.safarEdgeDisplayPriority = 'slab';
+        } else {
+            // Keep normal depth testing for every non-slab member, including
+            // RCC columns. This prevents columns from showing through slabs,
+            // beams and walls when FILL is ON.
+            object.material = new THREE.MeshStandardMaterial({
+                color: preset.color, map: textures.map, bumpMap: textures.bumpMap,
+                normalMap: textures.normalMap, roughnessMap: textures.roughnessMap,
+                bumpScale: preset.bumpScale !== undefined ? preset.bumpScale : 0.075,
+                normalScale: new THREE.Vector2(0.65, 0.65),
+                roughness: preset.roughness, metalness: preset.metalness || 0,
+                transparent: !!preset.transparent, opacity: preset.opacity || 1,
+                side: THREE.DoubleSide,
+                depthTest: true,
+                depthWrite: true
+            });
+            object.renderOrder = 0;
+            if (object.userData) delete object.userData.safarEdgeDisplayPriority;
+        }
         object.material.visible = solidFillEnabled;
         object.userData = object.userData || {};
         object.userData.materialPreset = name;
@@ -3433,7 +3976,7 @@
         return true;
     }
 
-    function applySavedMaterialPresets() {
+        function applySavedMaterialPresets() {
         context().getObjects().forEach(object => {
             const name = object && object.userData && object.userData.materialPreset;
             if (name && MATERIAL_PRESETS[name] && object.isMesh) applyPresetToObject(object, name);

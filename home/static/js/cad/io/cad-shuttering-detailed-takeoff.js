@@ -6,7 +6,7 @@
 (function (global) {
     'use strict';
 
-    const VERSION = '20261213-shuttering-detailed-4-contact-audit-1';
+    const VERSION = '20261221-rcc-slab-beam-wall-contact-worldbounds-5';
     const HEADERS = [
         'Sl No', 'Description', 'Nos', 'Nos (Factor)', 'Length', 'Width',
         'Height', 'Quantity', 'Unit', 'Remarks'
@@ -56,7 +56,65 @@
 
     function round(value, step) {
         const n = Number(value);
-        return Number.isFinite(n) ? Math.round((n + Number.EPSILON) / step) * step : 0;
+        if (!Number.isFinite(n)) return 0;
+        const rounded = Math.round((n + Number.EPSILON) / step) * step;
+        const decimals = Math.max(0, Math.min(8, String(step).split('.')[1]?.length || 0));
+        return Number(rounded.toFixed(decimals));
+    }
+
+    function getProfilePlanDimensions(data) {
+        const boundary = getBoundary(data);
+        if (!boundary || boundary.length < 3) return null;
+
+        // Use the authoritative 2D extrusion profile, not the tessellated
+        // mesh's triangle vertices. Mesh tessellation can include bevels,
+        // duplicated vertices and triangulation noise that inflate PCA bounds.
+        const meanX = boundary.reduce((sum, p) => sum + p.x, 0) / boundary.length;
+        const meanY = boundary.reduce((sum, p) => sum + p.y, 0) / boundary.length;
+        let xx = 0, xy = 0, yy = 0;
+        boundary.forEach(p => {
+            const dx = p.x - meanX, dy = p.y - meanY;
+            xx += dx * dx; xy += dx * dy; yy += dy * dy;
+        });
+        const angle = 0.5 * Math.atan2(2 * xy, xx - yy);
+        const ux = Math.cos(angle), uy = Math.sin(angle);
+        const vx = -uy, vy = ux;
+        let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
+        boundary.forEach(p => {
+            const dx = p.x - meanX, dy = p.y - meanY;
+            const u = dx * ux + dy * uy;
+            const v = dx * vx + dy * vy;
+            minU = Math.min(minU, u); maxU = Math.max(maxU, u);
+            minV = Math.min(minV, v); maxV = Math.max(maxV, v);
+        });
+        const dimensions = [maxU - minU, maxV - minV]
+            .filter(value => Number.isFinite(value) && value > TOLERANCE_MM)
+            .sort((a, b) => b - a);
+        return dimensions.length >= 2
+            ? { lengthMm: dimensions[0], widthMm: dimensions[1] }
+            : null;
+    }
+
+    function getBeamPlanDimensionsFromEdges(data) {
+        const boundary = getBoundary(data);
+        if (!boundary || boundary.length < 4) return null;
+        const lengths = [];
+        for (let i = 0; i < boundary.length; i++) {
+            const a = boundary[i], b = boundary[(i + 1) % boundary.length];
+            const length = Math.hypot(b.x - a.x, b.y - a.y);
+            if (length > TOLERANCE_MM) lengths.push(length);
+        }
+        if (lengths.length < 4) return null;
+        // The detailed side-face schedule already uses these same profile
+        // edge lengths. For a rectangular beam profile the two distinct
+        // dimensions are the most frequent long and short edge lengths.
+        const buckets = new Map();
+        lengths.forEach(value => {
+            const key = (Math.round(value * 100) / 100).toFixed(2);
+            buckets.set(key, (buckets.get(key) || 0) + 1);
+        });
+        const dims = Array.from(buckets.keys()).map(Number).sort((a, b) => b - a);
+        return dims.length >= 2 ? { lengthMm: dims[0], widthMm: dims[1] } : null;
     }
 
     function getBoundary(data) {
@@ -119,6 +177,8 @@
             if (!(length > TOLERANCE_MM)) continue;
             edges.push({
                 edgeIndex: i + 1,
+                a: { x: a.x, y: a.y },
+                b: { x: b.x, y: b.y },
                 lengthMm: length,
                 heightMm: height,
                 areaMm2: length * height
@@ -346,6 +406,7 @@
             const name = String(data.layer || data.layerName || object.name || 'Member');
             const prefix = `${name} — ${metrics.shape} opening`;
             const record = {
+                objectKey: String(object.uuid || ''),
                 cutoutNo: index + 1,
                 cutoutId: feature.id || feature.featureId || '',
                 shape: metrics.shape,
@@ -391,6 +452,290 @@
         return { records, skipped };
     }
 
+    function getObjectWorldBounds(object) {
+        if (!object || !global.THREE || !global.THREE.Box3) return null;
+        if (object.updateWorldMatrix) object.updateWorldMatrix(true, false);
+        else if (object.updateMatrixWorld) object.updateMatrixWorld(true);
+        const box = new global.THREE.Box3().setFromObject(object);
+        return box.isEmpty() ? null : box;
+    }
+
+
+    function isRccLayer(object, member) {
+        const data = object && object.userData || {};
+        // Shuttering eligibility is controlled by the assigned CAD layer.
+        // A member type or object display name alone must never make a
+        // non-RCC layer eligible.
+        const layerName = String(data.layer || data.layerName || data.layerId ||
+            data.structuralLayer || '');
+        return /\brcc\b/i.test(layerName);
+    }
+
+    function getProfileAreaMm2(boundary) {
+        if (!Array.isArray(boundary) || boundary.length < 3) return 0;
+        let twiceArea = 0;
+        for (let i = 0; i < boundary.length; i++) {
+            const a = boundary[i], b = boundary[(i + 1) % boundary.length];
+            twiceArea += a.x * b.y - b.x * a.y;
+        }
+        return Math.abs(twiceArea) / 2;
+    }
+
+    // A slab edge is supported by a beam when the beam reaches that plan
+    // edge and its top meets the slab underside. Columns are deliberately
+    // excluded: slab/column plan overlap is not treated as side support.
+    function slabEdgeHasBeamSupport(slab, edge, sourceObjects) {
+        if (!slab || !edge) return false;
+        try {
+            const slabBox = getObjectWorldBounds(slab);
+            if (!slabBox) return false;
+            const tolerance = 150; // mm: allow normal CAD placement/modelling tolerance.
+            const boundary = getBoundary(slab.userData || {});
+            if (!boundary || boundary.length < 3) return false;
+
+            const edgeDx = Math.abs(edge.b.x - edge.a.x);
+            const edgeDy = Math.abs(edge.b.y - edge.a.y);
+            const edgeMidX = (edge.a.x + edge.b.x) / 2;
+            const edgeMidY = (edge.a.y + edge.b.y) / 2;
+            const minLocalX = Math.min(...boundary.map(p => p.x));
+            const maxLocalX = Math.max(...boundary.map(p => p.x));
+            const minLocalY = Math.min(...boundary.map(p => p.y));
+            const maxLocalY = Math.max(...boundary.map(p => p.y));
+
+            // For the common XY slab case, use the actual world AABBs of the
+            // slab and beam. This avoids relying on profile points that may
+            // be stored in a translated measurement coordinate frame.
+            const horizontalEdge = edgeDx >= edgeDy;
+            const localSide = horizontalEdge
+                ? (Math.abs(edgeMidY - minLocalY) <= Math.abs(edgeMidY - maxLocalY) ? 'minY' : 'maxY')
+                : (Math.abs(edgeMidX - minLocalX) <= Math.abs(edgeMidX - maxLocalX) ? 'minX' : 'maxX');
+
+            const slabSpanX = slabBox.max.x - slabBox.min.x;
+            const slabSpanY = slabBox.max.y - slabBox.min.y;
+            const candidates = Array.isArray(sourceObjects) ? sourceObjects : [];
+
+            return candidates.some(candidate => {
+                if (!candidate || candidate === slab || !candidate.isMesh ||
+                    String(candidate.userData && candidate.userData.type || '').toLowerCase() !== 'solid') return false;
+
+                const member = classify(candidate);
+                // Any continuous RCC edge support suppresses slab-side
+                // shuttering: beams and walls. Columns are deliberately
+                // excluded because slab/column corner overlap is measured
+                // independently, as requested.
+                const edgeSupportTypes = [
+                    'beam', 'tie_beam', 'plinth_beam', 'lintel',
+                    'wall', 'shear_wall', 'retaining_wall'
+                ];
+                if (!member || !edgeSupportTypes.includes(member.type) ||
+                    !isRccLayer(candidate, member)) return false;
+
+                const supportBox = getObjectWorldBounds(candidate);
+                if (!supportBox) return false;
+
+                // Support must be vertically adjacent to or overlap the slab.
+                const verticalGap = Math.max(
+                    0,
+                    slabBox.min.z - supportBox.max.z,
+                    supportBox.min.z - slabBox.max.z
+                );
+                if (verticalGap > tolerance) return false;
+
+                let planContact = false;
+                if (horizontalEdge) {
+                    const overlap = Math.min(slabBox.max.x, supportBox.max.x) -
+                        Math.max(slabBox.min.x, supportBox.min.x);
+                    const edgeY = localSide === 'minY' ? slabBox.min.y : slabBox.max.y;
+                    const reachesEdge = supportBox.min.y <= edgeY + tolerance &&
+                        supportBox.max.y >= edgeY - tolerance;
+                    planContact = overlap > Math.max(100, slabSpanX * 0.15) && reachesEdge;
+                } else {
+                    const overlap = Math.min(slabBox.max.y, supportBox.max.y) -
+                        Math.max(slabBox.min.y, supportBox.min.y);
+                    const edgeX = localSide === 'minX' ? slabBox.min.x : slabBox.max.x;
+                    const reachesEdge = supportBox.min.x <= edgeX + tolerance &&
+                        supportBox.max.x >= edgeX - tolerance;
+                    planContact = overlap > Math.max(100, slabSpanY * 0.15) && reachesEdge;
+                }
+
+                if (planContact) return true;
+
+                // Fallback for rotated/non-axis-aligned geometry: project the
+                // beam's world AABB onto the transformed profile edge.
+                if (!global.THREE || !global.THREE.Vector3 ||
+                    typeof slab.localToWorld !== 'function') return false;
+                slab.updateWorldMatrix && slab.updateWorldMatrix(true, false);
+                const p0 = slab.localToWorld(new global.THREE.Vector3(edge.a.x, edge.a.y, 0));
+                const p1 = slab.localToWorld(new global.THREE.Vector3(edge.b.x, edge.b.y, 0));
+                const dx = p1.x - p0.x, dy = p1.y - p0.y;
+                const length = Math.hypot(dx, dy);
+                if (!(length > TOLERANCE_MM)) return false;
+                const tx = dx / length, ty = dy / length;
+                const nx = -ty, ny = tx;
+                const corners = [];
+                for (const x of [supportBox.min.x, supportBox.max.x])
+                    for (const y of [supportBox.min.y, supportBox.max.y])
+                        corners.push({ x, y });
+                const along = corners.map(p => (p.x - p0.x) * tx + (p.y - p0.y) * ty);
+                const across = corners.map(p => (p.x - p0.x) * nx + (p.y - p0.y) * ny);
+                const alongOverlap = Math.min(length, Math.max(...along)) -
+                    Math.max(0, Math.min(...along));
+                return alongOverlap > Math.max(100, length * 0.15) &&
+                    Math.min(...across) <= tolerance && Math.max(...across) >= -tolerance;
+            });
+        } catch (error) {
+            console.warn('Slab/beam edge support check skipped:', error);
+            return false;
+        }
+    }
+
+    function mergeIntervals(intervals, limit) {
+        const sorted = (intervals || []).map(item => [
+            Math.max(0, Math.min(limit, Math.min(item[0], item[1]))),
+            Math.max(0, Math.min(limit, Math.max(item[0], item[1])))
+        ]).filter(item => item[1] - item[0] > TOLERANCE_MM)
+            .sort((a, b) => a[0] - b[0]);
+        const merged = [];
+        sorted.forEach(item => {
+            const last = merged[merged.length - 1];
+            if (last && item[0] <= last[1] + TOLERANCE_MM) last[1] = Math.max(last[1], item[1]);
+            else merged.push(item.slice());
+        });
+        return merged;
+    }
+
+    function complementIntervals(covered, limit) {
+        const merged = mergeIntervals(covered, limit);
+        const result = [];
+        let cursor = 0;
+        merged.forEach(item => {
+            if (item[0] - cursor > TOLERANCE_MM) result.push([cursor, item[0]]);
+            cursor = Math.max(cursor, item[1]);
+        });
+        if (limit - cursor > TOLERANCE_MM) result.push([cursor, limit]);
+        return result;
+    }
+
+    // Determine the RCC contact patches on one extruded profile side face.
+    // The face coordinates are profile-edge distance × extrusion height.
+    // Candidate AABBs are projected into that face's coordinate system.
+    function rccFaceCoverage(object, edge, height, allObjects) {
+        const empty = { edge: [], height: [] };
+        if (!object || !global.THREE || !global.THREE.Vector3 ||
+            typeof object.localToWorld !== 'function') return empty;
+        try {
+            object.updateWorldMatrix && object.updateWorldMatrix(true, false);
+            const origin = object.localToWorld(new global.THREE.Vector3(edge.a.x, edge.a.y, 0).clone());
+            const end = object.localToWorld(new global.THREE.Vector3(edge.b.x, edge.b.y, 0).clone());
+            const top = object.localToWorld(new global.THREE.Vector3(edge.a.x, edge.a.y, height).clone());
+            const tx = end.clone().sub(origin);
+            const hz = top.clone().sub(origin);
+            const edgeLength = tx.length(), heightLength = hz.length();
+            if (!(edgeLength > TOLERANCE_MM) || !(heightLength > TOLERANCE_MM)) return empty;
+            tx.normalize(); hz.normalize();
+            const normal = new global.THREE.Vector3().crossVectors(tx, hz).normalize();
+            const plane = origin.dot(normal);
+            const edgeCovered = [], heightCovered = [];
+            (Array.isArray(allObjects) ? allObjects : []).forEach(candidate => {
+                if (!candidate || candidate === object || !candidate.isMesh ||
+                    String(candidate.userData && candidate.userData.type || '').toLowerCase() !== 'solid') return;
+                const member = classify(candidate);
+                if (!member || member.type === 'unknown' || !isRccLayer(candidate, member)) return;
+                const columnTypes = ['wall', 'shear_wall', 'retaining_wall', 'slab', 'raft'];
+                const beamTypes = ['beam', 'tie_beam', 'plinth_beam', 'lintel'];
+                const currentType = classify(object).type;
+                if (currentType === 'column' && !columnTypes.includes(member.type)) return;
+                if (beamTypes.includes(currentType) && member.type !== 'slab') return;
+                // Slab side faces are suppressed by beams only. Column overlap
+                // at slab corners is intentionally ignored as a contact.
+                if (currentType === 'slab' && !beamTypes.includes(member.type)) return;
+                const box = getObjectWorldBounds(candidate);
+                if (!box) return;
+                const corners = [];
+                for (const x of [box.min.x, box.max.x])
+                    for (const y of [box.min.y, box.max.y])
+                        for (const z of [box.min.z, box.max.z])
+                            corners.push(new global.THREE.Vector3(x, y, z));
+                const normalValues = corners.map(p => p.dot(normal));
+                if (plane < Math.min(...normalValues) - 2 || plane > Math.max(...normalValues) + 2) return;
+                const eValues = corners.map(p => p.clone().sub(origin).dot(tx));
+                const hValues = corners.map(p => p.clone().sub(origin).dot(hz));
+                const e0 = Math.max(0, Math.min(edgeLength, Math.min(...eValues)));
+                const e1 = Math.max(0, Math.min(edgeLength, Math.max(...eValues)));
+                const h0 = Math.max(0, Math.min(heightLength, Math.min(...hValues)));
+                const h1 = Math.max(0, Math.min(heightLength, Math.max(...hValues)));
+                if (e1 - e0 <= 2 || h1 - h0 <= 2) return;
+                edgeCovered.push([e0, e1]);
+                heightCovered.push([h0, h1]);
+            });
+            return {
+                edge: mergeIntervals(edgeCovered, edgeLength),
+                height: mergeIntervals(heightCovered, heightLength)
+            };
+        } catch (error) {
+            console.warn('RCC face-contact deduction skipped:', error);
+            return empty;
+        }
+    }
+
+    function memberColumnEndSupport(memberObject, allObjects) {
+        const memberBox = getObjectWorldBounds(memberObject);
+        if (!memberBox) return { min: false, max: false, axis: 'x' };
+        const sizeX = memberBox.max.x - memberBox.min.x;
+        const sizeY = memberBox.max.y - memberBox.min.y;
+        const longAxis = sizeX >= sizeY ? 'x' : 'y';
+        const thinAxis = longAxis === 'x' ? 'y' : 'x';
+        const run = memberBox.max[longAxis] - memberBox.min[longAxis];
+        if (!(run > 0)) return { min: false, max: false, axis: longAxis };
+
+        const endTolerance = Math.max(150, Math.min(350, run * 0.08));
+        const thinTolerance = 100, zTolerance = 100;
+        let drawingObjects = Array.isArray(allObjects) ? allObjects : [];
+        try {
+            const ctx = global.CAD && global.CAD.createContext && global.CAD.createContext();
+            if (ctx && typeof ctx.getObjects === 'function') drawingObjects = ctx.getObjects() || drawingObjects;
+        } catch (_) {}
+
+        const support = { min: false, max: false, axis: longAxis };
+        drawingObjects.forEach(candidate => {
+            if (support.min && support.max) return;
+            if (!candidate || candidate === memberObject || !candidate.isMesh) return;
+            const candidateType = classify(candidate);
+            if (!candidateType || candidateType.type !== 'column' ||
+                !isRccLayer(candidate, candidateType)) return;
+            const columnBox = getObjectWorldBounds(candidate);
+            if (!columnBox) return;
+            const thinOverlap = Math.min(columnBox.max[thinAxis], memberBox.max[thinAxis]) -
+                Math.max(columnBox.min[thinAxis], memberBox.min[thinAxis]);
+            const zOverlap = Math.min(columnBox.max.z, memberBox.max.z) -
+                Math.max(columnBox.min.z, memberBox.min.z);
+            if (thinOverlap < -thinTolerance || zOverlap < -zTolerance) return;
+            if (columnBox.min[longAxis] <= memberBox.min[longAxis] + endTolerance &&
+                columnBox.max[longAxis] >= memberBox.min[longAxis] - endTolerance) support.min = true;
+            if (columnBox.min[longAxis] <= memberBox.max[longAxis] + endTolerance &&
+                columnBox.max[longAxis] >= memberBox.max[longAxis] - endTolerance) support.max = true;
+        });
+        return support;
+    }
+
+    function edgeAtSupportedEnd(edge, boundary, support) {
+        if (!support || (!support.min && !support.max) || !boundary || !boundary.length) return false;
+        const axis = Math.abs(
+            Math.max(...boundary.map(p => p.x)) - Math.min(...boundary.map(p => p.x))
+        ) >= Math.abs(
+            Math.max(...boundary.map(p => p.y)) - Math.min(...boundary.map(p => p.y))
+        ) ? 'x' : 'y';
+        const min = Math.min(...boundary.map(p => p[axis]));
+        const max = Math.max(...boundary.map(p => p[axis]));
+        const midpoint = (edge.a[axis] + edge.b[axis]) / 2;
+        const span = max - min;
+        if (!(span > TOLERANCE_MM)) return false;
+        const nearMin = Math.abs(midpoint - min) <= Math.max(TOLERANCE_MM * 5, span * 0.08);
+        const nearMax = Math.abs(midpoint - max) <= Math.max(TOLERANCE_MM * 5, span * 0.08);
+        // Profile min/max maps to world min/max for the member's local axis.
+        return (nearMin && support.min) || (nearMax && support.max);
+    }
+
     function buildRows(sourceObjects, unit) {
         const mmPerUnit = UNIT_FACTORS[unit] || 1000;
         const groups = new Map();
@@ -426,6 +771,8 @@
             }
 
             const layer = String(data.layer || data.layerName || object.name || member.type);
+            // Shuttering is generated only for explicitly RCC-labelled members.
+            if (!isRccLayer(object, member)) return;
             const hasCutouts = Array.isArray(data.cutoutFeatures) && data.cutoutFeatures.length > 0;
             const objectKey = object.uuid || object.id || object.name || 'solid';
             const objectDetail = { uuid: objectKey, name: object.name || '', memberType: member.type,
@@ -452,27 +799,73 @@
             // is the number of identical faces on one member; Nos is the
             // number of members having that same face pattern.
             const perMember = new Map();
+            const isWall = member.type === 'wall' || member.type === 'shear_wall' ||
+                member.type === 'retaining_wall';
+            const isBeam = ['beam', 'tie_beam', 'plinth_beam', 'lintel'].includes(member.type);
+            const sortedEdgeLengths = edges.map(edge => edge.lengthMm).sort((a, b) => b - a);
+            const memberLongEdge = (isWall || isBeam) ? sortedEdgeLengths[0] : null;
+            const endSupport = (isWall || isBeam)
+                ? memberColumnEndSupport(object, sourceObjects)
+                : null;
             edges.forEach(edge => {
-                const length = round(edge.lengthMm / mmPerUnit, 0.001);
-                const faceHeight = round(height / mmPerUnit, 0.001);
-                const key = [member.type, layer, length.toFixed(3), faceHeight.toFixed(3)].join('|');
-                if (!perMember.has(key)) perMember.set(key, {
-                    memberType: member.type, layer, length, height: faceHeight,
-                    faceCount: 0, rawAreaMm2: 0, edgeIndices: []
-                });
-                const item = perMember.get(key);
-                item.faceCount += 1;
-                item.rawAreaMm2 += edge.areaMm2;
-                item.edgeIndices.push({ object: objectKey, edge: edge.edgeIndex });
+                if (member.type === 'slab' && slabEdgeHasBeamSupport(object, edge, sourceObjects)) return;
+                const coverage = rccFaceCoverage(object, edge, height, sourceObjects);
+                const edgeLengthMm = edge.lengthMm;
+                const faceHeightMm = height;
+                const edgeCoverageLength = coverage.edge.reduce((sum, item) => sum + item[1] - item[0], 0);
+                const heightCoverageLength = coverage.height.reduce((sum, item) => sum + item[1] - item[0], 0);
+                const edgeFullyCoveredHeight = coverage.height.length > 0 &&
+                    heightCoverageLength >= faceHeightMm * 0.92;
+                const edgeFullyCoveredWidth = coverage.edge.length > 0 &&
+                    edgeCoverageLength >= edgeLengthMm * 0.92;
+
+                // If another RCC member covers the full extrusion height, remove
+                // only the covered portion of this profile edge (e.g. a wall
+                // occupying 300 mm of a 500 mm column face leaves 200 mm).
+                const exposedEdge = edgeFullyCoveredHeight
+                    ? complementIntervals(coverage.edge, edgeLengthMm)
+                    : [[0, edgeLengthMm]];
+
+                // If another RCC member covers the full profile edge, remove
+                // its covered extrusion-height interval (e.g. a 150 mm slab
+                // bearing on a 500 mm beam leaves 350 mm side shuttering).
+                const exposedHeight = edgeFullyCoveredWidth
+                    ? complementIntervals(coverage.height, faceHeightMm)
+                    : [[0, faceHeightMm]];
+
+                exposedEdge.forEach(edgePart => exposedHeight.forEach(heightPart => {
+                    const exposedLengthMm = edgePart[1] - edgePart[0];
+                    const exposedHeightMm = heightPart[1] - heightPart[0];
+                    if (exposedLengthMm <= TOLERANCE_MM || exposedHeightMm <= TOLERANCE_MM) return;
+
+                    const isShortEndFace = Number.isFinite(memberLongEdge) &&
+                        edge.lengthMm < memberLongEdge * 0.75;
+                    // Suppress an end face only when an RCC member actually
+                    // occupies that end. A free end remains measurable.
+                    if (isShortEndFace && edgeAtSupportedEnd(edge, boundary, endSupport)) return;
+
+                    const length = round(exposedLengthMm / mmPerUnit, 0.01);
+                    const faceHeight = round(exposedHeightMm / mmPerUnit, 0.01);
+                    const key = [objectKey, member.type, layer, length.toFixed(3), faceHeight.toFixed(3)].join('|');
+                    if (!perMember.has(key)) perMember.set(key, {
+                        objectKey, memberType: member.type, layer, length, height: faceHeight,
+                        faceCount: 0, rawAreaMm2: 0, edgeIndices: []
+                    });
+                    const item = perMember.get(key);
+                    item.faceCount += 1;
+                    item.rawAreaMm2 += exposedLengthMm * exposedHeightMm;
+                    item.edgeIndices.push({ object: objectKey, edge: edge.edgeIndex });
+                }));
             });
 
             perMember.forEach(item => {
-                const key = [item.memberType, item.layer, item.length.toFixed(3),
+                const key = [item.objectKey, item.memberType, item.layer, item.length.toFixed(3),
                     item.height.toFixed(3), item.faceCount].join('|');
                 if (!groups.has(key)) groups.set(key, {
-                    memberType: item.memberType, layer: item.layer, nos: 0,
+                    objectKey: item.objectKey, memberType: item.memberType, layer: item.layer, nos: 0,
                     nosFactor: item.faceCount, length: item.length, height: item.height,
-                    rawAreaMm2: 0, cutoutReview: false, edgeIndices: []
+                    rawAreaMm2: 0, cutoutReview: false, edgeIndices: [],
+                    wallLongEdgeLength: isWall && memberLongEdge ? memberLongEdge / mmPerUnit : null
                 });
                 const group = groups.get(key);
                 group.nos += 1;
@@ -486,9 +879,16 @@
             const quantity = round(group.nos * group.nosFactor * group.length * group.height, 0.001);
             return {
                 slNo: 0,
-                description: `${group.layer} — ${group.memberType.replace(/_/g, ' ')} side shuttering`,
+                objectKey: group.objectKey,
+                layer: group.layer,
+                measurementType: 'Shuttering',
+                description: (group.memberType === 'wall' || group.memberType === 'shear_wall' ||
+                    group.memberType === 'retaining_wall')
+                    ? (group.length >= (group.wallLongEdgeLength || group.length) * 0.75 ? 'Long side' : 'Edges')
+                    : `${group.memberType.replace(/_/g, ' ')} side shuttering`,
                 nos: group.nos,
-                nosFactor: group.nosFactor,
+                // A factor of one is implicit; display only non-unit factors.
+                nosFactor: group.nosFactor === 1 ? '' : group.nosFactor,
                 length: group.length,
                 width: '',
                 height: group.height,
@@ -501,10 +901,96 @@
             };
         });
 
+        // Slab bottom shuttering: the underside remains fully formed.
+        // Do not deduct column overlaps or beam contacts from this plan area.
+        sourceObjects.forEach(object => {
+            if (!object || !object.isMesh ||
+                String(object.userData && object.userData.type || '').toLowerCase() !== 'solid') return;
+            const member = classify(object);
+            if (!member || member.type !== 'slab' || !isRccLayer(object, member)) return;
+            const boundary = getBoundary(object.userData || {});
+            const areaMm2 = getProfileAreaMm2(boundary);
+            const dimensions = getProfilePlanDimensions(object.userData || {});
+            if (!(areaMm2 > TOLERANCE_MM) || !dimensions) return;
+            const length = round(dimensions.lengthMm / mmPerUnit, 0.01);
+            const width = round(dimensions.widthMm / mmPerUnit, 0.01);
+            const quantity = round(areaMm2 / (mmPerUnit * mmPerUnit), 0.001);
+            if (!(length > 0) || !(width > 0) || !(quantity > 0)) return;
+            const data = object.userData || {};
+            rows.push({
+                slNo: 0,
+                objectKey: String(object.uuid || object.id || ''),
+                layer: String(data.layer || data.layerName || 'RCC Slab'),
+                measurementType: 'Shuttering',
+                description: 'Bottom',
+                nos: 1,
+                nosFactor: '',
+                length,
+                width,
+                height: '',
+                quantity,
+                unit: AREA_UNITS[unit] || 'm²',
+                remarks: 'Full slab underside area from the profile boundary; column overlaps and beam contacts are not deducted.'
+            });
+        });
+
+        // Beam soffit/bottom shuttering with auditable dimensions.
+        const faceAudit = global.SafarEdgeShuttering &&
+            typeof global.SafarEdgeShuttering.auditShutteringFaces === 'function'
+            ? global.SafarEdgeShuttering.auditShutteringFaces()
+            : null;
+        if (faceAudit && Array.isArray(faceAudit.results)) {
+            const sourceList = Array.isArray(sourceObjects) ? sourceObjects : [];
+            const objectByKey = new Map(sourceList.filter(Boolean).map(object =>
+                [String(object.uuid || object.id || ''), object]
+            ));
+            faceAudit.results.forEach(face => {
+                const key = String(face.uuid || '');
+                const object = objectByKey.get(key);
+                if (!object || !(Number(face.bottomM2) > 0)) return;
+                const member = classify(object);
+                if (!member || !['beam', 'tie_beam', 'plinth_beam', 'lintel'].includes(member.type) ||
+                    !isRccLayer(object, member)) return;
+                const profileDimensions = getBeamPlanDimensionsFromEdges(object.userData || {});
+                if (!profileDimensions) {
+                    console.warn('Beam bottom shuttering skipped: rectangular profile edge dimensions are unavailable.', key);
+                    return;
+                }
+                const length = round(profileDimensions.lengthMm / mmPerUnit, 0.01);
+                const width = round(profileDimensions.widthMm / mmPerUnit, 0.01);
+                // For a beam soffit, the measured rectangle is profile length
+                // multiplied by profile width. Do not use triangle-vertex PCA
+                // bounds or raw mesh face area as those can include tessellation
+                // artefacts/bevels and disagree with the CAD dimension panel.
+                const quantity = length * width;
+                if (!(length > 0) || !(width > 0) || !(quantity > 0)) return;
+                const layer = String(face.layer || (object.userData &&
+                    (object.userData.layer || object.userData.layerName)) || 'Beam');
+                rows.push({
+                    slNo: 0,
+                    objectKey: key,
+                    layer,
+                    measurementType: 'Shuttering',
+                    description: 'Bottom',
+                    nos: 1,
+                    nosFactor: '',
+                    length: round(length, 0.01),
+                    width: round(width, 0.01),
+                    height: '',
+                    quantity: round(quantity, 0.001),
+                    unit: AREA_UNITS[unit] || 'm²',
+                    remarks: 'Beam bottom/soffit dimensions derived from the same profile edge lengths used by side shuttering.'
+                });
+            });
+        }
+
         // Keep gross faces first, then explicit negative opening deductions
         // and positive reveal rows. This makes every adjustment auditable.
         openingRows.forEach(row => rows.push({
             slNo: 0,
+            objectKey: row.objectKey || '',
+            layer: String(row.description || '').split(/\s+[—–-]\s+/)[0].trim(),
+            measurementType: Number(row.quantity) < 0 ? 'Shuttering Deduction' : 'Shuttering',
             description: row.description,
             nos: row.nos,
             nosFactor: row.nosFactor,
@@ -733,15 +1219,12 @@
     }
 
     function sync() {
-        try {
-            const result = calculate();
-            const written = writeSheet(result.rows);
-            if (!written.ok) return written;
-            return Object.assign({}, result, written);
-        } catch (error) {
-            console.error('SAFAR EDGE shuttering takeoff failed:', error);
-            return { ok: false, message: error.message };
+        if (global.SafarEdgeMeasurements &&
+            typeof global.SafarEdgeMeasurements.syncFromMenu === 'function') {
+            const result = global.SafarEdgeMeasurements.syncFromMenu({ source: 'manual' });
+            return Object.assign({ source: 'combined-measurement-sheet' }, result);
         }
+        return { ok: false, message: 'Combined CAD measurement worksheet is not ready.' };
     }
 
     global.SafarEdgeShutteringTakeoff = {

@@ -94,7 +94,40 @@ let panLastX = 0, panLastY = 0;
 let lastMiddleDown = 0;        // for middle double-click = Zoom Extents
 
 // Drafting aids (AutoCAD status bar: OSNAP F3, GRID F7, ORTHO F8, SNAP F9)
-let osnapOn = true, orthoOn = false, gridSnapOn = false, otrackOn = false;
+const CAD_WORKSPACE_PREFS_KEY = 'safarEdge.cad.workspacePreferences.v1';
+
+function loadCadWorkspacePreferences() {
+    const defaults = {
+        osnapOn: true,
+        orthoOn: false,
+        gridSnapOn: false,
+        otrackOn: false
+    };
+
+    try {
+        const saved = JSON.parse(
+            localStorage.getItem(CAD_WORKSPACE_PREFS_KEY) || '{}'
+        );
+
+        return {
+            osnapOn: typeof saved.osnapOn === 'boolean' ? saved.osnapOn : defaults.osnapOn,
+            orthoOn: typeof saved.orthoOn === 'boolean' ? saved.orthoOn : defaults.orthoOn,
+            gridSnapOn: typeof saved.gridSnapOn === 'boolean' ? saved.gridSnapOn : defaults.gridSnapOn,
+            otrackOn: typeof saved.otrackOn === 'boolean' ? saved.otrackOn : defaults.otrackOn
+        };
+    } catch (error) {
+        console.warn('CAD workspace preferences could not be loaded:', error);
+        return defaults;
+    }
+}
+
+const cadWorkspacePreferences = loadCadWorkspacePreferences();
+
+let osnapOn = cadWorkspacePreferences.osnapOn;
+let orthoOn = cadWorkspacePreferences.orthoOn;
+let gridSnapOn = cadWorkspacePreferences.gridSnapOn;
+let otrackOn = cadWorkspacePreferences.otrackOn;
+
 let otrackPoints = [], otrackTool = null, otrackGuideEl = null;
 const GRID_SPACING = 10;       // matches GridHelper(1000, 100)
 const OSNAP_APERTURE_PX = 14;  // pick radius around the cursor, in screen pixels
@@ -235,8 +268,55 @@ function initCADViewer() {
         raycaster.setFromCamera(mouse, camera);
         const hits = raycaster.intersectObjects(drawnObjects, true);
         if (!hits.length) return;
-        let entity = hits[0].object;
-        while (entity && !drawnObjects.includes(entity)) entity = entity.parent;
+
+        // Resolve every raycast hit to its registered CAD entity. A moved PDF
+        // text Sprite can overlap another object, so hits[0] may be an unrelated
+        // line/child and must not prevent the text editor from being reached.
+        const hitEntities = [];
+        const seenHitEntities = new Set();
+        for (const hit of hits) {
+            let candidate = hit.object;
+            while (candidate && !drawnObjects.includes(candidate)) candidate = candidate.parent;
+            if (candidate && !seenHitEntities.has(candidate)) {
+                seenHitEntities.add(candidate);
+                hitEntities.push(candidate);
+            }
+        }
+
+        // Keep nearest-hit ordering, but skip non-editable geometry. Structural
+        // grid labels retain priority when their own entity is hit; otherwise
+        // select the first registered PDF text entity among all intersections.
+        // Prefer an actual hit, but retain a selected editable text fallback.
+        // After MOVE, overlapping geometry can occlude a Sprite in the raycaster
+        // even though that Sprite remains the user's active selection. In that
+        // case a double-click should still open the selected text editor.
+        const hitTextEntity = hitEntities.find(candidate =>
+            candidate.userData && candidate.userData.type === 'text'
+        );
+        const selectedTextEntities = selectedObjects.filter(candidate =>
+            candidate && drawnObjects.includes(candidate) && candidate.userData &&
+            candidate.userData.type === 'text'
+        );
+        const entity = hitEntities.find(candidate =>
+            candidate.userData && candidate.userData.isStructuralGrid
+        ) || hitTextEntity || (selectedTextEntities.length === 1 ? selectedTextEntities[0] : null);
+
+        // Structural grid bubble: edit the label on the exact picked grid axis.
+        // Pass the entity reference (not gridId) because COPY may duplicate IDs.
+        if (entity && entity.userData && entity.userData.isStructuralGrid &&
+            window.SafarEdgeGridSystem &&
+            typeof window.SafarEdgeGridSystem.editGridLabel === 'function') {
+            event.preventDefault();
+            event.stopPropagation();
+            const currentLabel = String(entity.userData.gridLabel || '');
+            const nextLabel = window.prompt('Edit structural grid label:', currentLabel);
+            if (nextLabel !== null) {
+                const applied = window.SafarEdgeGridSystem.editGridLabel(entity, nextLabel);
+                if (!applied && window.notify) window.notify('Grid label could not be updated.');
+            }
+            return;
+        }
+
         if (entity && entity.userData && entity.userData.type === 'text' &&
             window.SafarEdgePdfImport &&
             typeof window.SafarEdgePdfImport.editText === 'function') {
@@ -1308,6 +1388,16 @@ function createCADCommandContext() {
                 return object;
             }
 
+            // Apply current drawing property defaults to newly created entities.
+            const objectProperties = window.SafarEdgeObjectProperties;
+
+            if (
+                objectProperties &&
+                typeof objectProperties.applyDefaultsToNewObject === 'function'
+            ) {
+                objectProperties.applyDefaultsToNewObject(object);
+            }
+
             const result = addEntity(object, record);
 
             if (window.SafarEdgeProjectFiles) {
@@ -1454,7 +1544,17 @@ function createCADCommandContext() {
         },
         getWorldBounds(object) { return getWorldBounds(object); },
         cloneObject(object) { return cloneCadObject(object); },
-        translateObjects(objects, dx, dy, dz = 0) { return translateCadObjects(objects, dx, dy, dz); },
+        translateObjects(objects, dx, dy, dz = 0) {
+            const result = translateCadObjects(objects, dx, dy, dz);
+            // A committed translation changes screen-space bounds. Invalidate
+            // the hover/selection broad-phase index so moved entities are
+            // immediately pickable at their new positions.
+            if (window.CADSelectionSpatialIndex &&
+                typeof window.CADSelectionSpatialIndex.invalidate === 'function') {
+                window.CADSelectionSpatialIndex.invalidate('objects-translated');
+            }
+            return result;
+        },
         applyMatrix(objects, matrix) {
             (objects || []).forEach(object => {
                 const applyChild = child => {
@@ -1629,6 +1729,12 @@ function createCADCommandContext() {
             }
             if (window.SafarEdgeProjectFiles) window.SafarEdgeProjectFiles.markDirty();
             if (window.SafarEdgeMeasurements) window.SafarEdgeMeasurements.scheduleSync();
+            // MOVE/COPY workflows may translate objects outside the pointer
+            // drag handler. Refresh the screen-space pick index after commit.
+            if (window.CADSelectionSpatialIndex &&
+                typeof window.CADSelectionSpatialIndex.invalidate === 'function') {
+                window.CADSelectionSpatialIndex.invalidate('move-recorded');
+            }
             return true;
         },
         recordModify(objects, before) {
@@ -1657,6 +1763,41 @@ function createCADCommandContext() {
             if (window.SafarEdgeProjectFiles) window.SafarEdgeProjectFiles.markDirty();
             if (window.SafarEdgeMeasurements) window.SafarEdgeMeasurements.scheduleSync();
             invalidateCadSnapGeometry('entities-replaced');
+        },
+        recordTrimBatch(data) {
+            const {
+                beforeModified = [],
+                afterModified = [],
+                removedObjects = [],
+                addedObjects = []
+            } = data || {};
+
+            if (
+                !beforeModified.length &&
+                !removedObjects.length
+            ) return false;
+
+            undoStack.push({
+                type: 'trimBatch',
+                beforeModified,
+                afterModified,
+                removedObjects,
+                addedObjects
+            });
+
+            redoStack = [];
+
+            if (window.SafarEdgeProjectFiles) {
+                window.SafarEdgeProjectFiles.markDirty();
+            }
+
+            if (window.SafarEdgeMeasurements) {
+                window.SafarEdgeMeasurements.scheduleSync();
+            }
+
+            invalidateCadSnapGeometry('trim-batch-recorded');
+
+            return true;
         },
         setSelection(objects) {
             clearSelection();

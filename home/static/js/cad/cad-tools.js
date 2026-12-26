@@ -19,9 +19,9 @@ function setCadCursorMode(mode = currentTool) {
         ? 'grab'
         : mode === 'panning'
             ? 'grabbing'
-            : (mode === 'extend' || mode === 'trim' || mode === 'pickbox')
-                ? CAD_CURSOR_PICKBOX
-                : CAD_CURSOR_CROSSHAIR;
+        : (mode === 'extend' || mode === 'trim' || mode === 'pickbox')
+            ? CAD_CURSOR_PICKBOX
+            : CAD_CURSOR_CROSSHAIR;
 
     const container = document.getElementById('cad-canvas-container');
     const canvas = (typeof renderer !== 'undefined' && renderer && renderer.domElement)

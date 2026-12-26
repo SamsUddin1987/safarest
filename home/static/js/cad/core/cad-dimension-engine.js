@@ -12,6 +12,7 @@
     const defaults = {
         currentStyle: 'ISO-25',
         currentLayer: '0',
+        grid: { bubbleRadius: 25, bubbleOffset: 32, labelTextSize: 28 },
         units: { lengthType: 'Decimal', lengthPrecision: 0, angleType: 'Decimal Degrees', anglePrecision: 0, insertionScale: 'Millimeters', clockwise: false },
         styles: {
             'ISO-25': {
@@ -38,8 +39,9 @@
             }
         },
         layers: {
-            '0': { name: '0', color: '#ffffff', lineweight: 0.25, linetype: 'Continuous', visible: true, frozen: false, locked: false, plot: true },
-            'DIMENSION': { name: 'DIMENSION', color: '#ffff00', lineweight: 0.18, linetype: 'Continuous', visible: true, frozen: false, locked: false, plot: true }
+            '0': { name: '0', color: '#ffffff', lineweight: 0.25, linetype: 'Continuous', linetypeFactor: 1, visible: true, frozen: false, locked: false, plot: true },
+            'DIMENSION': { name: 'DIMENSION', color: '#ffff00', lineweight: 0.18, linetype: 'Continuous', linetypeFactor: 1, visible: true, frozen: false, locked: false, plot: true },
+            'Grid': { name: 'Grid', color: '#35c6d4', lineweight: 0.25, linetype: 'Dashed', linetypeFactor: 1, visible: true, frozen: false, locked: false, plot: true }
         }
     };
 
@@ -53,14 +55,40 @@
                 styles: Object.assign(clone(defaults.styles), saved.styles || {}),
                 layers: Object.assign(clone(defaults.layers), saved.layers || {}),
                 currentLayer: saved.currentLayer || defaults.currentLayer,
+                grid: Object.assign(clone(defaults.grid), saved.grid || {}),
                 units: Object.assign(clone(defaults.units), saved.units || {})
             };
         } catch (_) { return clone(defaults); }
     }
     let settings = loadSettings();
+    Object.values(settings.layers || {}).forEach(layer => {
+        if (layer && !(Number(layer.linetypeFactor) > 0)) layer.linetypeFactor = 1;
+    });
     Object.values(settings.styles || {}).forEach(style => {
         if (style && !style.textOrientation) style.textOrientation = 'Along dimension line';
     });
+
+    // One-time correction for the Grid layer's previously applied scale of 100.
+    // Keep this as a migration (rather than a permanent override) so the user
+    // can freely change the Grid linetype scale later in Layer Properties.
+    (function migrateGridLinetypeScaleToStandard() {
+        const migrationKey = STORAGE_KEY + '.gridLinetypeScale100To1';
+        try {
+            if (global.localStorage.getItem(migrationKey) === '1') return;
+            const gridLayer = settings.layers && settings.layers.Grid;
+            if (gridLayer && Number(gridLayer.linetypeFactor) === 100) {
+                gridLayer.linetypeFactor = 1;
+            }
+            global.localStorage.setItem(migrationKey, '1');
+        } catch (_) {
+            // The regular settings save below will persist the correction
+            // when localStorage is available.
+            const gridLayer = settings.layers && settings.layers.Grid;
+            if (gridLayer && Number(gridLayer.linetypeFactor) === 100) {
+                gridLayer.linetypeFactor = 1;
+            }
+        }
+    })();
 
     // SAFAR EDGE: migrate legacy default dimension sizes.
     (function migrateDefaultDimensionSizes() {
@@ -467,6 +495,9 @@
             // Keep the authoring plane at the entity root for fast visibility
             // filtering; dimensionData remains the authoritative saved record.
             workPlane: String(meta && meta.workPlane || 'XY').toUpperCase(),
+            // ISO dimensions are temporary inspection annotations. They are
+            // removed when leaving ISO and excluded from project persistence.
+            isIsoTemporaryDimension: String(meta && meta.workPlane || 'XY').toUpperCase() === 'ISO',
             dimensionText: text, textOverride: style.textOverride || '', styleName: settings.currentStyle,
             styleSnapshot: clone(authoredStyle), layer: layer, originalColor: new THREE.Color(dimColor).getHex(),
             properties: { dimensionColor: style.dimensionColor, extensionColor: style.extensionColor,
@@ -834,8 +865,9 @@
         const panel=document.createElement('div');main.append(panel);
         const preview=document.createElement('div');preview.className='safar-preview';preview.innerHTML='<div class="safar-section-title">Preview</div><svg viewBox="0 0 560 88" width="100%" height="88" role="img" aria-label="Dimension style preview"><path d="M70 55V25 M470 55V25 M70 38H470 M70 33L82 38L70 43 M470 33L458 38L470 43" fill="none" stroke="#5bc0e8" stroke-width="1.5"/><text x="270" y="27" fill="#e9f2fa" text-anchor="middle" font-size="14">2500</text><path d="M70 55H470" stroke="#7891a8" stroke-width="1"/></svg><div class="safar-hint">Illustrative preview. Actual dimensions use the selected style and drawing scale.</div>';
         panel.append(preview);
-        const tabNames=['Lines','Symbols & Arrows','Text','Fit','Primary Units'];
+        const tabNames=['Lines','Symbols & Arrows','Text','Fit','Primary Units','Grid Annotation'];
         const specs={
+          'Grid Annotation':[['bubbleRadius','Bubble radius','number'],['bubbleOffset','Bubble offset from grid end','number'],['labelTextSize','Grid number / letter size','number']],
           'Lines':[['layer','Dimension layer','select',()=>Object.keys(settings.layers)],['dimensionColor','Dimension line colour','color'],['extensionColor','Extension line colour','color'],['lineweight','Lineweight','select',()=>['ByLayer','Default','0.00','0.05','0.09','0.13','0.15','0.18','0.20','0.25','0.30','0.35','0.40','0.50','0.53','0.60','0.70','0.80','1.00','1.06','1.20','1.40','1.58','2.00','2.11']],['linetype','Linetype','select',()=>['ByLayer','Continuous','Dashed','Hidden','Center','Dotted']],['extensionOffset','Extension line offset','number'],['extensionOvershoot','Extension line overshoot','number']],
           'Symbols & Arrows':[['arrowType','Arrowhead type','select',()=>['Closed filled','Open','Dot','Architectural tick']],['arrowSize','Arrow size','number'],['centerMarkSize','Center mark size','number'],['textGap','Text gap','number']],
           'Text':[['textFont','Text font','select',()=>['Arial','Arial Narrow','Calibri','Tahoma','Verdana','Times New Roman','Consolas']],['textHeight','Text height','number'],['textColor','Text colour','color'],['textPlacement','Text placement','select',()=>['Above','Centered','Aligned']],['textOrientation','Text orientation','select',()=>['Along dimension line','Perpendicular to dimension line']],['textStyle','Text style','text']],
@@ -846,21 +878,31 @@
         const controls={};
         function controlFor(key,kind,value){let el;if(kind==='select')el=ui.select(value,specs[activeTab].find(x=>x[0]===key)[3]());else if(kind==='number')el=ui.input(value,'number');else if(kind==='color'){el=ui.input(value&&value.startsWith('#')?value:getLayer(style.layer).color,'color');}else el=ui.input(value);return el;}
         function current(){return settings.styles[activeName]||currentStyle();}
-        function saveVisibleToStyle(){const st=Object.assign({},settings.styles[activeName]||currentStyle());Object.keys(controls).forEach(k=>{const el=controls[k];let v=el && el.mode ? (el.mode.value==='Custom'?el.color.value:el.mode.value) : el.value;if(k==='precision'||k==='angularPrecision')v=Number(v);if(['arrowSize','centerMarkSize','textGap','textHeight','dimensionScale','scale','extensionOffset','extensionOvershoot'].includes(k)){v=Number(v);if(!Number.isFinite(v)||v<0)v=Number(st[k])||0;}if(k==='lineweight')v=v==='Default'?0:(v==='ByLayer'?'ByLayer':Number(v));if(k==='textOutside'||k==='arrowsOutside')v=v==='true';st[k]=v;});settings.styles[activeName]=st;}
+        function saveVisibleToStyle(){
+          const isGridTab=activeTab==='Grid Annotation';
+          const target=Object.assign({},isGridTab?(settings.grid||defaults.grid):(settings.styles[activeName]||currentStyle()));
+          Object.keys(controls).forEach(k=>{const el=controls[k];let v=el && el.mode ? (el.mode.value==='Custom'?el.color.value:el.mode.value) : el.value;if(k==='precision'||k==='angularPrecision')v=Number(v);if(['arrowSize','centerMarkSize','textGap','textHeight','dimensionScale','scale','extensionOffset','extensionOvershoot','bubbleRadius','bubbleOffset','labelTextSize'].includes(k)){v=Number(v);if(!Number.isFinite(v)||v<=0)v=Number(target[k])||1;}if(k==='lineweight')v=v==='Default'?0:(v==='ByLayer'?'ByLayer':Number(v));if(k==='textOutside'||k==='arrowsOutside')v=v==='true';target[k]=v;});
+          if(isGridTab) settings.grid=target; else settings.styles[activeName]=target;
+        }
         function renderTabs(){tabs.innerHTML='';tabNames.forEach(t=>{const b=document.createElement('button');b.type='button';b.className='safar-tab'+(t===activeTab?' active':'');b.textContent=t;b.onclick=()=>{saveVisibleToStyle();activeTab=t;renderTabs();renderFields();};tabs.append(b);});}
-        function renderFields(){panel.querySelectorAll('.safar-fields').forEach(x=>x.remove());const grid=document.createElement('div');grid.className='safar-grid safar-fields';const st=current();Object.keys(controls).forEach(k=>delete controls[k]);specs[activeTab].forEach(([key,label,kind])=>{let value=st[key];if(value===undefined){value=key==='centerMarkSize'?2.5:key==='fitMode'?'Best fit':key==='textOrientation'?'Along dimension line':key==='textOutside'||key==='arrowsOutside'?'true':'';}let el;if(kind==='select')el=ui.select(value,specs[activeTab].find(x=>x[0]===key)[3]());else if(kind==='number')el=ui.input(value,'number');else if(kind==='color'){const wrap=document.createElement('div');wrap.style.cssText='display:grid;grid-template-columns:110px 1fr;gap:7px';const mode=ui.select(String(value).startsWith('#')?'Custom':(value||'ByLayer'),['ByLayer','ByBlock','Custom']);const color=ui.input(String(value).startsWith('#')?value:getLayer(st.layer).color,'color');color.disabled=mode.value!=='Custom';mode.onchange=()=>{color.disabled=mode.value!=='Custom';};wrap.append(mode,color);el={mode,color};}else el=ui.input(value);controls[key]=el;
+        function renderFields(){panel.querySelectorAll('.safar-fields').forEach(x=>x.remove());const grid=document.createElement('div');grid.className='safar-grid safar-fields';const st=activeTab==='Grid Annotation'?(settings.grid||defaults.grid):current();Object.keys(controls).forEach(k=>delete controls[k]);specs[activeTab].forEach(([key,label,kind])=>{let value=st[key];if(value===undefined){value=key==='centerMarkSize'?2.5:key==='fitMode'?'Best fit':key==='textOrientation'?'Along dimension line':key==='textOutside'||key==='arrowsOutside'?'true':'';}let el;if(kind==='select')el=ui.select(value,specs[activeTab].find(x=>x[0]===key)[3]());else if(kind==='number')el=ui.input(value,'number');else if(kind==='color'){const wrap=document.createElement('div');wrap.style.cssText='display:grid;grid-template-columns:110px 1fr;gap:7px';const mode=ui.select(String(value).startsWith('#')?'Custom':(value||'ByLayer'),['ByLayer','ByBlock','Custom']);const color=ui.input(String(value).startsWith('#')?value:getLayer(st.layer).color,'color');color.disabled=mode.value!=='Custom';mode.onchange=()=>{color.disabled=mode.value!=='Custom';};wrap.append(mode,color);el={mode,color};}else el=ui.input(value);controls[key]=el;
           if (kind === 'number') {
             el.step = 'any';
             el.min = '0';
             el.addEventListener('input', () => {
               const n = Number(el.value);
               if (Number.isFinite(n) && n > 0) {
-                settings.styles[activeName] = Object.assign({}, settings.styles[activeName] || current(), { [key]: n });
+                if (activeTab === 'Grid Annotation') {
+                  settings.grid = Object.assign({}, settings.grid || defaults.grid, { [key]: n });
+                  try { if (global.SafarEdgeGridSystem && global.SafarEdgeGridSystem.refreshAll) global.SafarEdgeGridSystem.refreshAll(); } catch (_) {}
+                } else {
+                  settings.styles[activeName] = Object.assign({}, settings.styles[activeName] || current(), { [key]: n });
+                }
                 styleStatus.textContent = key === 'textHeight'
                   ? `Text height: ${n} (display factor ×${DIMENSION_TEXT_DISPLAY_FACTOR})`
                   : key === 'arrowSize'
                     ? `Arrow size: ${n} (display factor ×${DIMENSION_ARROW_DISPLAY_FACTOR}); independent of text height.`
-                    : `${label}: ${n}`;
+                    : `${label}: ${n}${activeTab === 'Grid Annotation' ? ' (grid annotations refreshed)' : ''}`;
               }
             });
           }
@@ -871,7 +913,7 @@
         ui.button('Rename',false,()=>{if(activeName==='ISO-25'){styleStatus.textContent='The standard ISO-25 style is protected.';return;}const n=global.prompt('Rename style:',activeName);if(!n||settings.styles[n])return;saveVisibleToStyle();settings.styles[n]=Object.assign({},settings.styles[activeName],{name:n});delete settings.styles[activeName];if(settings.currentStyle===activeName)settings.currentStyle=n;activeName=n;renderStyleList();renderFields();});
         ui.button('Delete',false,()=>{if(activeName==='ISO-25'){styleStatus.textContent='The standard ISO-25 style cannot be deleted.';return;}if(!global.confirm(`Delete dimension style ${activeName}?`))return;delete settings.styles[activeName];activeName=settings.currentStyle in settings.styles?settings.currentStyle:'ISO-25';renderStyleList();renderFields();});
         ui.button('Close',false,ui.close);
-        ui.button('Set Current & Apply',true,()=>{saveVisibleToStyle();settings.currentStyle=activeName;save();markProjectDirty();ui.close();refreshAll();if(global.notify)global.notify(`Dimension style ${activeName} is current.`);});
+        ui.button('Set Current & Apply',true,()=>{saveVisibleToStyle();if(activeTab!=='Grid Annotation')settings.currentStyle=activeName;save();markProjectDirty();ui.close();refreshAll();try{if(global.SafarEdgeGridSystem&&global.SafarEdgeGridSystem.refreshAll)global.SafarEdgeGridSystem.refreshAll();}catch(_){}if(global.notify)global.notify(activeTab==='Grid Annotation'?'Grid annotation settings applied.':`Dimension style ${activeName} is current.`);});
         renderTabs();renderStyleList();renderFields();
     }
     function getActiveDimensionWorkPlane() {
@@ -888,7 +930,19 @@
         const next = String(plane || getActiveDimensionWorkPlane()).toUpperCase();
         if (!['XY', 'XZ', 'YZ', 'ISO'].includes(next)) return false;
         try {
-            CAD.createContext().getObjects().forEach(object => {
+            const context = CAD.createContext();
+            const objects = context.getObjects();
+
+            // ISO-only dimensions are for quick visual verification. Remove
+            // them as soon as the user returns to an orthographic work plane.
+            if (next !== 'ISO') {
+                objects.filter(object => object && object.userData &&
+                    object.userData.type === 'dimension' &&
+                    object.userData.isIsoTemporaryDimension === true
+                ).forEach(object => context.removeEntity(object));
+            }
+
+            context.getObjects().forEach(object => {
                 if (!object || !object.userData || object.userData.type !== 'dimension') return;
                 const data = object.userData.dimensionData || {};
                 const dimensionPlane = String(
@@ -913,9 +967,22 @@
         entity.userData.layer = layerName;
         entity.userData.layerLocked = layer.locked === true;
         entity.userData.layerLineweight = layer.lineweight;
-        entity.userData.effectiveLineweight = entity.userData.propertyOverrides && entity.userData.propertyOverrides.lineweight != null ? entity.userData.propertyOverrides.lineweight : layer.lineweight;
+        const overrides = entity.userData.propertyOverrides || {};
+        const overrideLineweight = overrides.lineweight;
+
+        const hasExplicitLineweight =
+            overrideLineweight != null &&
+            String(overrideLineweight).toLowerCase() !== 'bylayer' &&
+            Number.isFinite(Number(overrideLineweight));
+
+        entity.userData.layerLineweight = Number(layer.lineweight) || 0;
+
+        entity.userData.effectiveLineweight = hasExplicitLineweight
+            ? Number(overrideLineweight)
+            : (Number(layer.lineweight) || 0);
         entity.userData.effectiveLinetype = entity.userData.propertyOverrides && entity.userData.propertyOverrides.linetype || layer.linetype || 'Continuous';
         entity.userData.layerLinetype = layer.linetype || 'Continuous';
+        entity.userData.layerLinetypeFactor = Math.max(0.01, Number(layer.linetypeFactor) || 1);
         const layerIsVisible = layer.visible !== false && layer.frozen !== true;
         if (entity.userData.type === 'dimension') {
             const dimensionData = entity.userData.dimensionData || {};
@@ -930,7 +997,6 @@
 
         // Ordinary CAD entities default to ByLayer. Imported entities can
         // explicitly opt out with colorMode:'Explicit' to preserve DXF colour.
-        const overrides = entity.userData.propertyOverrides || {};
         const colorMode = overrides.color ? 'Explicit' : (entity.userData.colorMode || (entity.userData.type === 'dimension' ? 'DimensionStyle' : 'ByLayer'));
         if ((colorMode === 'ByLayer' || colorMode === 'Explicit') && entity.userData.type !== 'dimension') {
             const materialApi = global.SafarEdge3D;
@@ -942,15 +1008,21 @@
             const hex = new THREE.Color(resolvedColor).getHex();
             const effectiveLineweight = overrides.lineweight != null ? Number(overrides.lineweight) : Number(layer.lineweight);
             const effectiveLinetype = overrides.linetype || layer.linetype || 'Continuous';
-            const linetypeFactor = Math.max(0.01, Number(overrides.linetypeFactor) || 1);
+            const linetypeFactor = Math.max(0.01, Number(overrides.linetypeFactor != null ? overrides.linetypeFactor : layer.linetypeFactor) || 1);
             entity.userData.originalColor = hex;
             const applyMaterial = (node) => {
+                // Grid bubble graphics are annotation symbols, not layer linework.
+                // Do not convert their circular outline to the Grid layer's dashed pattern.
+                if (node !== entity && node.userData && node.userData.isGridAnnotationGraphic) return;
                 if (!node.material) return;
                 const lineType = effectiveLinetype;
-                const dash = lineType === 'Dashed' ? [8, 4] :
-                    lineType === 'Hidden' ? [4, 3] :
-                    lineType === 'Center' ? [12, 3, 3, 3] :
-                    lineType === 'Dotted' ? [1, 3] : null;
+                const dashPatterns = {
+                    Dashed: [8, 4], Dashed2: [16, 8], Hidden: [4, 3],
+                    Center: [12, 3, 3, 3], Center2: [24, 6, 6, 6],
+                    Dotted: [1, 3], 'Dash-Dot': [8, 3, 1, 3],
+                    Phantom: [16, 3, 3, 3, 3, 3]
+                };
+                const dash = dashPatterns[lineType] ? dashPatterns[lineType].slice() : null;
                 if (dash) dash.forEach((v, i) => dash[i] = v * linetypeFactor);
                 const oldMaterials = Array.isArray(node.material) ? node.material : [node.material];
                 const updated = oldMaterials.map(material => {
@@ -979,6 +1051,16 @@
                         return replacement;
                     }
                     if (material.color) material.color.setHex(hex);
+
+                    if (isLine) {
+                        material.linewidth = effectiveLineweight || 1;
+                    }
+
+                    if (wantsDash) {
+                        material.dashSize = dash[0];
+                        material.gapSize = dash[1];
+                    }
+
                     material.userData = material.userData || {};
                     material.userData.cadLineweight = effectiveLineweight;
                     material.userData.cadLinetype = lineType;
@@ -1018,12 +1100,13 @@
         const toolbar=document.createElement('div');toolbar.style.cssText='display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px';ui.body.append(toolbar);
         const tableWrap=document.createElement('div');tableWrap.className='safar-table-wrap';ui.body.append(tableWrap);
         const table=document.createElement('table');tableWrap.append(table);
-        const head=document.createElement('thead');head.innerHTML='<tr><th>Current</th><th>Layer</th><th>On</th><th>Freeze</th><th>Lock</th><th>Material</th><th>Linetype</th><th>Lineweight</th><th>Plot</th></tr>';table.append(head);
+        const head=document.createElement('thead');head.innerHTML='<tr><th>Current</th><th>Layer</th><th>Measure</th><th>On</th><th>Freeze</th><th>Lock</th><th>Material</th><th>Linetype</th><th>Linetype Scale</th><th>Lineweight</th><th>Plot</th></tr>';table.append(head);
         const body=document.createElement('tbody');table.append(body);
         let selected=settings.currentLayer||'0';
         function redraw(){body.innerHTML='';Object.keys(settings.layers).forEach(name=>{const l=settings.layers[name];const tr=document.createElement('tr');const td=(node)=>{const c=document.createElement('td');c.append(node);tr.append(c);return c;};
             const radio=document.createElement('input');radio.type='radio';radio.name='safar-current-layer';radio.checked=selected===name;radio.onchange=()=>{selected=name;};td(radio);
             const nm=document.createElement('strong');nm.textContent=name;td(nm);
+            const measure=document.createElement('input');measure.type='checkbox';measure.checked=l.measure!==false;measure.title='Include objects on this layer in measurement takeoff';measure.onchange=()=>{l.measure=measure.checked;save();markProjectDirty();applyLayerStates();};td(measure);
             [['visible','On'],['frozen','Freeze'],['locked','Lock'],['plot','Plot']].forEach(([key])=>{const cb=document.createElement('input');cb.type='checkbox';cb.checked=l[key]!==false;cb.onchange=()=>{l[key]=cb.checked;save();markProjectDirty();applyLayerStates();};td(cb);});
             const material=document.createElement('select');material.className='safar-layer-control';
             const materialApi=global.SafarEdge3D;
@@ -1032,15 +1115,17 @@
             presets.forEach(p=>{const option=document.createElement('option');option.value=p.name;option.textContent=p.name;material.append(option);});
             material.value=l.materialPreset||'';
             material.onchange=()=>{l.materialPreset=material.value||'';const chosen=presets.find(p=>p.name===l.materialPreset);if(chosen)l.color=chosen.color;save();markProjectDirty();applyLayerStates();refreshAll();};td(material);
-            const lt=document.createElement('select');lt.className='safar-layer-control';['Continuous','Dashed','Hidden','Center','Dotted'].forEach(v=>{const o=document.createElement('option');o.value=v;o.textContent=v;lt.append(o);});lt.value=l.linetype||'Continuous';lt.onchange=()=>{l.linetype=lt.value;save();markProjectDirty();applyLayerStates();refreshAll();};td(lt);
+            const lt=document.createElement('select');lt.className='safar-layer-control';['Continuous','Dashed','Dashed2','Hidden','Center','Center2','Dotted','Dash-Dot','Phantom'].forEach(v=>{const o=document.createElement('option');o.value=v;o.textContent=v;lt.append(o);});lt.value=l.linetype||'Continuous';lt.onchange=()=>{l.linetype=lt.value;save();markProjectDirty();applyLayerStates();refreshAll();};td(lt);
+            const factor=document.createElement('input');factor.type='number';factor.min='0.01';factor.max='100';factor.step='0.1';factor.value=String(Math.max(0.01,Number(l.linetypeFactor)||1));factor.title='Linetype scale factor (1 = standard pattern)';factor.className='safar-layer-control';factor.style.width='82px';factor.onchange=()=>{const value=Number(factor.value);if(!Number.isFinite(value)||value<=0){factor.value=String(l.linetypeFactor||1);return;}l.linetypeFactor=Math.max(0.01,Math.min(100,value));factor.value=String(l.linetypeFactor);save();markProjectDirty();applyLayerStates();refreshAll();};td(factor);
             const lw=document.createElement('select');lw.className='safar-layer-control';['Default','0.00','0.05','0.09','0.13','0.15','0.18','0.20','0.25','0.30','0.35','0.40','0.50','0.53','0.60','0.70','0.80','1.00','1.06','1.20','1.40','1.58','2.00','2.11'].forEach(v=>{const o=document.createElement('option');o.value=v;o.textContent=v==='Default'?v:v+' mm';lw.append(o);});lw.value=String(l.lineweight||'Default');lw.onchange=()=>{l.lineweight=lw.value==='Default'?0:Number(lw.value);save();markProjectDirty();applyLayerStates();refreshAll();};td(lw);
             body.append(tr);
         });}
         const toolBtn=(text,fn,primary=false)=>{const b=document.createElement('button');b.type='button';b.className='safar-btn'+(primary?' primary':'');b.textContent=text;b.onclick=fn;toolbar.append(b);};
-        toolBtn('New layer',()=>{const n=global.prompt('New layer name:','LAYER-'+(Object.keys(settings.layers).length));if(!n||settings.layers[n])return;settings.layers[n]={name:n,color:'#ffffff',materialPreset:'',lineweight:0.25,linetype:'Continuous',visible:true,frozen:false,locked:false,plot:true};selected=n;redraw();save();markProjectDirty();});
+        toolBtn('Grid Labels',()=>{if(global.SafarEdgeGridSystem)global.SafarEdgeGridSystem.openGridManager();else global.alert('Grid system is not ready.');});
+        toolBtn('New layer',()=>{const n=global.prompt('New layer name:','LAYER-'+(Object.keys(settings.layers).length));if(!n||settings.layers[n])return;settings.layers[n]={name:n,color:'#ffffff',materialPreset:'',lineweight:0.25,linetype:'Continuous',linetypeFactor:1,visible:true,frozen:false,locked:false,plot:true};selected=n;redraw();save();markProjectDirty();});
         toolBtn('Set current',()=>{settings.currentLayer=selected;save();markProjectDirty();applyLayerStates();if(global.notify)global.notify(`Current layer: ${selected}`);redraw();});
-        toolBtn('Rename',()=>{if(selected==='0')return;const oldName=selected;const n=global.prompt('Rename layer:',oldName);if(!n||settings.layers[n])return;settings.layers[n]=Object.assign({},settings.layers[oldName],{name:n});delete settings.layers[oldName];if(settings.currentLayer===oldName)settings.currentLayer=n;try{CAD.createContext().getObjects().forEach(o=>{if(o.userData&&o.userData.layer===oldName)o.userData.layer=n;});}catch(_){}selected=n;save();markProjectDirty();redraw();applyLayerStates();});
-        toolBtn('Delete',()=>{if(selected==='0'){global.alert('Layer 0 cannot be deleted.');return;}if(!global.confirm(`Delete layer ${selected}?`))return;const oldName=selected;delete settings.layers[oldName];try{CAD.createContext().getObjects().forEach(o=>{if(o.userData&&o.userData.layer===oldName)o.userData.layer='0';});}catch(_){}if(settings.currentLayer===oldName)settings.currentLayer='0';selected=settings.currentLayer;save();markProjectDirty();redraw();applyLayerStates();},false);
+        toolBtn('Rename',()=>{if(selected==='0'||selected==='Grid'){global.alert('The standard Grid layer name is protected.');return;}const oldName=selected;const n=global.prompt('Rename layer:',oldName);if(!n||settings.layers[n])return;settings.layers[n]=Object.assign({},settings.layers[oldName],{name:n});delete settings.layers[oldName];if(settings.currentLayer===oldName)settings.currentLayer=n;try{CAD.createContext().getObjects().forEach(o=>{if(o.userData&&o.userData.layer===oldName)o.userData.layer=n;});}catch(_){}selected=n;save();markProjectDirty();redraw();applyLayerStates();});
+        toolBtn('Delete',()=>{if(selected==='0'||selected==='Grid'){global.alert('The standard Grid layer cannot be deleted.');return;}if(!global.confirm(`Delete layer ${selected}?`))return;const oldName=selected;delete settings.layers[oldName];try{CAD.createContext().getObjects().forEach(o=>{if(o.userData&&o.userData.layer===oldName)o.userData.layer='0';});}catch(_){}if(settings.currentLayer===oldName)settings.currentLayer='0';selected=settings.currentLayer;save();markProjectDirty();redraw();applyLayerStates();},false);
         const status=document.createElement('div');status.className='safar-status';status.style.marginTop='10px';status.textContent='Layer properties are stored with the dimension/layer settings profile.';ui.body.append(status);
         ui.button('Close',false,ui.close);ui.button('Apply & Close',true,()=>{settings.currentLayer=selected;save();markProjectDirty();applyLayerStates();ui.close();refreshAll();});
         redraw();
@@ -1118,6 +1203,7 @@
         settings,
 
         getSettings: () => clone(settings),
+        getLayerSettings: () => clone(settings.layers || {}),
 
         setSettings(projectSettings) {
             if (!projectSettings || typeof projectSettings !== 'object') {
@@ -1129,6 +1215,7 @@
                 styles: Object.assign(clone(defaults.styles), clone(projectSettings.styles || {})),
                 layers: Object.assign(clone(defaults.layers), clone(projectSettings.layers || {})),
                 currentLayer: projectSettings.currentLayer || '0',
+                grid: Object.assign(clone(defaults.grid), clone(projectSettings.grid || {})),
                 units: Object.assign(clone(defaults.units), clone(projectSettings.units || {}))
             };
 
@@ -1162,7 +1249,7 @@
         formatLinear, formatAngle, createLinear, createAngular, createRadial, createOrdinate, createCenterMark,
         add, openStyleManager, openLayerManager, openUnitsManager, refreshEntity, refreshAll, setTextOverride,
         setCurrentStyle(name){if(settings.styles[name]){settings.currentStyle=name;save();markProjectDirty();return true;}return false;},
-        setLayer(name,props){settings.layers[name]=Object.assign({name,color:'#ffffff',lineweight:0.25,linetype:'Continuous',visible:true,frozen:false,locked:false,plot:true},props||{});save();markProjectDirty();applyLayerStates();},
+        setLayer(name,props){settings.layers[name]=Object.assign({name,color:'#ffffff',lineweight:0.25,linetype:'Continuous',linetypeFactor:1,visible:true,frozen:false,locked:false,plot:true},props||{});save();markProjectDirty();applyLayerStates();},
         setCurrentLayer(name){if(!settings.layers[name])return false;settings.currentLayer=name;save();markProjectDirty();return true;},
         getLastLinear(){return lastLinear;},
         setLastLinear(value){lastLinear=value?clone(value):null;}

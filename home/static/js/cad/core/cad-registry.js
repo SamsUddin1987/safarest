@@ -141,6 +141,7 @@
             'afterUndo',
             'onEnter',
             'onDoubleEnter',
+            'onBoxSelect',
             'onFinish'
         ].forEach(method => {
 

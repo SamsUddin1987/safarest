@@ -129,7 +129,7 @@
 
         const material =
             new THREE.LineBasicMaterial({
-                color: getContrastDrawingColor(context),
+                color: 0xffffff,
                 linewidth: 1.5,
                 transparent: false,
                 opacity: 1,
@@ -141,17 +141,25 @@
         const line = new THREE.Line(geometry, material);
         line.renderOrder = 10000;
 
+        const workPlane = global.SafarEdge3D
+            ? global.SafarEdge3D.getWorkPlane()
+            : 'XY';
+        const currentLayer = global.CAD && global.CAD.Dimension &&
+            typeof global.CAD.Dimension.getCurrentLayer === 'function'
+            ? global.CAD.Dimension.getCurrentLayer() : '0';
         line.userData = {
-            type: 'line',
-            workPlane: global.SafarEdge3D
-                ? global.SafarEdge3D.getWorkPlane()
-                : 'XY',
-            originalColor: 0xffffff
+            type: 'line', layer: currentLayer, workPlane, originalColor: 0xffffff
         };
 
-        const contrastColor = getContrastDrawingColor(context);
+        line.userData.colorMode = 'ByLayer';
         context.addEntity(line);
-        preserveContrastOnCommittedEntity(line, contrastColor);
+
+        if (global.CAD?.Dimension?.applyLayerState) {
+            global.CAD.Dimension.applyLayerState(line);
+        }
+        if (global.SafarEdgeGridSystem && typeof global.SafarEdgeGridSystem.registerLine === 'function') {
+            global.SafarEdgeGridSystem.registerLine(line, p1, p2, workPlane);
+        }
 
         return line;
 

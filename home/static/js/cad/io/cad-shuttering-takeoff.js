@@ -338,6 +338,7 @@
             };
 
             let invalidTriangles = 0;
+            const bottomFacePoints = [];
 
             for (let i = 0; i < triangleCount; i++) {
                 const ia = index ? index.getX(i * 3) : i * 3;
@@ -378,6 +379,7 @@
                     if (bottomRequired.has(memberType)) {
                         area.bottomM2 += triangleAreaM2;
                         faces.bottom++;
+                        bottomFacePoints.push(a.clone(), b.clone(), c.clone());
                     } else {
                         area.otherM2 += triangleAreaM2;
                         faces.other++;
@@ -398,6 +400,35 @@
             const candidateM2 =
                 area.sideM2 + area.bottomM2;
 
+            // Principal-axis dimensions of the actual downward-facing bottom
+            // mesh in world XY. This supports beams rotated in plan.
+            let bottomLengthM = 0;
+            let bottomWidthM = 0;
+            if (bottomFacePoints.length >= 3) {
+                const meanX = bottomFacePoints.reduce((sum, p) => sum + p.x, 0) / bottomFacePoints.length;
+                const meanY = bottomFacePoints.reduce((sum, p) => sum + p.y, 0) / bottomFacePoints.length;
+                let xx = 0, xy = 0, yy = 0;
+                bottomFacePoints.forEach(p => {
+                    const dx = p.x - meanX, dy = p.y - meanY;
+                    xx += dx * dx; xy += dx * dy; yy += dy * dy;
+                });
+                const angle = 0.5 * Math.atan2(2 * xy, xx - yy);
+                const ux = Math.cos(angle), uy = Math.sin(angle);
+                const vx = -uy, vy = ux;
+                let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
+                bottomFacePoints.forEach(p => {
+                    const dx = p.x - meanX, dy = p.y - meanY;
+                    const u = dx * ux + dy * uy, v = dx * vx + dy * vy;
+                    minU = Math.min(minU, u); maxU = Math.max(maxU, u);
+                    minV = Math.min(minV, v); maxV = Math.max(maxV, v);
+                });
+                bottomLengthM = (maxU - minU) / 1000;
+                bottomWidthM = (maxV - minV) / 1000;
+                if (bottomWidthM > bottomLengthM) {
+                    [bottomLengthM, bottomWidthM] = [bottomWidthM, bottomLengthM];
+                }
+            }
+
             results.push({
                 uuid: object.uuid,
                 name: object.name || '',
@@ -412,6 +443,8 @@
                 invalidTriangles,
                 sideM2: area.sideM2,
                 bottomM2: area.bottomM2,
+                bottomLengthM,
+                bottomWidthM,
                 excludedTopM2: area.excludedTopM2,
                 otherM2: area.otherM2,
                 candidateM2,

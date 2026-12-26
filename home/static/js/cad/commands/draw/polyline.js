@@ -149,7 +149,7 @@
 
         const material =
             new THREE.LineBasicMaterial({
-                color: 0x00ff00,
+                color: 0xffffff,
                 linewidth: 2,
                 transparent: false,
                 opacity: 1,
@@ -160,23 +160,42 @@
         const polyline = new THREE.Line(geometry, material);
         polyline.renderOrder = 10000;
 
+
+        const currentLayer =
+            global.CAD &&
+            global.CAD.Dimension &&
+            typeof global.CAD.Dimension.getCurrentLayer === 'function'
+                ? global.CAD.Dimension.getCurrentLayer()
+                : '0';
+
         polyline.userData = {
             type: 'polyline',
             entityKind: 'polyline',
+            layer: currentLayer,
             points: cleanPoints,
             closed: closed,
             isClosed: closed,
             workPlane: global.SafarEdge3D
                 ? global.SafarEdge3D.getWorkPlane()
                 : 'XY',
-            originalColor: 0x00ff00
+            originalColor: 0xffffff,
+            colorMode: 'ByLayer'
         };
 
-        const contrastColor = getContrastDrawingColor(context);
+        // Register the entity with its layer information already assigned.
         context.addEntity(polyline);
-        preserveContrastOnCommittedEntity(polyline, contrastColor);
+
+        // Apply the selected layer's actual properties.
+        if (
+            global.CAD &&
+            global.CAD.Dimension &&
+            typeof global.CAD.Dimension.applyLayerState === 'function'
+        ) {
+            global.CAD.Dimension.applyLayerState(polyline);
+        }
 
         return polyline;
+
     }
 
     function onClick(point, context) {

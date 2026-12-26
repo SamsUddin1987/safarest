@@ -17,50 +17,100 @@
     let pendingCutPaste = false;
 
     function cloneCadObject(source) {
-        const copy = source.clone(true);
+        const wideLines = global.SafarEdgeWideLines;
+        const visualState = global.CADVisualState;
+        const selectedObjects = global.CADSelection &&
+            typeof global.CADSelection.getObjects === 'function'
+                ? global.CADSelection.getObjects()
+                : [];
 
-        // Object3D.clone(true) copies the hierarchy but does not copy render
-        // callbacks. Dimension text uses onBeforeRender for zoom-aware sizing;
-        // without restoring it, the text can vanish/become incorrectly scaled
-        // in MOVE/COPY preview clones until the drawing is reloaded.
-        const cloneTree = (src, dst) => {
-            if (src.geometry) dst.geometry = src.geometry.clone();
+        const wasSelected = selectedObjects.includes(source);
 
-            if (src.material) {
-                const cloneMaterial = material => {
-                    if (!material) return material;
-                    const cloned = material.clone();
-                    // Each copied Sprite gets an independent texture.
-                    if (material.map && dst.isSprite) {
-                        cloned.map = material.map.clone();
-                        cloned.map.needsUpdate = true;
-                    }
-                    return cloned;
-                };
-                dst.material = Array.isArray(src.material)
-                    ? src.material.map(cloneMaterial)
-                    : cloneMaterial(src.material);
-            }
-
-            if (typeof src.onBeforeRender === 'function') {
-                dst.onBeforeRender = src.onBeforeRender;
-            }
-            if (typeof src.onAfterRender === 'function') {
-                dst.onAfterRender = src.onAfterRender;
-            }
-
-            dst.userData = JSON.parse(JSON.stringify(src.userData || {}));
-            const childCount = Math.min(src.children.length, dst.children.length);
-            for (let i = 0; i < childCount; i++) {
-                cloneTree(src.children[i], dst.children[i]);
-            }
-        };
-
-        cloneTree(source, copy);
-        if (copy.material && copy.material.color) {
-            copy.material.color.setHex(copy.userData.originalColor || 0xffffff);
+        // Temporarily restore the actual drawing colours before cloning.
+        // This also restores child materials and grouped entities.
+        if (visualState && typeof visualState.apply === 'function') {
+            visualState.apply(source, 'normal');
         }
-        return copy;
+
+        const serializationToken =
+            wideLines &&
+            typeof wideLines.beginSerialization === 'function'
+                ? wideLines.beginSerialization(source)
+                : null;
+
+        let copy;
+
+        try {
+            copy = source.clone(true);
+
+            const cloneTree = (src, dst) => {
+                if (src.geometry) {
+                    dst.geometry = src.geometry.clone();
+                }
+
+                if (src.material) {
+                    const cloneMaterial = material => {
+                        if (!material) return material;
+
+                        const cloned = material.clone();
+
+                        if (material.map && dst.isSprite) {
+                            cloned.map = material.map.clone();
+                            cloned.map.needsUpdate = true;
+                        }
+
+                        return cloned;
+                    };
+
+                    dst.material = Array.isArray(src.material)
+                        ? src.material.map(cloneMaterial)
+                        : cloneMaterial(src.material);
+                }
+
+                if (typeof src.onBeforeRender === 'function') {
+                    dst.onBeforeRender = src.onBeforeRender;
+                }
+
+                if (typeof src.onAfterRender === 'function') {
+                    dst.onAfterRender = src.onAfterRender;
+                }
+
+                dst.userData = JSON.parse(
+                    JSON.stringify(src.userData || {})
+                );
+
+                const childCount = Math.min(
+                    src.children.length,
+                    dst.children.length
+                );
+
+                for (let i = 0; i < childCount; i++) {
+                    cloneTree(src.children[i], dst.children[i]);
+                }
+            };
+
+            cloneTree(source, copy);
+
+            // Do not force originalColor or white here.
+            // The cloned materials already contain their actual base colours.
+
+            return copy;
+
+        } finally {
+            if (
+                serializationToken &&
+                wideLines &&
+                typeof wideLines.endSerialization === 'function'
+            ) {
+                wideLines.endSerialization(serializationToken);
+            }
+
+            // Restore the original source's selection appearance.
+            if (wasSelected && visualState &&
+                typeof visualState.apply === 'function') {
+                visualState.apply(source, 'selected');
+            }
+        }
     }
 
     function visitObjectMaterials(object, callback) {
@@ -354,10 +404,37 @@
             clearPreview(context);
 
             const copies = sourceObjects.map(source => cloneCadObject(source));
-            // Translate the new collection in one pass, then register all
-            // entities with the scene, GPU renderer and OSNAP index as a batch.
+
+            // Translate the complete collection before registering it.
             context.translateObjects(copies, dx, dy, dz);
+
+            // Register copies in the scene, drawing database and OSNAP index.
             context.addEntities(copies, false);
+
+            // Force the PDF GPU renderer to refresh its complete entity index.
+            // This also handles copied PDF lines that are rendered through GPU batches.
+            const pdfRenderer = global.SafarEdgePdfGpuRenderer;
+
+            if (pdfRenderer && typeof pdfRenderer.markDirty === 'function') {
+                pdfRenderer.markDirty();
+            }
+
+            // Ensure copied object world matrices are current.
+            copies.forEach(object => {
+                object.updateMatrix();
+                object.updateMatrixWorld(true);
+            });
+
+            if (global.renderer && typeof global.renderer.render === 'function') {
+                global.renderer.render(global.scene, global.camera);
+            }
+
+            // Rebuild bubbles after copied entities enter the drawing.
+            if (global.SafarEdgeGridSystem) {
+                copies.forEach(object => {
+                    global.SafarEdgeGridSystem.refreshEntity(object);
+                });
+            }
 
             if (pendingCutPaste && pendingCutObjects.length) {
                 const originals = pendingCutObjects.filter(object =>

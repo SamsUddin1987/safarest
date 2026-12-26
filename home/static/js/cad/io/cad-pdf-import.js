@@ -111,7 +111,7 @@
             typeof cadObject.computeLineDistances === 'function') cadObject.computeLineDistances();
         return cadObject;
     }
-    const PDF_IMPORT_VERSION = '20261205-pdf03c-progressive-path-tracing-1';
+    const PDF_IMPORT_VERSION = '20261223-pdf04-deferred-stream-progress-1';
     const loadedPdfFontFamilies = new Set();
     let lastImportStats = { ready: true, version: PDF_IMPORT_VERSION, status: 'idle', displayMode: 'dark-background-adaptive', sourceColorPreserved: true };
     function pdfDisplayColorFromSource(sourceHex) {
@@ -358,7 +358,13 @@
         if (ok && before && ctx.recordModify) ctx.recordModify([sprite], before);
         return ok;
     }
-    function nextFrame() { return new Promise(resolve => requestAnimationFrame(resolve)); }
+    function nextFrame() {
+        return new Promise(resolve => {
+            // Do not make PDF import dependent on animation-frame rendering.
+            // requestAnimationFrame can be heavily throttled in background tabs.
+            setTimeout(resolve, 0);
+        });
+    }
     async function renderPdfEntities(data) {
         if (!global.CAD || !global.THREE) throw new Error('CAD engine is not ready.');
         if (!data || !Array.isArray(data.entities)) throw new Error('The PDF importer returned invalid data.');
@@ -516,7 +522,8 @@
         if (scaleInput === null) return;
         const scale = Number(scaleInput);
         if (!Number.isFinite(scale) || scale <= 0) { setStatus('Enter a positive numeric scale.', true); return; }
-        setStatus('Extracting vector geometry from ' + file.name + '...');
+        lastImportStats = { ready: true, version: PDF_IMPORT_VERSION, status: 'active', stage: 'uploading', receivedEntities: 0, importedAt: new Date().toISOString(), displayMode: 'dark-background-adaptive', sourceColorPreserved: true };
+        setStatus('Uploading PDF and preparing progressive extraction: ' + file.name + '…');
         const body = new FormData(); body.append('file', file); body.append('page', String(page)); body.append('scale', String(scale));
         const sourceKey = [file.name, file.size, file.lastModified || 0, page].join('|');
         let activeStreamSession = null;
@@ -558,12 +565,25 @@
                     buffer = buffer.slice(newline + 1);
                     if (!line) continue;
                     const record = JSON.parse(line);
-                    if (record.type === 'meta') {
+                    if (record.type === 'progress') {
+                        const stage = String(record.stage || 'processing');
+                        lastImportStats = Object.assign({}, lastImportStats, {
+                            status: 'active', stage, receivedEntities: received,
+                            serverProcessed: Number(record.processed || 0),
+                            serverTotal: Number(record.total || 0)
+                        });
+                        if (stage === 'streaming' && record.total) {
+                            setStatus('Receiving PDF batches… ' + Number(record.processed || 0).toLocaleString() + ' / ' + Number(record.total).toLocaleString());
+                        } else {
+                            setStatus(record.message || 'Preparing PDF import…');
+                        }
+                    } else if (record.type === 'meta') {
                         data = record.data;
                         streamSession = await beginStreamImport(data, sourceKey);
                         activeStreamSession = streamSession;
                     } else if (record.type === 'entities') {
                         received += record.data.length;
+                        lastImportStats = Object.assign({}, lastImportStats, { status: 'active', stage: 'importing', receivedEntities: received });
                         if (streamSession) await consumeStreamImportBatch(streamSession, record.data);
                         else fallbackEntities.push(...record.data);
                         if (!streamSession) setStatus('Receiving PDF geometry… ' + received.toLocaleString() + ' objects');

@@ -191,22 +191,50 @@
         const pts = rectanglePoints(p1, p2);
         const frame = axes();
         const delta = p2.clone().sub(p1);
-        const width = delta.dot(frame.u), height = delta.dot(frame.v);
+        const width = delta.dot(frame.u);
+        const height = delta.dot(frame.v);
+
         if (Math.abs(width) < 1e-9 || Math.abs(height) < 1e-9) {
             context.setPrompt('RECTANG — Width and height must be greater than zero.');
             return false;
         }
+
         const geometry = new THREE.BufferGeometry().setFromPoints(pts);
-        const material = new THREE.LineBasicMaterial({ color: getContrastDrawingColor(context), linewidth: 2 });
+
+        const material = new THREE.LineBasicMaterial({
+            color: 0xffffff,
+            linewidth: 2
+        });
+
         const entity = new THREE.Line(geometry, material);
         entity.renderOrder = 10000;
+
+        const currentLayer =
+            global.CAD.Dimension &&
+            typeof global.CAD.Dimension.getCurrentLayer === 'function'
+                ? global.CAD.Dimension.getCurrentLayer()
+                : '0';
+
         entity.userData = {
-            type: 'rect', points: pts, workPlane: frame.name || 'XY', originalColor: 0xff9900,
-            rectangleWidth: Math.abs(width), rectangleHeight: Math.abs(height)
+            type: 'rect',
+            layer: currentLayer,
+            colorMode: 'ByLayer',
+            points: pts,
+            workPlane: frame.name || 'XY',
+            rectangleWidth: Math.abs(width),
+            rectangleHeight: Math.abs(height)
         };
-        const contrastColor = getContrastDrawingColor(context);
+
         context.addEntity(entity);
-        preserveContrastOnCommittedEntity(entity, contrastColor);
+
+        // Resolve the actual colour and other properties from the selected layer.
+        if (
+            global.CAD.Dimension &&
+            typeof global.CAD.Dimension.applyLayerState === 'function'
+        ) {
+            global.CAD.Dimension.applyLayerState(entity);
+        }
+
         disposePreview(context);
         return true;
     }

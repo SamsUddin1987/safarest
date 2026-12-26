@@ -66,6 +66,14 @@
             }
 
             context.translateObjects(objects, dx, dy, dz);
+
+            // Rebuild structural grid bubbles after MOVE.
+            if (global.SafarEdgeGridSystem) {
+                objects.forEach(object => {
+                    global.SafarEdgeGridSystem.refreshEntity(object);
+                });
+            }
+
             context.recordMove(objects, dx, dy, dz);
 
             if (global.SAFARESTCadFeedback) {

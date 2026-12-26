@@ -59,47 +59,77 @@
         );
     }
 
-    function getTargetAtPointer(context, point, excluded = [], boundaryMode = false) {
-        // Prefer the closest geometry to the actual CAD world-space pick.
-        // Raycaster order is not guaranteed when objects overlap.
-        const candidates = context.getObjects().filter(object =>
-            object && !excluded.includes(object) &&
-            (boundaryMode ? isExtendBoundary(object) : isExtendableSource(object))
+    function getTargetAtPointer(
+        context,
+        point,
+        excluded = [],
+        boundaryMode = false
+    ) {
+        if (!context || !point) return null;
+
+        const isEligible = object => (
+            object &&
+            !excluded.includes(object) &&
+            !(object.userData && object.userData.layerLocked) &&
+            (boundaryMode
+                ? isExtendBoundary(object)
+                : isExtendableSource(object))
         );
-        let best = null;
-        let bestDistance = Infinity;
-        candidates.forEach(object => {
-            const points = Utils.pointFromGeometry(object);
-            for (let i = 1; i < points.length; i += 1) {
-                const distance = Utils.distanceToSegment(point, points[i - 1], points[i]);
-                if (distance < bestDistance) {
-                    bestDistance = distance;
-                    best = object;
-                }
+
+        // First: use the same geometric point-picking method as TRIM.
+        // This allows a hit anywhere within the CAD pick tolerance.
+        const geometricHit = Utils.findObjectAtPoint
+            ? Utils.findObjectAtPoint(context, point, excluded)
+            : null;
+
+        if (isEligible(geometricHit)) {
+            return geometricHit;
+        }
+
+        // Second: fall back to normal pointer raycasting.
+        if (typeof context.getObjectAtPointer === 'function') {
+            const pointerHit = context.getObjectAtPointer();
+
+            if (isEligible(pointerHit)) {
+                return pointerHit;
             }
-        });
-        const tolerance = context.getPickTolerance
-            ? context.getPickTolerance(24)
-            : 24;
-        return bestDistance <= tolerance ? best : null;
+        }
+
+        // Final fallback: inspect all pointer hits.
+        if (typeof context.getObjectsAtPointer === 'function') {
+            const hits = context.getObjectsAtPointer() || [];
+
+            return hits.find(isEligible) || null;
+        }
+
+        return null;
     }
 
     function highlightBoundary(object) {
-        if (object && global.CADVisualState &&
-            typeof global.CADVisualState.apply === 'function') {
+        if (
+            object &&
+            global.CADVisualState &&
+            typeof global.CADVisualState.apply === 'function'
+        ) {
             global.CADVisualState.apply(object, 'boundary');
         }
     }
 
     function restoreBoundary() {
         if (!boundaryTarget) return;
-        if (global.CADVisualState &&
-            typeof global.CADVisualState.clearBoundary === 'function') {
+
+        if (
+            global.CADVisualState &&
+            typeof global.CADVisualState.clearBoundary === 'function'
+        ) {
             global.CADVisualState.clearBoundary(boundaryTarget);
-        } else if (global.CADVisualState &&
-            typeof global.CADVisualState.apply === 'function') {
+        } else if (
+            global.CADVisualState &&
+            typeof global.CADVisualState.apply === 'function'
+        ) {
             global.CADVisualState.apply(boundaryTarget, 'normal');
         }
+
         boundaryTarget = null;
     }
 
@@ -116,30 +146,133 @@
             : 'EXTEND — Finished. No objects modified.');
     }
 
+    function extendSourcesInBox(rect, crossing, context) {
+        if (!boundaryTarget || !isLive(boundaryTarget, context)) {
+            context.setPrompt('EXTEND — Boundary unavailable. Select a new boundary.');
+            return;
+        }
+
+        const canvasRect = context.getRenderer().domElement.getBoundingClientRect();
+
+        const scene = context.getScene();
+
+        if (scene && typeof scene.updateMatrixWorld === 'function') {
+            scene.updateMatrixWorld(true);
+        }
+
+        const index = cadGetSelectionSpatialCandidates(rect, canvasRect);
+        const sources = [];
+
+        index.candidates.forEach(object => {
+            if (
+                !object ||
+                object === boundaryTarget ||
+                (object.userData && object.userData.layerLocked) ||
+                !isExtendableSource(object)
+            ) return;
+
+            if (cadEntityMatchesSelectionRect(object, rect, crossing, canvasRect)) {
+                sources.push(object);
+            }
+        });
+
+        if (!sources.length) {
+            context.setPrompt('EXTEND — No eligible source lines found in the selection box.');
+            return;
+        }
+
+        const before = context.captureObjects(sources);
+        let modified = 0;
+
+        sources.forEach(source => {
+            const points = Utils.pointFromGeometry(source);
+
+            if (!points || points.length < 2) return;
+
+            // Try extending the start endpoint first.
+            let changed = Utils.extendAt(
+                context,
+                source,
+                points[0],
+                [boundaryTarget],
+                undefined,
+                { preferFarthest: true }
+            );
+
+            // If the start endpoint cannot reach the boundary,
+            // try the opposite endpoint.
+            if (!changed) {
+                const last = points[points.length - 1];
+
+                changed = Utils.extendAt(
+                    context,
+                    source,
+                    last,
+                    [boundaryTarget],
+                    undefined,
+                    { preferFarthest: true }
+                );
+            }
+
+            if (changed) modified++;
+        });
+
+        if (modified) {
+            context.recordModify(sources, before);
+            changedCount += modified;
+        }
+
+        context.setPrompt(
+            `EXTEND — ${modified} line(s) extended. Drag another selection box or press ESC to exit.`
+        );
+    }
+
     CAD.registerTool('extend', {
         onStart(context) {
+            restoreBoundary();
+
             phase = PHASE.PICK_BOUNDARY;
             boundaryTarget = null;
             changedCount = 0;
+
             setPickbox(context, true);
+
             context.setPrompt(
                 'EXTEND — Select a boundary object, or press ENTER again for automatic first-boundary mode.'
             );
         },
 
+        onBoxSelect(rect, crossing, context) {
+            if (phase !== PHASE.PICK_SOURCE) {
+                context.setPrompt('EXTEND — Select the target boundary first.');
+                return;
+            }
+
+            extendSourcesInBox(rect, crossing, context);
+        },
+
         onClick(point, context) {
             if (phase === PHASE.PICK_BOUNDARY) {
-                const pickedBoundary = getTargetAtPointer(context, point, [], true);
+                const pickedBoundary = getTargetAtPointer(
+                    context,
+                    point,
+                    [],
+                    true
+                );
+
                 if (!pickedBoundary) {
-                    context.setPrompt('EXTEND — Select a LINE, POLYLINE, RECTANGLE or CIRCLE as the boundary.');
+                    context.setPrompt(
+                        'EXTEND — Select a LINE, POLYLINE, RECTANGLE or CIRCLE as the boundary.'
+                    );
                     return;
                 }
 
                 boundaryTarget = pickedBoundary;
-                highlightBoundary(boundaryTarget);
+                highlightBoundary(pickedBoundary);
                 phase = PHASE.PICK_SOURCE;
+
                 context.setPrompt(
-                    'EXTEND — Boundary selected and highlighted. Click the source curve nearer the endpoint you want to extend.'
+                    'EXTEND — Boundary selected and highlighted. Drag a selection box over source lines. Single clicks do not extend.'
                 );
                 return;
             }
@@ -148,54 +281,75 @@
                 if (!boundaryTarget || !isLive(boundaryTarget, context)) {
                     restoreBoundary();
                     phase = PHASE.PICK_BOUNDARY;
-                    context.setPrompt('EXTEND — Boundary is no longer available. Select a boundary object.');
+                    context.setPrompt(
+                        'EXTEND — Boundary unavailable. Select a new boundary.'
+                    );
                     return;
                 }
 
-                const source = getTargetAtPointer(context, point, [boundaryTarget], false);
+                // Single-click the source line near the endpoint to extend.
+                const source = getTargetAtPointer(
+                    context,
+                    point,
+                    [boundaryTarget]
+                );
+
                 if (!source) {
-                    context.setPrompt('EXTEND — Click the source curve nearer the endpoint to extend. The selected boundary remains highlighted.');
+                    context.setPrompt(
+                        'EXTEND — Click a source LINE or POLYLINE near the endpoint to extend.'
+                    );
                     return;
                 }
 
                 const before = context.captureObjects([source]);
+
                 const tolerance = context.getPickTolerance
                     ? context.getPickTolerance(20)
                     : undefined;
+
                 const changed = Utils.extendAt(
                     context,
                     source,
                     point,
                     [boundaryTarget],
                     tolerance,
-                    { preferFarthest: true }
+                    { preferFarthest: false }
                 );
 
-                if (!changed) {
-                    context.setPrompt('EXTEND — No valid intersection with the selected boundary in that direction. Click the source object again to retry. The boundary remains highlighted.');
-                    return;
+                if (changed) {
+                    context.recordModify([source], before);
+                    changedCount += 1;
+
+                    context.setPrompt(
+                        `EXTEND — Extended successfully. ${changedCount} object(s) modified. Click another source line or press ESC to finish.`
+                    );
+                } else {
+                    context.setPrompt(
+                        'EXTEND — No valid intersection in the clicked direction. Click nearer the endpoint or try the other end.'
+                    );
                 }
 
-                context.recordModify([source], before);
-                changedCount += 1;
-                // The selected target is temporary; restore its original
-                // appearance and finish this one-target EXTEND operation.
-                notifyFinished(context, changedCount);
                 return;
             }
 
             if (phase === PHASE.QUICK) {
                 const source = getTargetAtPointer(context, point);
+
                 if (!source) {
-                    context.setPrompt('EXTEND — Select an object/endpoint to extend, or press ENTER to finish.');
+                    context.setPrompt(
+                        'EXTEND — Select an object/endpoint to extend, or press ENTER to finish.'
+                    );
                     return;
                 }
 
                 const boundaries = context.getObjects().filter(object =>
                     object !== source && isExtendBoundary(object)
                 );
+
                 if (!boundaries.length) {
-                    context.setPrompt('EXTEND — No other eligible boundary objects are available.');
+                    context.setPrompt(
+                        'EXTEND — No other eligible boundary objects are available.'
+                    );
                     return;
                 }
 
@@ -203,6 +357,7 @@
                 const tolerance = context.getPickTolerance
                     ? context.getPickTolerance(20)
                     : undefined;
+
                 const changed = Utils.extendAt(
                     context,
                     source,
@@ -215,9 +370,13 @@
                 if (changed) {
                     context.recordModify([source], before);
                     changedCount += 1;
-                    context.setPrompt(`EXTEND — Extended to first boundary. ${changedCount} object(s) modified. Select another object or press ENTER to finish.`);
+                    context.setPrompt(
+                        `EXTEND — Extended to first boundary. ${changedCount} object(s) modified. Select another object or press ENTER to finish.`
+                    );
                 } else {
-                    context.setPrompt('EXTEND — No valid boundary ahead on the clicked side. Click the source object again to retry.');
+                    context.setPrompt(
+                        'EXTEND — No valid boundary ahead on the clicked side. Click the source object again to retry.'
+                    );
                 }
             }
         },
@@ -232,9 +391,9 @@
             }
 
             if (phase === PHASE.PICK_SOURCE) {
-                // Do not silently discard an accepted, highlighted boundary.
-                // ENTER cancels this one-target operation and restores it.
-                notifyFinished(context, changedCount);
+                context.setPrompt(
+                    'EXTEND — Boundary retained. Select another source object or press ESC to exit.'
+                );
                 return;
             }
 

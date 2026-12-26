@@ -281,56 +281,49 @@ def cad_import_pdf(request):
     uploaded = request.FILES["file"]
     if Path(uploaded.name).suffix.lower() != ".pdf":
         return JsonResponse({"error": "Only PDF files can be imported."}, status=400)
-    if uploaded.size > 50 * 1024 * 1024:
-        return JsonResponse({"error": "PDF is larger than the 50 MB import limit."}, status=413)
+    max_size = 200 * 1024 * 1024
+    if uploaded.size > max_size:
+        return JsonResponse({"error": "PDF exceeds the 200 MB SAFAR EDGE import limit."}, status=413)
     try:
         page_number = int(request.POST.get("page", "1"))
         scale = float(request.POST.get("scale", "1"))
         if not (0.000001 <= scale <= 1000000) or not (scale == scale):
             raise ValueError("Scale must be a positive finite number.")
-        # Django stores larger uploads in a temporary file. Let PyMuPDF open
-        # that path directly instead of duplicating the full PDF in RAM.
-        if hasattr(uploaded, "temporary_file_path"):
-            pdf_source = uploaded.temporary_file_path()
-        else:
-            pdf_source = uploaded.read()
-        payload = extract_pdf_page(pdf_source, page_number, scale)
-        if not payload["entities"]:
-            return JsonResponse({"error": "No vector paths or selectable text were found on this PDF page. It may be a scanned image; use it as a tracing reference."}, status=422)
-        # Stage 1A: transfer the extraction as newline-delimited JSON records.
-        # The extraction function still materializes its entity list; Stage 1B
-        # will remove that server-side materialization. This stage avoids one
-        # monolithic JSON response and lets the client receive bounded chunks.
-        max_pdf_entities = 5_000_000
-        entities = payload.pop("entities")
-        if len(entities) > max_pdf_entities:
-            return JsonResponse({
-                "error": (
-                    f"This PDF page contains {len(entities):,} entities; "
-                    f"the current SAFAR EDGE design limit is {max_pdf_entities:,}."
-                )
-            }, status=413)
-        if not entities:
-            return JsonResponse({"error": "No vector paths or selectable text were found on this PDF page."}, status=422)
-
-        # Keep individual transfer records bounded. The browser consumes
-        # each record progressively for fresh imports instead of retaining
-        # a second full-page entity array.
-        chunk_size = 500
-        def stream_records():
-            yield json.dumps({"type": "meta", "data": payload}, separators=(",", ":")) + "\n"
-            for offset in range(0, len(entities), chunk_size):
-                yield json.dumps({"type": "entities", "data": entities[offset:offset + chunk_size]}, separators=(",", ":")) + "\n"
-            yield json.dumps({"type": "complete", "count": len(entities)}, separators=(",", ":")) + "\n"
-
-        response = StreamingHttpResponse(stream_records(), content_type="application/x-ndjson; charset=utf-8")
-        response["Cache-Control"] = "no-store"
-        response["X-Accel-Buffering"] = "no"
-        response["X-PDF-Entity-Count"] = str(len(entities))
-        response["X-PDF-Stream-Chunk-Size"] = str(chunk_size)
-        response["X-PDF-Import-Mode"] = "ndjson-progressive-client"
-        return response
+        pdf_source = uploaded.temporary_file_path() if hasattr(uploaded, "temporary_file_path") else uploaded.read()
     except ValueError as exc:
         return JsonResponse({"error": str(exc)}, status=400)
-    except Exception as exc:
-        return JsonResponse({"error": "Unable to read PDF: " + str(exc)[:300]}, status=400)
+
+    # Return the streaming response before expensive extraction starts. The old
+    # implementation extracted/formatted the entire page before constructing
+    # StreamingHttpResponse, leaving the browser waiting for its first byte.
+    chunk_size = 500
+
+    def stream_records():
+        try:
+            yield json.dumps({"type": "progress", "stage": "opening", "message": "Opening PDF page…"}, separators=(",", ":")) + "\n"
+            yield json.dumps({"type": "progress", "stage": "formatting", "message": "Extracting and formatting PDF geometry…"}, separators=(",", ":")) + "\n"
+            payload = extract_pdf_page(pdf_source, page_number, scale)
+            entities = payload.pop("entities", [])
+            if not entities:
+                yield json.dumps({"type": "error", "error": "No vector paths or selectable text were found on this PDF page. It may be a scanned image; use it as a tracing reference."}, separators=(",", ":")) + "\n"
+                return
+            if len(entities) > 5_000_000:
+                yield json.dumps({"type": "error", "error": f"This PDF page contains {len(entities):,} entities; the current SAFAR EDGE design limit is 5,000,000."}, separators=(",", ":")) + "\n"
+                return
+            yield json.dumps({"type": "meta", "data": payload}, separators=(",", ":")) + "\n"
+            total = len(entities)
+            for offset in range(0, total, chunk_size):
+                batch = entities[offset:offset + chunk_size]
+                yield json.dumps({"type": "entities", "data": batch}, separators=(",", ":")) + "\n"
+                if offset == 0 or (offset // chunk_size) % 10 == 0:
+                    yield json.dumps({"type": "progress", "stage": "streaming", "processed": min(offset + len(batch), total), "total": total}, separators=(",", ":")) + "\n"
+            yield json.dumps({"type": "complete", "count": total}, separators=(",", ":")) + "\n"
+        except Exception as exc:
+            yield json.dumps({"type": "error", "error": "Unable to read or process PDF: " + str(exc)[:300]}, separators=(",", ":")) + "\n"
+
+    response = StreamingHttpResponse(stream_records(), content_type="application/x-ndjson; charset=utf-8")
+    response["Cache-Control"] = "no-store"
+    response["X-Accel-Buffering"] = "no"
+    response["X-PDF-Stream-Chunk-Size"] = str(chunk_size)
+    response["X-PDF-Import-Mode"] = "ndjson-deferred-extraction-progressive-client"
+    return response

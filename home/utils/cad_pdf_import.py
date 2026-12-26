@@ -353,21 +353,61 @@ def _group_progressive_chord_arcs(paths):
         lengths = sorted(e[2] for e in entries)
         median_len = lengths[len(lengths) // 2]
         link_gap = max(1.0, median_len * 5.0)
+        # Build a spatial index of path endpoints. The previous implementation
+        # compared every path with every remaining path (quadratic complexity).
+        # Nearby endpoint candidates are now found through a grid lookup.
+        endpoint_cells = {}
+
+        def cell_key(point):
+            return (
+                math.floor(point[0] / link_gap),
+                math.floor(point[1] / link_gap)
+            )
+
+        for entry_index, (_, item, _) in enumerate(entries):
+            pts = item["points"]
+            for endpoint in (pts[0], pts[-1]):
+                key = cell_key(endpoint)
+                endpoint_cells.setdefault(key, set()).add(entry_index)
+
         remaining = set(range(len(entries)))
+
         while remaining:
             seed = remaining.pop()
             component = {seed}
             stack = [seed]
+
             while stack:
                 cur = stack.pop()
                 pcur = entries[cur][1]["points"]
                 ends_cur = (pcur[0], pcur[-1])
+
+                # A point within link_gap can only be in its own cell
+                # or one of the eight neighbouring cells.
+                candidate_ids = set()
+
+                for endpoint in ends_cur:
+                    cx, cy = cell_key(endpoint)
+
+                    for dx in (-1, 0, 1):
+                        for dy in (-1, 0, 1):
+                            candidate_ids.update(
+                                endpoint_cells.get((cx + dx, cy + dy), ())
+                            )
+
                 neighbours = []
-                for j in list(remaining):
+
+                for j in candidate_ids.intersection(remaining):
                     pj = entries[j][1]["points"]
                     ends_j = (pj[0], pj[-1])
-                    if min(math.dist(a, b) for a in ends_cur for b in ends_j) <= link_gap:
+
+                    if min(
+                        math.dist(a, b)
+                        for a in ends_cur
+                        for b in ends_j
+                    ) <= link_gap:
                         neighbours.append(j)
+
                 for j in neighbours:
                     remaining.remove(j)
                     component.add(j)
@@ -381,10 +421,28 @@ def _group_progressive_chord_arcs(paths):
             if len(selected) < 4:
                 continue
             points = [p for _, item, _ in selected for p in item["points"]]
+            # Spatially deduplicate samples. The previous any(... unique)
+            # scan became quadratic for large connected components.
             unique = []
+            seen_cells = {}
+            point_tolerance = 1e-5
             for point in points:
-                if not any(math.dist(point, old) < 1e-5 for old in unique):
+                cx = math.floor(point[0] / point_tolerance)
+                cy = math.floor(point[1] / point_tolerance)
+                duplicate = False
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        for old in seen_cells.get((cx + dx, cy + dy), ()):
+                            if math.dist(point, old) < point_tolerance:
+                                duplicate = True
+                                break
+                        if duplicate:
+                            break
+                    if duplicate:
+                        break
+                if not duplicate:
                     unique.append(point)
+                    seen_cells.setdefault((cx, cy), []).append(point)
             if len(unique) < 8:
                 continue
 
@@ -437,20 +495,39 @@ def _group_progressive_chord_arcs(paths):
     # Merge separated local components only when their fitted circles match.
     # This is what joins the two runs of the supplied door-swing arc.
     merged = []
+    # Index representative circle centres. Search nearby cells only; this
+    # avoids comparing every fitted component with every previous group.
+    circle_cells = {}
+    circle_cell_size = 0.12
+    max_component_radius = max((c["radius"] for c in fitted_components), default=0.0)
     for component in fitted_components:
+        cx_cell = math.floor(component["center"][0] / circle_cell_size)
+        cy_cell = math.floor(component["center"][1] / circle_cell_size)
         target = None
-        for group in merged:
-            ref = group[0]
+        candidates = set()
+        # Radius-dependent tolerances can exceed one cell, so derive a safe
+        # search radius from the candidate's radius and inspect that square.
+        # Use the largest possible reference radius to keep the search
+        # conservative when a small candidate is compared with a large group.
+        candidate_radius_tol = max(0.08, 0.003 * (component["radius"] + max_component_radius) / 2.0)
+        search_cells = max(1, math.ceil(max(0.12, candidate_radius_tol * 2.0) / circle_cell_size) + 1)
+        for dx in range(-search_cells, search_cells + 1):
+            for dy in range(-search_cells, search_cells + 1):
+                candidates.update(circle_cells.get((cx_cell + dx, cy_cell + dy), ()))
+        for group_index in candidates:
+            ref = merged[group_index][0]
             radius_tol = max(0.08, 0.003 * (component["radius"] + ref["radius"]) / 2)
             center_tol = max(0.12, radius_tol * 2.0)
             if (math.dist(component["center"], ref["center"]) <= center_tol and
                     abs(component["radius"] - ref["radius"]) <= radius_tol):
-                target = group
+                target = group_index
                 break
         if target is None:
+            target = len(merged)
             merged.append([component])
+            circle_cells.setdefault((cx_cell, cy_cell), set()).add(target)
         else:
-            target.append(component)
+            merged[target].append(component)
 
     output, consumed = [], set()
     for group in merged:

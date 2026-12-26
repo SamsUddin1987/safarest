@@ -206,9 +206,13 @@ function undo() {
     } else if (a.type === 'modify') {
         CAD.createContext().restoreObjects(a.before);
 
-    } else if (a.type === 'replace') {
-        removeEntities(a.afterObjects || []);
-        addEntities(a.beforeObjects || [], false);
+    } else if (a.type === 'trimBatch') {
+        removeEntities(a.addedObjects || []);
+        addEntities(a.removedObjects || [], false);
+
+        if (a.beforeModified && a.beforeModified.length) {
+            CAD.createContext().restoreObjects(a.beforeModified);
+        }
 
     } else {
         addEntities(a.objs || [], false);
@@ -234,9 +238,13 @@ function redo() {
     } else if (a.type === 'modify') {
         CAD.createContext().restoreObjects(a.after);
 
-    } else if (a.type === 'replace') {
-        removeEntities(a.beforeObjects || []);
-        addEntities(a.afterObjects || [], false);
+    } else if (a.type === 'trimBatch') {
+        removeEntities(a.removedObjects || []);
+        addEntities(a.addedObjects || [], false);
+
+        if (a.afterModified && a.afterModified.length) {
+            CAD.createContext().restoreObjects(a.afterModified);
+        }
 
     } else {
         removeEntities(a.objs);

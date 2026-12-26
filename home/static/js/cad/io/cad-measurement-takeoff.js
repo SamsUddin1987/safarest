@@ -2,17 +2,25 @@
  * SAFAR EDGE — CAD CLOSED-SHAPE MEASUREMENT TAKEOFF
  *
  * Closed native POLYLINE, RECTANGLE/SQUARE, and CIRCLE entities are grouped by layer and overall
- * length/width. The measurement table occupies columns A:J:
+ * length/width. The consolidated measurement table occupies columns A:M:
  * Sl No, Description, Nos, Nos (Factor), Length, Width, Height, Quantity, Unit, Remarks.
  *
  * Length, width and height are converted from CAD millimetres to the selected output unit.
  * 2D quantity = Nos × Factor × Length × Width (area).
- * 3D quantity = Nos × Factor × Length × Width × Height (volume).
+ * 3D quantity uses the final closed-solid mesh volume when available; profile decomposition is a fallback.
  */
 (function (global) {
     'use strict';
 
     const HEADERS = [
+        'Sl No', 'Measurement Type', 'Member', 'Description', 'Grid Location', 'Nos', 'Nos (Factor)',
+        'Length', 'Width', 'Height', 'Quantity', 'Unit', 'Remarks'
+    ];
+    const PRE_GRID_HEADERS = [
+        'Sl No', 'Measurement Type', 'Member', 'Description', 'Nos', 'Nos (Factor)',
+        'Length', 'Width', 'Height', 'Quantity', 'Unit', 'Remarks'
+    ];
+    const PREVIOUS_HEADERS = [
         'Sl No', 'Description', 'Nos', 'Nos (Factor)', 'Length', 'Width',
         'Height', 'Quantity', 'Unit', 'Remarks'
     ];
@@ -82,6 +90,8 @@
     }
 
     function headerMatches(sheet) { return matchesHeaders(sheet, HEADERS); }
+    function preGridHeaderMatches(sheet) { return matchesHeaders(sheet, PRE_GRID_HEADERS); }
+    function previousHeaderMatches(sheet) { return matchesHeaders(sheet, PREVIOUS_HEADERS); }
     function legacyHeaderMatches(sheet) { return matchesHeaders(sheet, LEGACY_HEADERS); }
 
     function getWorkbookSheets() {
@@ -141,9 +151,15 @@
     function findMeasurementSheet() {
         const sheets = getWorkbookSheets();
         if (!sheets.length) return null;
+        const dedicated = sheets.find(item => item && String(item.name || '').trim() === 'Concrete & Shuttering');
+        if (dedicated) return dedicated;
 
         const matching = sheets.find(headerMatches);
         if (matching) return matching;
+        const preGrid = sheets.find(preGridHeaderMatches);
+        if (preGrid) return preGrid;
+        const previous = sheets.find(previousHeaderMatches);
+        if (previous) return previous;
         const legacy = sheets.find(legacyHeaderMatches);
         if (legacy) return legacy;
 
@@ -180,7 +196,7 @@
         let changed = false;
 
         if (!headerMatches(sheet)) {
-            if (legacyHeaderMatches(sheet)) {
+            if (preGridHeaderMatches(sheet) || previousHeaderMatches(sheet) || legacyHeaderMatches(sheet)) {
                 HEADERS.forEach((heading, col) => writeCell(order, 0, col, heading));
                 changed = true;
             } else if (!hasSheetContent(sheet)) {
@@ -485,19 +501,34 @@
         }
     }
 
-    function applyMeasurementNumberFormat(sheetRow, order) {
+    function setReportNumberFormat(sheetRow, col, formatCode, order) {
         if (!global.luckysheet || typeof global.luckysheet.setCellFormat !== 'function') return;
+        try {
+            global.luckysheet.setCellFormat(
+                sheetRow, col, 'ct', { fa: formatCode, t: 'n' }, { order: order }
+            );
+        } catch (error) {
+            console.warn('SAFAR EDGE could not apply report number format.', error);
+        }
+    }
+
+    function applyMeasurementNumberFormat(sheetRow, order) {
         const settings = getNumberFormatSettings();
         const formatCode = getNumberFormatCode(settings);
-        const cellFormat = { fa: formatCode, t: 'n' };
-        try {
-            // Numeric takeoff columns: Nos, Nos (Factor), Length, Width, Height, Quantity.
-            [2, 3, 4, 5, 6, 7].forEach(col => {
-                global.luckysheet.setCellFormat(sheetRow, col, 'ct', cellFormat, { order: order });
-            });
-        } catch (error) {
-            console.warn('SAFAR EDGE could not apply measurement number format.', error);
-        }
+        // Nos and Nos (Factor) are always General. Dimensional and quantity
+        // columns continue to follow the user's Measurement Settings.
+        [5, 6].forEach(col => setReportNumberFormat(sheetRow, col, 'General', order));
+        [7, 8, 9, 10].forEach(col => setReportNumberFormat(sheetRow, col, formatCode, order));
+    }
+
+    function applyTmtNumberFormat(sheetRow, order) {
+        const settings = getNumberFormatSettings();
+        const formatCode = getNumberFormatCode(settings);
+        // Dia, user-specified C/C, Nos and Nos (Factor) are forced to General for TMT bars.
+        [5, 6, 7, 8].forEach(col => setReportNumberFormat(sheetRow, col, 'General', order));
+        // Bar length, coefficient and steel quantity follow the decimal/number
+        // format selected in Measurement Settings.
+        [9, 10, 11].forEach(col => setReportNumberFormat(sheetRow, col, formatCode, order));
     }
 
     function conversionDescription(currentUnit, outputUnit) {
@@ -672,6 +703,23 @@
         return { x: Number(point && point.x) || 0, y: Number(point && point.y) || 0, z: Number(point && point.z) || 0 };
     }
 
+    function geometrySolidVolume(object) {
+        const geometry = object && object.geometry;
+        const attribute = geometry && geometry.getAttribute && geometry.getAttribute('position');
+        if (!attribute || attribute.count < 4) return 0;
+        const positions = [];
+        for (let i = 0; i < attribute.count; i++) {
+            positions.push(attribute.getX(i), attribute.getY(i), attribute.getZ(i));
+        }
+        const indexAttribute = geometry.index;
+        const indices = indexAttribute && indexAttribute.count
+            ? Array.from({ length: indexAttribute.count }, (_, i) => indexAttribute.getX(i))
+            : null;
+        const volume = triangleMeshVolume(positions, indices);
+        const scale = object.scale || { x: 1, y: 1, z: 1 };
+        return volume * Math.abs(Number(scale.x) || 1) * Math.abs(Number(scale.y) || 1) * Math.abs(Number(scale.z) || 1);
+    }
+
     function triangleMeshVolume(position, index) {
         if (!Array.isArray(position) || position.length < 9) return 0;
         const triCount = index && index.length ? Math.floor(index.length / 3) : Math.floor(position.length / 9);
@@ -764,6 +812,8 @@
             try {
                 if (!object || seenObjects.has(object)) return;
                 seenObjects.add(object);
+                const directLayer = String(object.userData && object.userData.layer || '');
+                if (directLayer && !getLayerMeasurementEnabled(directLayer)) return;
                 if (cutoutObjects.has(object)) return; // emitted with sequential negative deductions below
 
                 let owner = object.parent;
@@ -782,6 +832,29 @@
                 const data = object.userData || {};
                 const isCylinder = isSolid && String(data.profileType || '').toLowerCase() === 'circle';
                 const layer = String(data.layer || '0');
+                const objectKey = String(object.uuid || object.id || object.name || '');
+
+                // For closed solids, use the triangulated final mesh volume first.
+                // This captures Boolean openings/cutouts already present in the
+                // resulting solid and avoids using the overall bounding rectangle
+                // as a volume estimate. Profile decomposition remains a fallback.
+                if (isSolid && data.closed === true) {
+                    const meshVolumeMm3 = geometrySolidVolume(object);
+                    if (Number.isFinite(meshVolumeMm3) && meshVolumeMm3 > 1e-6) {
+                        length = mround(bounds.length * mmToOutput, measurementStep);
+                        width = mround(bounds.width * mmToOutput, measurementStep);
+                        height = mround(bounds.height * mmToOutput, measurementStep);
+                        const exactVolume = meshVolumeMm3 / Math.pow(mmPerOutputUnit, 3);
+                        nosFactor = factorForVolume(exactVolume, length, width, height);
+                        const key = ['solid-mesh', objectKey].join('|');
+                        groups.set(key, {
+                            kind: 'solid', objectKey, description: layer, nos: 1,
+                            nosFactor, length, width, height,
+                            exactQuantity: mround(exactVolume, quantityStep)
+                        });
+                        return;
+                    }
+                }
 
                 if (isSolid && !isCylinder && data.measurementProfile &&
                     Array.isArray(data.measurementProfile.boundary2D)) {
@@ -795,9 +868,9 @@
                             const portionDescription = portions.length > 1
                                 ? `${layer} — Portion ${portionIndex + 1}`
                                 : layer;
-                            const key = ['solid-portion', portionDescription, 1, portionLength, portionWidth, portionHeight].join('|');
+                            const key = ['solid-portion', objectKey, portionIndex].join('|');
                             if (!groups.has(key)) groups.set(key, {
-                                kind: 'solid', description: portionDescription, nos: 0,
+                                kind: 'solid', objectKey, description: portionDescription, nos: 0,
                                 nosFactor: 1, length: portionLength, width: portionWidth,
                                 height: portionHeight
                             });
@@ -838,9 +911,9 @@
                     }
                 }
 
-                const key = [kind, layer, nosFactor, length, width, height].join('|');
+                const key = [kind, objectKey || layer, layer, nosFactor, length, width, height].join('|');
                 if (!groups.has(key)) groups.set(key, {
-                    kind, description: layer, nos: 0, nosFactor, length, width, height
+                    kind, objectKey, description: layer, nos: 0, nosFactor, length, width, height
                 });
                 groups.get(key).nos += 1;
             } catch (error) {
@@ -854,7 +927,8 @@
                 slNo: 0, description: group.description, nos: group.nos,
                 nosFactor: Math.abs(Number(group.nosFactor) - 1) < 1e-10 ? '' : group.nosFactor,
                 length: group.length, width: group.width, height: isSolid ? group.height : '',
-                quantity: mround(group.nos * group.nosFactor * group.length * group.width * (isSolid ? group.height : 1), quantityStep),
+                quantity: group.exactQuantity != null ? group.exactQuantity : mround(group.nos * group.nosFactor * group.length * group.width * (isSolid ? group.height : 1), quantityStep),
+                objectKey: group.objectKey || '',
                 unit: isSolid ? (VOLUME_UNITS[targetUnit] || 'm³') : (AREA_UNITS[targetUnit] || 'm²'), remarks: ''
             };
         });
@@ -887,7 +961,7 @@
                         const description = sourcePortions.length > 1
                             ? `${layer} — Portion ${index + 1}` : layer;
                         restoredRows.push({
-                            slNo: 0, description, nos: 1, nosFactor: '',
+                            slNo: 0, objectKey: String(object.uuid || ''), description, nos: 1, nosFactor: '',
                             length, width, height: portionHeight,
                             quantity: mround(length * width * portionHeight, quantityStep),
                             unit: VOLUME_UNITS[targetUnit] || 'm³',
@@ -1003,6 +1077,7 @@
                     }
                     deductionRows.push({
                         slNo: 0,
+                        objectKey: String(object.uuid || ''),
                         description: layer + ' — Deduct opening',
                         nos: 1,
                         nosFactor: Math.abs(factor - 1) < 1e-10 ? '' : factor,
@@ -1075,33 +1150,39 @@
         const isLegacy = legacyHeaderMatches(sheet);
         const sparse = Array.isArray(sheet.celldata) ? sheet.celldata : [];
         const sparseMax = sparse.reduce((max, cell) => {
-            if (!cell || Number(cell.c) > 9) return max;
+            if (!cell || Number(cell.c) > 12) return max;
             return Math.max(max, Number(cell.r) || 0);
         }, 0);
         const dense = Array.isArray(sheet.data) ? sheet.data : [];
         let denseMax = 0;
         dense.forEach((row, rowIndex) => {
-            if (Array.isArray(row) && row.slice(0, 10).some(value => cellText(value) !== '')) {
+            if (Array.isArray(row) && row.slice(0, 13).some(value => cellText(value) !== '')) {
                 denseMax = Math.max(denseMax, rowIndex);
             }
         });
         const maxRow = Math.max(sparseMax, denseMax);
         const preserved = new Map();
         for (let row = 1; row <= maxRow; row++) {
-            const description = String(getCell(sheet, row, 1) || '').trim();
-            const length = Number(getCell(sheet, row, isLegacy ? 3 : 4));
-            const width = Number(getCell(sheet, row, isLegacy ? 4 : 5));
+            const oldSimple = isLegacy || previousHeaderMatches(sheet);
+            const hasGridColumn = headerMatches(sheet);
+            const descriptionCol = oldSimple ? 1 : 3;
+            const lengthCol = isLegacy ? 3 : (previousHeaderMatches(sheet) ? 4 : (hasGridColumn ? 7 : 6));
+            const widthCol = isLegacy ? 4 : (previousHeaderMatches(sheet) ? 5 : (hasGridColumn ? 8 : 7));
+            const unitCol = isLegacy ? 7 : (previousHeaderMatches(sheet) ? 8 : (hasGridColumn ? 11 : 10));
+            const description = String(getCell(sheet, row, descriptionCol) || '').trim();
+            const length = Number(getCell(sheet, row, lengthCol));
+            const width = Number(getCell(sheet, row, widthCol));
             if (!description || !Number.isFinite(length) || !Number.isFinite(width)) continue;
             const key = [description, length, width].join('|');
-            preserved.set(key, {
-                unit: getCell(sheet, row, isLegacy ? 7 : 8) || ''
-            });
+            preserved.set(key, { unit: getCell(sheet, row, unitCol) || '' });
         }
         return { maxRow, preserved, isLegacy };
     }
 
     function ensureMeasurementSheetForManualSync() {
         const sheets = getWorkbookSheets();
+        const dedicated = sheets.find(item => item && String(item.name || '').trim() === 'Concrete & Shuttering');
+        if (dedicated) return { ok: true, sheet: dedicated, created: false };
         if (!sheets.length) {
             return { ok: false, message: 'The spreadsheet is not ready yet. Open the Spreadsheet tab, wait for it to load, and try again.' };
         }
@@ -1113,9 +1194,18 @@
         sheet = sheets.find(legacyHeaderMatches);
         if (sheet) return { ok: true, sheet: sheet, created: false };
 
-        // If the workbook has a genuinely empty sheet, use it rather than touching user data.
-        sheet = sheets.find(item => !hasSheetContent(item));
-        if (sheet) return { ok: true, sheet: sheet, created: false };
+        // Prefer an existing CAD Measurements tab, then an empty tab. The
+        // selected tab is renamed consistently so the workbook has one clear
+        // destination for all generated measurement rows.
+        sheet = sheets.find(item => item && item.name === 'CAD Measurements');
+        if (!sheet) sheet = sheets.find(item => !hasSheetContent(item));
+        if (sheet) {
+            const order = sheetOrder(sheet, sheets);
+            if (sheet.name !== 'CAD Measurements' && typeof global.luckysheet.setSheetName === 'function') {
+                try { global.luckysheet.setSheetName('CAD Measurements', { order: order }); } catch (_) {}
+            }
+            return { ok: true, sheet: sheet, created: false };
+        }
 
         // Do not overwrite unrelated worksheet data. Create a dedicated takeoff sheet.
         if (typeof global.luckysheet.setSheetAdd !== 'function') {
@@ -1154,70 +1244,691 @@
         return { ok: true, sheet: sheet, created: true };
     }
 
-    function writeMeasurementRows(sheet, rows) {
-        if (!sheet) throw new Error('Measurement worksheet was not identified.');
-        const sheets = getWorkbookSheets();
-        const order = sheetOrder(sheet, sheets);
-        // This sheet was selected because it has the new/legacy measurement headings
-        // or was empty, so it is safe to initialise its A:J header row.
-        const existing = readExistingRows(sheet);
-        const headerChanged = ensureHeaders(sheet, order);
-
-        // Clear only A:J measurement rows, leaving every other column untouched.
-        // Clear A:J, including the old Remarks column from previous layouts.
-        for (let row = 1; row <= existing.maxRow; row++) {
-            for (let col = 0; col < 10; col++) {
-                writeCell(order, row, col, '');
+    function ensureStandbySheet() {
+        const luckysheet = global.luckysheet;
+        if (!luckysheet || typeof luckysheet.getAllSheets !== 'function') {
+            return { ok: false, message: 'Spreadsheet is not ready; Standby worksheet could not be checked.' };
+        }
+        let sheets = getWorkbookSheets();
+        let standby = sheets.find(item => item && item.name === 'Standby');
+        if (!standby) {
+            if (typeof luckysheet.setSheetAdd !== 'function') {
+                return { ok: false, message: 'Luckysheet cannot create the blank Standby worksheet.' };
+            }
+            try { luckysheet.setSheetAdd({ name: 'Standby' }); }
+            catch (error) { return { ok: false, message: 'Unable to create Standby worksheet: ' + error.message }; }
+            sheets = getWorkbookSheets();
+            standby = sheets.find(item => item && item.name === 'Standby') ||
+                sheets.find(item => !hasSheetContent(item));
+            if (standby && standby.name !== 'Standby' && typeof luckysheet.setSheetName === 'function') {
+                const order = sheetOrder(standby, sheets);
+                try { luckysheet.setSheetName('Standby', { order: order }); } catch (_) {}
             }
         }
+        if (!standby) return { ok: false, message: 'Standby worksheet could not be identified.' };
 
-        rows.forEach((item, index) => {
-            const values = [
-                index + 1,
-                item.description,
-                item.nos,
-                item.nosFactor,
-                item.length,
-                item.width,
-                item.height,
-                item.quantity,
-                item.unit,
-                ''
-            ];
-            const sheetRow = index + 1;
-            values.forEach((value, col) => writeCell(order, sheetRow, col, value));
+        // Standby is intentionally an empty working tab, never a backup.
+        const order = sheetOrder(standby, sheets);
+        const sparse = Array.isArray(standby.celldata) ? standby.celldata : [];
+        const dense = Array.isArray(standby.data) ? standby.data : [];
+        let maxRow = dense.length - 1;
+        let maxCol = dense.reduce((max, row) => Math.max(max, Array.isArray(row) ? row.length - 1 : -1), -1);
+        sparse.forEach(cell => {
+            maxRow = Math.max(maxRow, Number(cell.r) || 0);
+            maxCol = Math.max(maxCol, Number(cell.c) || 0);
+        });
+        if (hasSheetContent(standby) && typeof luckysheet.setCellValue === 'function') {
+            for (let row = 0; row <= maxRow; row++) {
+                for (let col = 0; col <= maxCol; col++) {
+                    luckysheet.setCellValue(row, col, '', { order: order });
+                }
+            }
+        }
+        return { ok: true, sheet: standby };
+    }
 
-            // Apply the selected spreadsheet display format. This changes display only;
-            // the underlying numeric values remain numeric and calculation-ready.
-            applyMeasurementNumberFormat(sheetRow, order);
+    function removeLegacyShutteringWorksheet() {
+        const luckysheet = global.luckysheet;
+        if (!luckysheet || typeof luckysheet.setSheetDelete !== 'function') return false;
+        const legacy = getWorkbookSheets().find(item => item && item.name === 'Shuttering Takeoff');
+        if (!legacy) return true;
+        const order = sheetOrder(legacy, getWorkbookSheets());
+        try {
+            luckysheet.setSheetDelete({ order: order });
+            return true;
+        } catch (error) {
+            console.warn('SAFAR EDGE: could not remove the old Shuttering Takeoff tab:', error);
+            return false;
+        }
+    }
+
+    // Remove only the known, obsolete default worksheet after the consolidated
+    // measurement sheet has been written successfully. The exact legacy
+    // header signature is required; a same-named unrelated worksheet is kept.
+    function removeLegacyMeasurementWorksheet(targetSheet) {
+        const luckysheet = global.luckysheet;
+        if (!luckysheet || typeof luckysheet.setSheetDelete !== 'function') {
+            return { ok: false, removed: false, message: 'Luckysheet sheet-delete API is unavailable.' };
+        }
+
+        const sheets = getWorkbookSheets();
+        const legacy = sheets.find(item =>
+            item && item !== targetSheet &&
+            item.name === 'CAD & Sheet Workspace' &&
+            legacyHeaderMatches(item)
+        );
+        if (!legacy) return { ok: true, removed: false };
+
+        // Never remove the only remaining worksheet or the active destination.
+        if (sheets.length <= 1 || legacy === targetSheet || !headerMatches(targetSheet)) {
+            return { ok: false, removed: false, message: 'Legacy worksheet safety check failed.' };
+        }
+
+        // getAllSheets() is already returned in visible tab order. Use its array
+        // position rather than the cached sheet.order field, which can be stale
+        // after tabs have been added, renamed, restored or reordered.
+        const order = sheets.indexOf(legacy);
+        if (order < 0) return { ok: false, removed: false, message: 'Legacy worksheet order could not be resolved.' };
+        try {
+            let callbackCompleted = false;
+            luckysheet.setSheetDelete({
+                order: order,
+                success: function () { callbackCompleted = true; }
+            });
+            const stillExists = getWorkbookSheets().some(item =>
+                item && item.name === 'CAD & Sheet Workspace' && legacyHeaderMatches(item)
+            );
+            if (stillExists) {
+                return {
+                    ok: false,
+                    removed: false,
+                    message: 'Luckysheet setSheetDelete did not remove the legacy worksheet at visible tab position ' + order +
+                        (callbackCompleted ? ' (delete callback completed).' : ' (delete callback did not complete).')
+                };
+            }
+            return { ok: true, removed: true };
+        } catch (error) {
+            console.warn('SAFAR EDGE: could not remove the legacy CAD measurement worksheet:', error);
+            return { ok: false, removed: false, message: error.message };
+        }
+    }
+
+    function cleanMeasurementDescription(description, layer, measurementType) {
+        let value = String(description || '').trim();
+        const layerText = String(layer || '').trim();
+        if (layerText) {
+            const escaped = layerText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            value = value.replace(new RegExp('^' + escaped + '\\s*[—–-]\\s*', 'i'), '');
+            if (value.toLowerCase() === layerText.toLowerCase()) value = '';
+        }
+        value = value
+            .replace(/\b(?:rcc|concrete|shuttering|formwork|deduct(?:ion)?)\b/ig, '')
+            .replace(/\s*[—–-]\s*/g, ' ')
+            .replace(/\s+/g, ' ')
+            .replace(/^\s+|\s+$/g, '')
+            .replace(/^[,;:–—-]+|[,;:–—-]+$/g, '')
+            .trim();
+        // Avoid repeating the Layer value when the source description merely
+        // restates the member name (e.g. Beam — beam side shuttering).
+        if (layerText) {
+            value = value.replace(new RegExp('\\b' + layerText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'ig'), '').replace(/\s+/g, ' ').trim();
+        }
+        if (/^side$/i.test(value)) value = 'Side faces';
+        if (/^reveal$/i.test(value)) value = 'Reveal';
+        if (value) value = value.charAt(0).toUpperCase() + value.slice(1);
+        if (!value) {
+            if (/deduction/i.test(String(measurementType || ''))) return 'Opening';
+            if (/shuttering/i.test(String(measurementType || ''))) return 'Side faces';
+            return 'Main section';
+        }
+        return value;
+    }
+
+
+    const TMT_COEFFICIENTS = { 8: 0.395, 10: 0.617, 12: 0.888, 16: 1.58, 20: 2.47, 25: 3.85 };
+
+    function getLayerMeasurementEnabled(layerName) {
+        try {
+            const layers = global.CAD && global.CAD.Dimension && typeof global.CAD.Dimension.getLayerSettings === 'function'
+                ? global.CAD.Dimension.getLayerSettings() : {};
+            return !layers || !layers[layerName] || layers[layerName].measure !== false;
+        } catch (_) { return true; }
+    }
+
+    function getTmtDiameter(object) {
+        const d = object && object.userData || {};
+        const candidates = [d.diameterMm, d.barDiameter, d.diameter, d.rebarDiameter, d.tmtDiameter];
+        for (const value of candidates) {
+            const n = Number(value);
+            if (TMT_COEFFICIENTS[n]) return n;
+        }
+        return 0;
+    }
+
+    function getTmtLengthMetres(object) {
+        const d = object && object.userData || {};
+        const explicit = Number(d.lengthMm || d.barLengthMm || d.length);
+        if (Number.isFinite(explicit) && explicit > 0) return explicit / 1000;
+        const points = Array.isArray(d.points) ? d.points : null;
+        if (points && points.length > 1) {
+            let total = 0;
+            for (let i = 1; i < points.length; i++) {
+                const a = points[i - 1], b = points[i];
+                const ax = Number(a.x ?? a[0]), ay = Number(a.y ?? a[1]), az = Number(a.z ?? a[2] ?? 0);
+                const bx = Number(b.x ?? b[0]), by = Number(b.y ?? b[1]), bz = Number(b.z ?? b[2] ?? 0);
+                if (![ax, ay, az, bx, by, bz].every(Number.isFinite)) return 0;
+                total += Math.hypot(bx-ax, by-ay, bz-az);
+            }
+            return total / 1000;
+        }
+        const attr = object && object.geometry && object.geometry.getAttribute && object.geometry.getAttribute('position');
+        const isCentreline = !!(object && (object.isLine || object.isLineSegments ||
+            ['line', 'polyline', 'tmtbar', 'rebar'].includes(String(d.type || '').toLowerCase())));
+        if (!isCentreline || !attr || attr.count < 2) return 0;
+        if (object.updateMatrixWorld) object.updateMatrixWorld(true);
+        let total = 0;
+        const p = i => { const v = new global.THREE.Vector3(attr.getX(i), attr.getY(i), attr.getZ(i)); return object.localToWorld ? object.localToWorld(v) : v; };
+        for (let i = 1; i < attr.count; i++) total += p(i-1).distanceTo(p(i));
+        return total / 1000;
+    }
+
+    function buildTmtRows(objects, allSceneObjects) {
+        const sceneObjects = Array.isArray(allSceneObjects) ? allSceneObjects : (Array.isArray(objects) ? objects : []);
+        const sceneById = new Map();
+        sceneObjects.forEach(item => {
+            if (!item) return;
+            if (item.uuid != null) sceneById.set(String(item.uuid), item);
+            if (item.id != null) sceneById.set(String(item.id), item);
+        });
+        function getUserSpecifiedCasingSpacing(barData) {
+            // Generated cage bars store their effective/cover-adjusted spacing in
+            // rebarSpacingMm and tmtDistribution.spacingMm. The user's input is
+            // retained separately in the host's rebarCageSpec.rows[].cc.
+            const explicit = Number(barData.rebarRequestedSpacingMm);
+            if (Number.isFinite(explicit) && explicit > 0) return explicit;
+            const host = barData.rebarHostId ? sceneById.get(String(barData.rebarHostId)) : null;
+            const specRows = host && host.userData && host.userData.rebarCageSpec &&
+                Array.isArray(host.userData.rebarCageSpec.rows)
+                ? host.userData.rebarCageSpec.rows : [];
+            const setId = String(barData.tmtSetId || '');
+            const rowMatch = setId.match(/-ROW-(\d+)$/i);
+            if (rowMatch) {
+                const sourceRow = specRows[Number(rowMatch[1]) - 1];
+                const cc = Number(sourceRow && sourceRow.cc);
+                if (Number.isFinite(cc) && cc > 0) return cc;
+            }
+            const groupName = String(barData.rebarGroup || barData.barGroup || '').trim().toLowerCase();
+            const dia = Number(barData.diameterMm || barData.dia || 0);
+            const sourceRow = specRows.find(row =>
+                String(row && row.group || '').trim().toLowerCase() === groupName &&
+                Number(row && row.dia) === dia
+            );
+            const cc = Number(sourceRow && sourceRow.cc);
+            return Number.isFinite(cc) && cc > 0 ? cc : '';
+        }
+        const rows = [];
+        const groups = new Map();
+        (Array.isArray(objects) ? objects : []).forEach(object => {
+            const d = object && object.userData || {};
+            const layer = String(d.layer || '');
+            if (!/^(TMT Bar|TMT Bars|Rebar)$/i.test(layer) || !getLayerMeasurementEnabled(layer)) return;
+
+            // A reinforcement cage contains several independent bar rules. Do not
+            // collapse the whole cage into one line just because old bars share a
+            // tmtSetId. Group cage bars by their actual reinforcement row data.
+            const isCageBar = !!(d.rebarCageSetId || d.generatedBy === 'SAFAR_EDGE_REBAR_CAGE');
+            let key;
+            if (isCageBar) {
+                const dia = getTmtDiameter(object);
+                const length = getTmtLengthMetres(object);
+                const dist = d.tmtDistribution || {};
+                const spacing = Number(d.rebarSpacingMm || dist.spacingMm) || 0;
+                const group = String(d.rebarGroup || d.barGroup || d.barMark || 'Reinforcement');
+                key = [
+                    'cage', String(d.rebarCageSetId || d.rebarHostId || 'host'),
+                    group.toLowerCase(), dia, length.toFixed(6), spacing.toFixed(3)
+                ].join('|');
+            } else {
+                key = d.tmtSetId
+                    ? 'set:' + d.tmtSetId
+                    : 'entity:' + (object.uuid || object.id || rows.length);
+            }
+            if (!groups.has(key)) groups.set(key, []);
+            groups.get(key).push(object);
         });
 
-        if (headerChanged || rows.length || existing.maxRow) {
-            const manager = global.SafarEdgeProjectFiles;
-            if (manager && typeof manager.markDirty === 'function') manager.markDirty();
-        }
-
-        // Activate the target sheet only when it is not already active.
-        // Luckysheet may emit a merge-border warning when the active sheet is
-        // re-activated unnecessarily, even when no merged cells are present.
-        if (typeof global.luckysheet.setSheetActive === 'function') {
-            const activeSheet = typeof global.luckysheet.getSheet === 'function'
-                ? global.luckysheet.getSheet()
-                : null;
-            const activeIndex = activeSheet && activeSheet.index != null
-                ? Number(activeSheet.index)
-                : NaN;
-            const targetIndex = Number(order);
-
-            if (!activeSheet || !Number.isFinite(activeIndex) || activeIndex !== targetIndex) {
-                global.luckysheet.setSheetActive(order);
+        groups.forEach(members => {
+            // Count only entities still present in the CAD registry. Deleting an
+            // individual bar therefore reduces the reported Nos immediately.
+            const object = members[0];
+            const d = object && object.userData || {};
+            // Re-evaluate cage membership in this grouping scope. The earlier
+            // isCageBar variable belongs to the separate object-collection callback.
+            const isCageBar = !!(d.rebarCageSetId || d.generatedBy === 'SAFAR_EDGE_REBAR_CAGE');
+            const dia = getTmtDiameter(object);
+            const length = getTmtLengthMetres(object);
+            const nos = members.length;
+            const coefficient = TMT_COEFFICIENTS[dia];
+            const issues = [];
+            if (!dia || !coefficient) issues.push('Set bar diameter in Object Properties');
+            if (!Number.isFinite(length) || length <= 0) issues.push('Enter bar length (mm) or provide a CAD centreline');
+            const distribution = members.find(member => member.userData && member.userData.tmtDistribution);
+            const spacing = isCageBar
+                ? getUserSpecifiedCasingSpacing(d)
+                : (Number(d.rebarRequestedSpacingMm || d.rebarSpacingMm ||
+                    (distribution && distribution.userData.tmtDistribution &&
+                     distribution.userData.tmtDistribution.spacingMm)) || '');
+            const groupName = String(d.rebarGroup || d.barGroup || '').trim();
+            const baseMark = String(d.barMark || d.mark || '').trim();
+            const hostObject = d.rebarHostId != null
+                ? sceneById.get(String(d.rebarHostId)) : null;
+            let gridLocation = String(d.gridLocation || d.grid ||
+                (hostObject && hostObject.userData &&
+                 (hostObject.userData.gridLocation || hostObject.userData.grid)) || '');
+            // The slab's grid location is geometric and may not be stored in
+            // userData. Resolve it from the host object using the same grid
+            // system used by the concrete/shuttering takeoff.
+            if (!gridLocation && hostObject && global.SafarEdgeGridSystem &&
+                typeof global.SafarEdgeGridSystem.getGridLocation === 'function') {
+                try {
+                    gridLocation = String(global.SafarEdgeGridSystem.getGridLocation(hostObject) || '');
+                } catch (_) {
+                    gridLocation = '';
+                }
             }
+            rows.push({
+                mark: [baseMark, groupName].filter(Boolean).join(' - '),
+                member: String(d.rebarMemberType || d.memberType || d.hostMemberType ||
+                    (d.rebarCageSetId ? 'RCC Slab' : 'RCC')),
+                description: groupName || 'Reinforcement',
+                gridLocation,
+                nos, spacing,
+                length: Number.isFinite(length) && length > 0 ? length : '',
+                dia: dia || '', coefficient: coefficient || '',
+                quantity: dia && coefficient && Number.isFinite(length) && length > 0 ? nos * length * coefficient : '',
+                remarks: issues.join('; ')
+            });
+        });
+        return rows;
+    }
+
+    function findSheetByName(name) {
+        return getWorkbookSheets().find(item => item && String(item.name || '').trim() === name) || null;
+    }
+
+    function renameSheet(sheet, name) {
+        if (!sheet || String(sheet.name || '').trim() === name) return sheet;
+        const sheets = getWorkbookSheets();
+        const order = sheetOrder(sheet, sheets);
+        if (typeof global.luckysheet.setSheetName !== 'function') {
+            throw new Error('Luckysheet cannot rename worksheet to "' + name + '".');
         }
+        global.luckysheet.setSheetName(name, { order: order });
+        return findSheetByName(name) || Object.assign({}, sheet, { name: name });
+    }
+
+    function getOrCreateReportSheet(name, preferredSheet) {
+        let sheet = findSheetByName(name);
+        if (sheet) return sheet;
+        if (preferredSheet) {
+            sheet = renameSheet(preferredSheet, name);
+            return findSheetByName(name) || sheet;
+        }
+        const sheets = getWorkbookSheets();
+        // Reuse an existing empty tab before asking Luckysheet to create one.
+        // This avoids the delayed-registration behaviour in some bundled builds.
+        const blank = sheets.find(item => item &&
+            !/^(standby|cad\s*&\s*sheet\s*workspace)$/i.test(String(item.name || '').trim()) &&
+            !hasSheetContent(item));
+        if (blank) {
+            const renamed = renameSheet(blank, name);
+            const confirmed = findSheetByName(name);
+            if (confirmed) return confirmed;
+            if (renamed && String(renamed.name || '') === name) return renamed;
+        }
+        if (typeof global.luckysheet.setSheetAdd !== 'function') {
+            throw new Error('Please add a worksheet named "' + name + '" and retry.');
+        }
+        const order = sheets.length;
+        const index = 'safar_' + name.toLowerCase().replace(/[^a-z0-9]+/g, '_') + '_' + Date.now();
+        global.luckysheet.setSheetAdd({
+            name: name,
+            order: order,
+            index: index,
+            status: 0,
+            data: [],
+            celldata: [],
+            config: {}
+        });
+        sheet = findSheetByName(name);
+        if (sheet) return sheet;
+        // Some Luckysheet builds update their sheet list on the next render cycle.
         if (typeof global.luckysheet.refresh === 'function') {
             try { global.luckysheet.refresh(); } catch (_) {}
         }
+        sheet = findSheetByName(name);
+        if (sheet) return sheet;
+        throw new Error('Luckysheet did not register the "' + name + '" worksheet. Existing worksheets were left unchanged.');
+    }
 
-        return { order: order, sheetName: sheet.name || 'CAD Measurements' };
+    function clearReportCells(sheet, order, columns, maxReportRow) {
+        const sparse = Array.isArray(sheet.celldata) ? sheet.celldata : [];
+        const dense = Array.isArray(sheet.data) ? sheet.data : [];
+        const cleared = new Set();
+        const clearValue = (row, col) => {
+            if (!Number.isInteger(row) || !Number.isInteger(col) ||
+                row < 0 || row > maxReportRow || col < 0 || col >= columns) return;
+            const key = row + ':' + col;
+            if (cleared.has(key)) return;
+            cleared.add(key);
+            writeCell(order, row, col, '');
+        };
+        if (sparse.length) {
+            sparse.forEach(cell => {
+                if (!cell) return;
+                const row = Number(cell.r), col = Number(cell.c);
+                if (Number.isInteger(row) && Number.isInteger(col) &&
+                    row <= maxReportRow && col < columns && cellText(cell.v) !== '') {
+                    clearValue(row, col);
+                }
+            });
+        } else {
+            dense.forEach((rowData, row) => {
+                if (row > maxReportRow || !Array.isArray(rowData)) return;
+                for (let col = 0; col < Math.min(columns, rowData.length); col++) {
+                    if (rowData[col] && cellText(rowData[col]) !== '') clearValue(row, col);
+                }
+            });
+        }
+    }
+
+    function writeSingleReportSheet(sheet, title, headings, dataRows, isConcrete) {
+        const sheets = getWorkbookSheets();
+        const order = sheetOrder(sheet, sheets);
+        const lastReportRow = Math.max(25, dataRows.length + 4);
+        clearReportCells(sheet, order, 13, lastReportRow);
+
+        // Merge the title horizontally so the full heading is visible.
+        // Only title and heading rows receive colour; all report body cells
+        // remain white with dark text.
+        if (global.luckysheet && typeof global.luckysheet.setRangeMerge === 'function') {
+            try {
+                global.luckysheet.setRangeMerge(
+                    'horizontal',
+                    { row: [0, 0], column: [0, 12] },
+                    Number(order)
+                );
+            } catch (error) {
+                console.warn('SAFAR EDGE report title merge skipped', error);
+            }
+        }
+
+        const format = (row, col, key, value) => {
+            if (!global.luckysheet || typeof global.luckysheet.setCellFormat !== 'function') return;
+            try { global.luckysheet.setCellFormat(row, col, key, value, { order: order }); }
+            catch (error) { console.warn('SAFAR EDGE report formatting skipped', error); }
+        };
+        writeCell(order, 0, 0, title);
+        for (let col = 0; col < 13; col++) {
+            format(0, col, 'bg', '#173B4D');
+            format(0, col, 'fc', '#FFFFFF');
+            format(0, col, 'bl', 1);
+            format(0, col, 'fs', 12);
+            format(0, col, 'ht', 1);
+        }
+
+        headings.forEach((heading, col) => {
+            writeCell(order, 1, col, heading);
+            format(1, col, 'bg', '#DCE8EE');
+            format(1, col, 'fc', '#183746');
+            format(1, col, 'bl', 1);
+            format(1, col, 'fs', 10);
+            format(1, col, 'ht', 1);
+        });
+
+        dataRows.forEach((values, index) => {
+            const row = index + 2;
+            values.forEach((value, col) => writeCell(order, row, col, value == null ? '' : value));
+        });
+        dataRows.forEach((values, index) => {
+            const row = index + 2;
+            if (isConcrete) applyMeasurementNumberFormat(row, order);
+            else applyTmtNumberFormat(row, order);
+        });
+
+        // Refresh the worksheet first, then apply number formats.
+        // This prevents the refresh from overriding the first formatting pass.
+        const schedule = global.setTimeout || setTimeout;
+
+        schedule(() => {
+            dataRows.forEach((values, index) => {
+                const row = index + 2;
+
+                // First apply the selected number formats.
+                if (isConcrete) {
+                    applyMeasurementNumberFormat(row, order);
+                } else {
+                    applyTmtNumberFormat(row, order);
+                }
+
+                // Regenerate Luckysheet's displayed text (m)
+                // using the newly applied number format.
+                values.forEach((value, col) => {
+                    if (typeof value === 'number' && Number.isFinite(value)) {
+                        writeCell(order, row, col, value);
+                    }
+                });
+            });
+
+            if (global.luckysheet &&
+                typeof global.luckysheet.refresh === 'function') {
+                try {
+                    global.luckysheet.refresh();
+                } catch (_) {}
+            }
+        }, 80);
+
+        return { order: order, sheetName: sheet.name || title };
+    }
+
+    function writeMeasurementRows(sheet, rows, allCadObjects, allSceneObjects) {
+        if (!sheet) throw new Error('Measurement worksheet was not identified.');
+        const tmtRows = buildTmtRows(allCadObjects || [], allSceneObjects || allCadObjects || []);
+        const concreteSheet = getOrCreateReportSheet('Concrete & Shuttering', sheet);
+        const tmtSheet = getOrCreateReportSheet('TMT Bars', null);
+
+        const concreteValues = rows.map((item, index) => [
+            index + 1, item.measurementType || 'Concrete', item.layer || '',
+            item.description || '', item.gridLocation || '', item.nos, item.nosFactor,
+            item.length, item.width, item.height, item.quantity, item.unit, item.remarks || ''
+        ]);
+
+        const shownTmtGridLocations = new Set();
+
+        const tmtValues = tmtRows.map((item, index) => {
+            const member = item.member || item.memberType || 'RCC Slab';
+            const grid = String(item.gridLocation || '').trim();
+
+            // Show Grid Location only once for the same member and grid.
+            const gridKey = `${member}|${grid}`;
+            const displayGrid = grid && !shownTmtGridLocations.has(gridKey)
+                ? grid
+                : '';
+
+            if (grid) shownTmtGridLocations.add(gridKey);
+
+            return [
+                index + 1, 'TMT Bar',
+                member,
+                item.description || item.mark || 'Reinforcement',
+                displayGrid, item.dia, item.spacing, item.nos, 1,
+                item.length, item.coefficient, item.quantity, item.remarks || ''
+            ];
+        });
+
+        const concreteResult = writeSingleReportSheet(
+            concreteSheet, 'CONCRETE / SHUTTERING MEASUREMENT', HEADERS, concreteValues, true
+        );
+        const tmtResult = writeSingleReportSheet(
+            tmtSheet, 'TMT BAR MEASUREMENT',
+            ['Sl No', 'Measurement Type', 'Member', 'Description', 'Grid Location',
+             'Dia (mm)', 'C/C (mm)', 'Nos', 'Nos (Factor)', 'Length (m)',
+             'Coefficient (kg/m)', 'Quantity (kg)', 'Remarks'],
+            tmtValues, false
+        );
+
+        const manager = global.SafarEdgeProjectFiles;
+        if (manager && typeof manager.markDirty === 'function') manager.markDirty();
+        if (typeof global.luckysheet.refresh === 'function') {
+            try { global.luckysheet.refresh(); } catch (_) {}
+        }
+        return {
+            order: concreteResult.order,
+            sheetName: concreteResult.sheetName,
+            concreteSheet: concreteResult.sheetName,
+            tmtSheet: tmtResult.sheetName
+        };
+    }
+
+    function layerFromDescription(description) {
+        const text = String(description || '').trim();
+        if (!text) return 'Unclassified';
+        return text.split(/\s+[—–-]\s+/)[0].trim() || 'Unclassified';
+    }
+
+    function buildCombinedMeasurementRows(concreteRows, sourceObjects, strictSourceScope) {
+        const concrete = (concreteRows || []).map(row => {
+            const deduction = Number(row.quantity) < 0 || /\bdeduction\b/i.test(String(row.description || ''));
+            const original = String(row.description || 'Concrete measurement');
+            const layer = row.layer || layerFromDescription(original);
+            const description = cleanMeasurementDescription(original, layer, 'Concrete');
+            return Object.assign({}, row, {
+                measurementType: 'Concrete', layer,
+                description: deduction ? 'Deduction — ' + (description || 'Opening') : description,
+                remarks: row.remarks || ''
+            });
+        });
+
+        let shuttering = [];
+        const shutterEngine = global.SafarEdgeShutteringTakeoff;
+        if (shutterEngine && typeof shutterEngine.calculate === 'function') {
+            const result = shutterEngine.calculate();
+            shuttering = (result && Array.isArray(result.rows) ? result.rows : []).map(row => {
+                const deduction = Number(row.quantity) < 0 || /\bdeduction\b/i.test(String(row.description || ''));
+                const original = String(row.description || 'Shuttering measurement');
+                const layer = row.layer || layerFromDescription(original);
+                const description = cleanMeasurementDescription(original, layer, 'Shuttering');
+                return Object.assign({}, row, {
+                    measurementType: 'Shuttering', layer,
+                    description: deduction ? 'Deduction — ' + (description || 'Opening') : description,
+                    remarks: row.remarks || ''
+                });
+            });
+        }
+
+        // In selected-object mode the shuttering engine may return rows for the
+        // entire drawing. Keep only rows whose source object belongs to the
+        // current selection. Unkeyed rows cannot safely be attributed.
+        const scopedObjectKeys = new Set(
+            (Array.isArray(sourceObjects) ? sourceObjects : [])
+                .filter(Boolean)
+                .map(object => String(object.uuid || object.id || object.name || ''))
+                .filter(Boolean)
+        );
+        if (strictSourceScope) {
+            shuttering = shuttering.filter(row => {
+                const key = String(row.objectKey || '');
+                return !!key && scopedObjectKeys.has(key);
+            });
+        }
+
+        // Index rows by object key once. The previous implementation filtered
+        // both complete row arrays for every CAD object and repeatedly called
+        // indexOf(), producing O(objects × rows) work on large drawings.
+        const concreteByKey = new Map();
+        const shutteringByKey = new Map();
+        const indexRows = (rows, map) => rows.forEach(row => {
+            const key = String(row.objectKey || '');
+            if (!key) return;
+            if (!map.has(key)) map.set(key, []);
+            map.get(key).push(row);
+        });
+        indexRows(concrete, concreteByKey);
+        indexRows(shuttering, shutteringByKey);
+
+        const ordered = [];
+        const usedConcrete = new Set();
+        const usedShuttering = new Set();
+        const members = Array.isArray(sourceObjects) ? sourceObjects : [];
+        const objectByKey = new Map();
+        members.forEach(object => {
+            const key = String(object && (object.uuid || object.id || object.name) || '');
+            if (!key) return;
+            if (!objectByKey.has(key)) objectByKey.set(key, object);
+            const memberConcrete = concreteByKey.get(key) || [];
+            const memberShuttering = shutteringByKey.get(key) || [];
+            memberConcrete.forEach(row => { ordered.push(row); usedConcrete.add(row); });
+            memberShuttering.forEach(row => { ordered.push(row); usedShuttering.add(row); });
+        });
+
+        // Preserve unmatched legacy rows only in All mode. In selected mode,
+        // appending them would reintroduce measurements outside the selection.
+        if (!strictSourceScope) {
+            concrete.forEach(row => { if (!usedConcrete.has(row)) ordered.push(row); });
+            shuttering.forEach(row => { if (!usedShuttering.has(row)) ordered.push(row); });
+        }
+
+        // Resolve grid locations in one batch so each drawing plane's grid
+        // axes are indexed only once, not once for every spreadsheet row.
+        const gridApi = global.SafarEdgeGridSystem;
+        const gridSources = [];
+        const seenGridSources = new Set();
+        ordered.forEach(row => {
+            const source = objectByKey.get(String(row.objectKey || ''));
+            if (source && !seenGridSources.has(source)) {
+                seenGridSources.add(source);
+                gridSources.push(source);
+            }
+        });
+        let gridLocations = new Map();
+        if (gridApi && typeof gridApi.getGridLocations === 'function') {
+            gridLocations = gridApi.getGridLocations(gridSources);
+        } else if (gridApi && typeof gridApi.getGridLocation === 'function') {
+            gridSources.forEach(source => gridLocations.set(source, gridApi.getGridLocation(source)));
+        }
+        return ordered.map((row, index) => {
+            const source = objectByKey.get(String(row.objectKey || ''));
+            const gridLocation = source ? (gridLocations.get(source) || '') : '';
+            return Object.assign({}, row, { slNo: index + 1, gridLocation });
+        });
+    }
+
+    function getTmtObjectsForSelection(allObjects, selectedObjects) {
+        const selectedIds = new Set();
+        const selectedTmt = new Set();
+        (selectedObjects || []).forEach(object => {
+            if (!object) return;
+            if (object.uuid != null) selectedIds.add(String(object.uuid));
+            if (object.id != null) selectedIds.add(String(object.id));
+            const d = object.userData || {};
+            if (/^(TMT Bar|TMT Bars|Rebar)$/i.test(String(d.layer || ''))) selectedTmt.add(object);
+        });
+        return (Array.isArray(allObjects) ? allObjects : []).filter(object => {
+            if (!object) return false;
+            if (selectedTmt.has(object)) return true;
+            const d = object.userData || {};
+            const hostId = d.rebarHostId != null ? String(d.rebarHostId) : '';
+            if (hostId && selectedIds.has(hostId)) return true;
+            // Also support older generated cages that stored the host UUID in
+            // the parent reference rather than rebarHostId.
+            let parent = object.parent;
+            while (parent) {
+                if ((parent.uuid != null && selectedIds.has(String(parent.uuid))) ||
+                    (parent.id != null && selectedIds.has(String(parent.id)))) return true;
+                parent = parent.parent;
+            }
+            return false;
+        });
     }
 
     function syncFromMenu(options) {
@@ -1233,10 +1944,36 @@
         if (isSyncing) return { ok: false, message: 'A measurement update is already running. Please wait.' };
 
         let objects;
+        let allObjects;
         let rows;
+        let selectionMode;
         try {
             const context = global.CAD.createContext();
-            objects = context && typeof context.getObjects === 'function' ? context.getObjects() : [];
+            allObjects = context && typeof context.getObjects === 'function' ? context.getObjects() : [];
+            const selectedObjects = context && typeof context.getSelectedObjects === 'function'
+                ? context.getSelectedObjects().filter(Boolean) : [];
+            // If the user has already preselected entities, measure them directly
+            // without displaying a scope prompt.
+            // Scope is never remembered. A current preselection wins automatically;
+            // otherwise the caller must explicitly choose All in the on-canvas popup.
+            selectionMode = options.selectionMode;
+            if (!selectionMode) selectionMode = selectedObjects.length ? 'objects' : null;
+            if (isAutomatic) selectionMode = 'all';
+            if (!selectionMode) {
+                return {
+                    ok: false,
+                    needsScopeChoice: true,
+                    message: 'Select drawing objects or choose All.'
+                };
+            }
+            if (selectionMode === 'objects' && selectedObjects.length === 0) {
+                return {
+                    ok: false,
+                    needsScopeChoice: true,
+                    message: 'Select drawing objects, then click MEASURE.'
+                };
+            }
+            objects = selectionMode === 'objects' ? selectedObjects : allObjects;
             const state = context && typeof context.getState === 'function' ? context.getState() : {};
             const currentUnit = getCurrentDrawingUnit(context);
             const outputUnit = getOutputUnit(currentUnit);
@@ -1247,6 +1984,7 @@
                 currentUnit,
                 outputUnit
             );
+            rows = buildCombinedMeasurementRows(rows, objects, selectionMode === 'objects');
         } catch (error) {
             return { ok: false, message: 'Unable to read CAD objects: ' + error.message };
         }
@@ -1259,6 +1997,8 @@
 
         const ensured = ensureMeasurementSheetForManualSync();
         if (!ensured.ok) return ensured;
+        const standbyResult = ensureStandbySheet();
+        if (!standbyResult.ok) return standbyResult;
 
         // Do not enter ensureHeaders()/writeMeasurementRows() until Luckysheet's
         // internal active and target worksheet grids are fully available.
@@ -1275,7 +2015,14 @@
         }, 0);
         isSyncing = true;
         try {
-            const target = writeMeasurementRows(ensured.sheet, rows);
+            // TMT rows must follow the same measurement scope as the current
+            // concrete takeoff. For a selected host, include only bars directly
+            // selected or generated for that host; never import other members'
+            // reinforcement from the entire drawing.
+            const tmtScopeObjects = selectionMode === 'objects'
+                ? getTmtObjectsForSelection(allObjects, objects)
+                : allObjects;
+            const target = writeMeasurementRows(ensured.sheet, rows, tmtScopeObjects, allObjects);
             return {
                 ok: true,
                 objectCount: supportedCount,
@@ -1303,7 +2050,7 @@
         let rows;
         try {
             const context = global.CAD.createContext();
-            const objects = context && typeof context.getObjects === 'function'
+            let objects = context && typeof context.getObjects === 'function'
                 ? context.getObjects()
                 : [];
             const currentUnit = getCurrentDrawingUnit(context);
@@ -1315,6 +2062,7 @@
                 currentUnit,
                 outputUnit
             );
+            rows = buildCombinedMeasurementRows(rows);
         } catch (error) {
             console.error('SAFAR EDGE measurement calculation failed:', error);
             return false;
@@ -1322,7 +2070,9 @@
 
         isSyncing = true;
         try {
-            writeMeasurementRows(sheet, rows);
+            const standbyResult = ensureStandbySheet();
+            if (!standbyResult.ok) return false;
+            writeMeasurementRows(sheet, rows, objects);
         } catch (error) {
             console.error('SAFAR EDGE measurement takeoff update failed:', error);
             return false;
@@ -1682,6 +2432,11 @@
         isAutoUpdateEnabled: () => autoUpdateEnabled,
         // Exposed for deterministic unit testing and diagnostics.
         buildMeasurementRows: buildMeasurementRows,
+        buildCombinedMeasurementRows: buildCombinedMeasurementRows,
+        cleanMeasurementDescription: cleanMeasurementDescription,
+        ensureStandbySheet: ensureStandbySheet,
+        removeLegacyShutteringWorksheet: removeLegacyShutteringWorksheet,
+        removeLegacyMeasurementWorksheet: removeLegacyMeasurementWorksheet,
         triangleMeshVolume: triangleMeshVolume,
         cutoutProfileDimensions: cutoutProfileDimensions,
         decomposeOrthogonalProfile: decomposeOrthogonalProfile,

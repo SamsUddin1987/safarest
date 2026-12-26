@@ -443,6 +443,87 @@
         box-shadow: none !important;
     }
 
+    /* SAFAR EDGE CAD RIBBON */
+    #safar-cad-ribbon {
+        position: absolute;
+        top: 32px;
+        left: 0;
+        right: 0;
+        height: 38px;
+        min-height: 38px;
+        z-index: 1900;
+
+        display: flex;
+        flex-direction: row;
+        align-items: center;
+        justify-content: flex-start;
+        gap: 10px;
+
+        padding: 2px 8px;
+        box-sizing: border-box;
+        overflow-x: auto;
+        overflow-y: hidden;
+
+        background: #30343a;
+        border-bottom: 1px solid #59616b;
+        color: #e5e7eb;
+        scrollbar-width: thin;
+    }
+
+    #safar-cad-ribbon-layer-host {
+        flex: 0 0 auto;
+        display: flex;
+        align-items: center;
+        padding-right: 9px;
+        border-right: 1px solid #59616b;
+    }
+
+    #safar-cad-ribbon-properties-host {
+        flex: 0 1 620px;
+        min-width: 480px;
+        display: flex;
+        align-items: center;
+        overflow: visible;
+    }
+
+    #safar-cad-ribbon-properties-host #sop-general-properties {
+        width: 100%;
+        display: grid !important;
+        grid-template-columns: 1.2fr 1fr 1fr .85fr;
+        align-items: center;
+        gap: 6px;
+        margin: 0;
+        padding: 0;
+    }
+
+    #safar-cad-ribbon-properties-host #sop-general-properties label {
+        display: grid;
+        min-width: 0;
+        gap: 1px;
+        margin: 0;
+        padding: 0;
+        color: #cbd5df;
+        font-size: 9px;
+        line-height: 11px;
+        white-space: nowrap;
+    }
+
+    #safar-cad-ribbon-properties-host select,
+    #safar-cad-ribbon-properties-host input {
+        box-sizing: border-box;
+        width: 100%;
+        min-width: 0;
+        height: 21px;
+        min-height: 21px;
+        padding: 1px 4px;
+        font-size: 10px;
+    }
+
+    #safar-cad-ribbon-properties-host #sop-color-open {
+        height: 21px !important;
+        min-height: 21px;
+    }
+
 </style>
 {% endblock %}
 
@@ -798,7 +879,12 @@
 
             </div>
             
-            <!-- CAD FILE OPEN -->
+            <!-- Thin CAD ribbon -->
+            <div id="safar-cad-ribbon">
+                <div id="safar-cad-ribbon-layer-host"></div>
+                <div id="safar-cad-ribbon-properties-host"></div>
+            </div>
+
             <div class="cad-file-tools"
                 data-convert-url="{% url 'cad_convert_dwg' %}"
                 data-pdf-import-url="{% url 'cad_import_pdf' %}">
@@ -848,7 +934,7 @@
 <!-- CORE -->
 <script src="{% static 'js/cad/core/cad-registry.js' %}?v=20261203-double-enter-registry-1"></script>
 <script src="{% static 'js/cad/core/cad-render-style.js' %}?v=20261204-render-style-2"></script>
-<script src="{% static 'js/cad/core/cad-wide-lines.js' %}?v=20261204-wide-lines-1"></script>
+<script src="{% static 'js/cad/core/cad-wide-lines.js' %}?v=20261218-grid-dash-gap-1"></script>
 <script src="{% static 'js/cad/core/cad-core.js' %}?v=20261204-render-style-2"></script>
 <script src="{% static 'js/cad/core/geometry/geometry-types.js' %}?v=20261129-day3-1"></script>
 <script src="{% static 'js/cad/core/geometry/geometry-manager.js' %}?v=20261129-day3-1"></script>
@@ -864,7 +950,7 @@
 
 <!-- DRAW COMMANDS -->
 <!-- INDEPENDENT DRAW COMMANDS -->
-<script src="{% static 'js/cad/commands/draw/line.js' %}?v=20261123-5"></script>
+<script src="{% static 'js/cad/commands/draw/line.js' %}?v=20261218-grid-layer-1"></script>
 <script src="{% static 'js/cad/commands/draw/polyline.js' %}?v=20261125-measure-1"></script>
 <script src="{% static 'js/cad/commands/draw/rectangle.js' %}?v=20261205-rect-calibri-1"></script>
 <script src="{% static 'js/cad/commands/draw/circle.js' %}?v=20261127-draftplane-1"></script>
@@ -887,7 +973,7 @@
 <script src="{% static 'js/cad/commands/modify/explode.js' %}?v=20261123-5"></script>
 
 <!-- DIMENSION ENGINE & STYLES -->
-<script src="{% static 'js/cad/core/cad-dimension-engine.js' %}?v=20261208-iso-plane-state-3"></script>
+<script src="{% static 'js/cad/core/cad-dimension-engine.js' %}?v=20261218-layer-linetype-render-3"></script>
 <script src="{% static 'js/cad/commands/dimension/dimension-tools-common.js' %}?v=20261207-dimension-plane-2"></script>
 <script src="{% static 'js/cad/commands/dimension/dim-linear.js' %}?v=20261123-5"></script>
 <script src="{% static 'js/cad/commands/dimension/dim-aligned.js' %}?v=20261123-5"></script>
@@ -905,12 +991,12 @@
 <!-- INTERACTION -->
 <script src="{% static 'js/cad/interaction/cad-input.js' %}?v=20261205-cursor-autocomplete-3"></script>
 <script src="{% static 'js/cad/interaction/cad-interaction.js' %}?v=20261213-surface-plane-first-pick-1"></script>
-<script src="{% static 'js/cad/interaction/cad-snapping.js' %}?v=20261214-osnap-aperture-restore-1"></script>
+<script src="{% static 'js/cad/interaction/cad-snapping.js' %}?v=20261221-measure-popup-workingarea-2"></script>
 
-<script src="{% static 'js/cad/interaction/cad-object-properties.js' %}?v=20261204-colour-picker-fix-1"></script>
+<script src="{% static 'js/cad/interaction/cad-object-properties.js' %}?v=20261222-measurement-sections-layout-3"></script>
 
 <!-- HISTORY -->
-<script src="{% static 'js/cad/history/cad-history-view.js' %}?v=20261204-wide-lines-1"></script>
+<script src="{% static 'js/cad/history/cad-history-view.js' %}?v=20261218-layer-linetype-render-3"></script>
 
 <!-- VIEW NAVIGATION -->
 <script src="{% static 'js/cad/commands/view/view-navigation.js' %}?v=20261124-1"></script>
@@ -919,6 +1005,13 @@
 <script src="{% static 'js/cad/commands/view/limits.js' %}?v=20261124-1"></script>
 
 <!-- COMMAND LINE -->
+<!-- DRAWING MAINTENANCE COMMANDS -->
+<script src="{% static 'js/cad/commands/draw/purge.js' %}?v=20261224-purge-1"></script>
+<script src="{% static 'js/cad/commands/draw/audit.js' %}?v=20261224-audit-1"></script>
+<script src="{% static 'js/cad/commands/draw/recover.js' %}?v=20261224-recover-1"></script>
+<script src="{% static 'js/cad/commands/view/regen.js' %}?v=20261224-regen-1"></script>
+<script src="{% static 'js/cad/commands/modify/overkill.js' %}?v=20261224-overkill-1"></script>
+
 <script src="{% static 'js/cad/command-line/cad-command-line.js' %}?v=20261205-cursor-autocomplete-3"></script>
 <script src="{% static 'js/cad/command-line/cad-menu-search.js' %}?v=20261205-command-active-menu-search-2"></script>
 
@@ -934,16 +1027,17 @@
 <!-- KEYBOARD AND IMPORT -->
 <script src="{% static 'js/cad/interaction/cad-keyboard.js' %}?v=20261204-osnap-incremental-1"></script>
 <script src="{% static 'js/cad/io/cad-import.js' %}?v=20261123-5"></script>
-<script src="{% static 'js/cad/io/cad-pdf-import.js' %}?v=20261204-pdf-color-progressive-1"></script>
+<script src="{% static 'js/cad/io/cad-pdf-import.js' %}?v=20261223-pdf04-deferred-stream-progress-1"></script>
 
 <!-- NATIVE PROJECT FILE SYSTEM -->
-<script src="{% static 'js/cad/io/cad-project-files.js' %}?v=20261208-iso-view-persist-1"></script>
+<script src="{% static 'js/cad/io/cad-project-files.js' %}?v=20261223-clear-stale-sheet-copy-1"></script>
 <!-- CAD CLOSED-POLYLINE MEASUREMENT TAKEOFF -->
-<script src="{% static 'js/cad/io/cad-measurement-takeoff.js' %}?v=20261213-common-cutout-rounding-1"></script>
+<script src="{% static 'js/cad/io/cad-grid-system.js' %}?v=20261221-grid-bubble-move-sync-1"></script>
+<script src="{% static 'js/cad/io/cad-measurement-takeoff.js' %}?v=20261223-user-requested-tmt-cc-1"></script>
 <script src="{% static 'js/cad/interaction/cad-split-view.js' %}?v=20261126-split-2"></script>
-<script src="{% static 'js/cad/interaction/cad-3d-modeling.js' %}?v=20261213-surface-frame-api-1"></script>
+<script src="{% static 'js/cad/interaction/cad-3d-modeling.js' %}?v=20261221-slab-column-clip-runtime-diagnostic-3"></script>
 <script src="{% static 'js/cad/io/cad-shuttering-takeoff.js' %}?v=20261213-shuttering-phase-1"></script>
-<script src="{% static 'js/cad/io/cad-shuttering-detailed-takeoff.js' %}?v=20261213-shuttering-detailed-4-contact-audit-1"></script>
+<script src="{% static 'js/cad/io/cad-shuttering-detailed-takeoff.js' %}?v=20261221-rcc-slab-beam-wall-contact-worldbounds-5"></script>
 
 <script>
 // ============================================
@@ -1023,14 +1117,18 @@ function safarAutoSaveSettings() {
     }
 }
 
-window.safarRecordCadMeasurements = function () {
+window.safarRecordCadMeasurements = function (selectionMode) {
     try {
         const takeoff = window.SafarEdgeMeasurements;
         if (!takeoff || typeof takeoff.syncFromMenu !== 'function') {
             throw new Error('Measurement module is not ready. Please wait for the CAD and spreadsheet workspaces to load.');
         }
 
-        const result = takeoff.syncFromMenu({ source: 'manual' });
+        const result = takeoff.syncFromMenu({
+            source: 'manual',
+            selectionMode: selectionMode === 'all' ? 'all' : (selectionMode === 'objects' ? 'objects' : undefined)
+        });
+        if (result && result.needsScopeChoice) return result;
         if (!result || !result.ok) {
             throw new Error(result && result.message ? result.message : 'The measurement update could not be completed.');
         }

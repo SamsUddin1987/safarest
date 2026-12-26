@@ -26,7 +26,181 @@
         }
     }
 
+    // Return a point on the target geometry that is actually inside the
+    // selection rectangle. trimAt() uses this point to identify which
+    // constituent segment of a polyline should be trimmed.
+    function getTrimPointInsideSelection(object, selectionRect, canvasRect, camera) {
+        const points = Utils.pointFromGeometry(object);
+        if (!points || points.length < 2 || !camera) {
+            return null;
+        }
+
+        if (object.updateWorldMatrix) object.updateWorldMatrix(true, false);
+        else if (object.updateMatrixWorld) object.updateMatrixWorld(true);
+
+        const projected = points.map(point => {
+            const worldPoint = point.clone();
+            if (object.matrixWorld) worldPoint.applyMatrix4(object.matrixWorld);
+            worldPoint.project(camera);
+            return {
+                x: ((worldPoint.x + 1) / 2) * canvasRect.width,
+                y: ((1 - worldPoint.y) / 2) * canvasRect.height
+            };
+        });
+
+        // Clip each segment against the selection rectangle.
+        for (let i = 0; i < projected.length - 1; i++) {
+            const a = projected[i];
+            const b = projected[i + 1];
+            const dx = b.x - a.x;
+            const dy = b.y - a.y;
+            let t0 = 0;
+            let t1 = 1;
+
+            const tests = [
+                [-dx, a.x - selectionRect.minX],
+                [ dx, selectionRect.maxX - a.x],
+                [-dy, a.y - selectionRect.minY],
+                [ dy, selectionRect.maxY - a.y]
+            ];
+
+            let intersects = true;
+
+            for (const [direction, distance] of tests) {
+                if (Math.abs(direction) < 1e-12) {
+                    if (distance < 0) {
+                        intersects = false;
+                        break;
+                    }
+                    continue;
+                }
+
+                const t = distance / direction;
+
+                if (direction < 0) {
+                    t0 = Math.max(t0, t);
+                } else {
+                    t1 = Math.min(t1, t);
+                }
+
+                if (t0 > t1) {
+                    intersects = false;
+                    break;
+                }
+            }
+
+            if (intersects) {
+                const screenT = (t0 + t1) / 2;
+                return points[i].clone().lerp(points[i + 1], screenT);
+            }
+        }
+
+        return null;
+    }
+
+    function trimObjectsInBox(rect, crossing, context) {
+        const renderer = context.getRenderer();
+        const canvasRect = renderer.domElement.getBoundingClientRect();
+
+        const scene = context.getScene();
+        if (scene && typeof scene.updateMatrixWorld === 'function') {
+            scene.updateMatrixWorld(true);
+        }
+
+        const index = cadGetSelectionSpatialCandidates(rect, canvasRect);
+        const initialObjects = context.getObjects();
+
+        const liveCuttingEdges = cuttingEdges.filter(object =>
+            initialObjects.includes(object)
+        );
+
+        const targets = index.candidates.filter(object =>
+            object &&
+            !object.userData?.layerLocked &&
+            !liveCuttingEdges.includes(object) &&
+            cadEntityMatchesSelectionRect(object, rect, crossing, canvasRect)
+        );
+
+        if (!targets.length) {
+            context.setPrompt('TRIM — No eligible target objects found in the selection box.');
+            return;
+        }
+
+        const beforeModified = [];
+        const afterModified = [];
+        const removedObjects = [];
+        const addedObjects = [];
+
+        let trimmed = 0;
+        let skipped = 0;
+
+        for (const target of targets) {
+            const liveObjects = context.getObjects();
+            if (!liveObjects.includes(target)) continue;
+
+            const boundaries = liveCuttingEdges.length
+                ? liveCuttingEdges.filter(object => liveObjects.includes(object))
+                : liveObjects.filter(object => object !== target);
+
+            const trimPoint = getTrimPointInsideSelection(
+                target,
+                rect,
+                canvasRect,
+                context.getCamera()
+            );
+
+            if (!trimPoint) {
+                skipped++;
+                continue;
+            }
+
+            const before = context.captureObjects([target]);
+            const result = Utils.trimAt(
+                context,
+                target,
+                trimPoint,
+                boundaries
+            );
+
+            if (!result) {
+                skipped++;
+                continue;
+            }
+
+            if (Array.isArray(result.replacements)) {
+                removedObjects.push(target);
+                addedObjects.push(...result.replacements);
+                trimmed++;
+            } else {
+                beforeModified.push(...before);
+                trimmed++;
+            }
+        }
+
+        if (trimmed) {
+            const afterModified = beforeModified.length
+                ? context.captureObjects(
+                    beforeModified.map(snapshot => snapshot.object)
+                )
+                : [];
+
+            context.recordTrimBatch({
+                beforeModified,
+                afterModified,
+                removedObjects,
+                addedObjects
+            });
+        }
+
+        context.setPrompt(
+            `TRIM — ${trimmed} object(s) trimmed. ${skipped} skipped.`
+        );
+    }
+
     CAD.registerTool('trim', {
+        onBoxSelect(rect, crossing, context) {
+            trimObjectsInBox(rect, crossing, context);
+        },
         onStart(context) {
             cuttingEdges = context.getSelectedObjects();
             finishKeyCount = 0;

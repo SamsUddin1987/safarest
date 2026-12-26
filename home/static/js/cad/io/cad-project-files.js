@@ -168,9 +168,17 @@
         }
 
         let json;
+        const wideLineSerialization = global.SafarEdgeWideLines &&
+            typeof global.SafarEdgeWideLines.beginSerialization === 'function'
+            ? global.SafarEdgeWideLines.beginSerialization(object)
+            : null;
         try {
             json = object.toJSON();
         } finally {
+            if (wideLineSerialization && global.SafarEdgeWideLines &&
+                typeof global.SafarEdgeWideLines.endSerialization === 'function') {
+                global.SafarEdgeWideLines.endSerialization(wideLineSerialization);
+            }
             strippedExtrudePaths.forEach(function (item) {
                 item.target.extrudePath = item.value;
             });
@@ -223,6 +231,8 @@
                 const data = child && child.userData;
                 const isHelper = (data && data.isCadSolidEdges) ||
                     (child && child.name === 'SAFAR_EDGE_SOLID_OUTLINES') ||
+                    (child && child.name === 'SAFAR_EDGE_WIDE_LINE_VISUAL') ||
+                    (data && data.safarWideLineVisual === true) ||
                     (child && helperIds.has(child.geometry));
                 return !isHelper;
             });
@@ -232,6 +242,27 @@
         entityJSON.geometries = (entityJSON.geometries || []).filter(function (entry) {
             return entry && entry.type !== 'EdgesGeometry' && !helperIds.has(entry.uuid);
         });
+
+        // Earlier wide-line builds serialized their hidden display-only material
+        // clone. That clone is not authoritative CAD state. Restore normal native
+        // line-material visibility so older .est files remain drawable on reload.
+        const materialById = new Map((entityJSON.materials || []).map(function (material) {
+            return [material.uuid, material];
+        }));
+        function restoreLineMaterials(node) {
+            if (!node) return;
+            if (node.type === 'Line' || node.type === 'LineSegments' || node.type === 'LineLoop') {
+                const ids = Array.isArray(node.material) ? node.material : [node.material];
+                ids.forEach(function (id) {
+                    const material = materialById.get(id);
+                    if (!material) return;
+                    material.visible = true;
+                    material.colorWrite = true;
+                });
+            }
+            (node.children || []).forEach(restoreLineMaterials);
+        }
+        restoreLineMaterials(entityJSON.object);
     }
 
     // Migrate .est files written before Path Extrusion was normalized to
@@ -514,7 +545,12 @@
         const objects = context.getObjects();
 
         const sharedImagesById = new Map();
-        const entities = objects.map((object, index) => {
+        // ISO dimensions are temporary analysis marks, not drawing content.
+        // Exclude them from manual saves, autosaves and recovery snapshots.
+        const persistentObjects = objects.filter(object => !(object && object.userData &&
+            object.userData.type === 'dimension' &&
+            object.userData.isIsoTemporaryDimension === true));
+        const entities = persistentObjects.map((object, index) => {
             if (!object || typeof object.toJSON !== 'function') {
                 throw new Error(
                     `Drawing entity ${index + 1} cannot be serialized.`
@@ -690,6 +726,25 @@
             hook: createSpreadsheetHooks()
         });
 
+        // Clear Luckysheet's transient copied-range outline after the restored
+        // grid has mounted. Luckysheet's keyboard handler reads event.keyCode;
+        // the native KeyboardEvent constructor ignores attempts to set this
+        // legacy read-only property in modern browsers. Use a jQuery Event so
+        // keyCode/which are populated and trigger it on the actual Luckysheet
+        // container where keyboardInitial() registers its keydown handler.
+        // Escape runs Luckysheet's own cleargridelement() path, preserving the
+        // normal clipboard and Copy/Paste behaviour for subsequent user input.
+        global.setTimeout(function () {
+            const container = document.getElementById('luckysheet');
+            if (!container || !global.jQuery) return;
+            const escapeEvent = global.jQuery.Event('keydown');
+            escapeEvent.key = 'Escape';
+            escapeEvent.code = 'Escape';
+            escapeEvent.keyCode = 27;
+            escapeEvent.which = 27;
+            global.jQuery(container).trigger(escapeEvent);
+        }, 120);
+
         // Rebuild the CAD measurement schedule only after the restored
         // workbook has been created, so the existing project sheet is retained.
         global.setTimeout(function () {
@@ -822,6 +877,14 @@
                     migrateLegacyExtrusionGeometries(entityJSON);
 
                     const object = loader.parse(entityJSON);
+                    // Older recovery snapshots may contain temporary ISO
+                    // dimensions created before they were excluded on save.
+                    if (object && object.userData &&
+                        object.userData.type === 'dimension' &&
+                        object.userData.isIsoTemporaryDimension === true) {
+                        disposeObject(object);
+                        continue;
+                    }
                     context.addEntity(object, false);
 
                     if (object && object.userData &&
@@ -852,6 +915,30 @@
             }
 
             global.CAD.Dimension.applyLayerStates();
+
+            // Rebuild display-only patterned ribbons after ObjectLoader and layer
+            // properties have restored the authoritative CAD entities. Older
+            // project files may contain a hidden renderer clone; normalize native
+            // line materials before attaching the current renderer instance.
+            const wideLines = global.SafarEdgeWideLines;
+            if (wideLines && typeof wideLines.attachTree === 'function') {
+                context.getObjects().forEach(function (entity) {
+                    if (!entity) return;
+                    if (typeof entity.traverse === 'function') {
+                        entity.traverse(function (node) {
+                            if (!(node.isLine || node.isLineSegments || node.isLineLoop)) return;
+                            const materials = Array.isArray(node.material) ? node.material : [node.material];
+                            materials.forEach(function (material) {
+                                if (!material) return;
+                                material.visible = true;
+                                material.colorWrite = true;
+                                material.needsUpdate = true;
+                            });
+                        });
+                    }
+                    wideLines.attachTree(entity);
+                });
+            }
 
             // Restore viewport only after the complete entity set is attached.
             if (global.SafarEdge3D &&
@@ -912,9 +999,13 @@
             new global.CompressionStream('gzip')
         );
 
-        return await new Response(compressedStream, {
+        const blob = await new Response(compressedStream, {
             headers: { 'Content-Type': 'application/gzip' }
         }).blob();
+        if (!blob || blob.size <= 0) {
+            throw new Error('Project serialization produced an empty file. The drawing was not saved.');
+        }
+        return blob;
     }
 
     async function readProjectFile(file) {

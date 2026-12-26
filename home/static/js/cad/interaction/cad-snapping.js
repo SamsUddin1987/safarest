@@ -1041,20 +1041,32 @@ function getDrawPoint() {
         return pt;
     }
 
-    // MOVE and COPY must use identical true 3D node snapping.
+    // MOVE and COPY: use true 3D node snapping first.
+    // If no 3D node is found, continue to the common OSNAP solver.
+    // This allows grid-line intersections and other segment snaps
+    // to work during MOVE and COPY as well.
     if (currentTool === 'move' || currentTool === 'copy') {
         const moveSnap = findMoveNodeSnap();
+
         if (moveSnap) {
             currentSnap = moveSnap;
             showSnapMarker(moveSnap);
-            const snapped = new THREE.Vector3(moveSnap.x, moveSnap.y, moveSnap.z);
-            if (shouldApplyPointOrtho()) constrainPointToOrtho(snapped, basePoint);
+
+            const snapped = new THREE.Vector3(
+                moveSnap.x,
+                moveSnap.y,
+                moveSnap.z
+            );
+
+            if (shouldApplyPointOrtho()) {
+                constrainPointToOrtho(snapped, basePoint);
+            }
+
             return snapped;
         }
-        hideSnapMarker();
-        cancelOtrackAcquisition();
-        if (shouldApplyPointOrtho()) constrainPointToOrtho(pt, basePoint);
-        return pt;
+
+        // Do not hide the marker or return here.
+        // Continue to the common OSNAP solver below.
     }
 
     // Acquire exact 3D endpoint/midpoint/node snaps for all drawing commands.
@@ -1068,15 +1080,25 @@ function getDrawPoint() {
             const snapped = new THREE.Vector3(
                 projectedSnap.x, projectedSnap.y, projectedSnap.z
             );
-            if (shouldApplyPointOrtho() && getActiveOsnapWorkPlane() === 'XY') {
+            // ORTHO is defined in the active drafting frame, not in world XY.
+            // Apply it after 3D OSNAP for XY, XZ and YZ alike. Previously this
+            // branch constrained only XY snaps, allowing Front/Back and
+            // Left/Right lines to remain slightly diagonal and fail grid
+            // registration.
+            if (shouldApplyPointOrtho()) {
                 constrainPointToOrtho(snapped, basePoint);
             }
             return snapped;
         }
-        // Do not fall through to the legacy XY-only snap calculation in XZ/YZ.
+        // The legacy spatial index below is world-XY-only. In vertical views
+        // skip that solver, but do not skip ORTHO: constrain the raw cursor
+        // point in the active XZ/YZ drawing frame before returning it.
         if (getActiveOsnapWorkPlane() !== 'XY') {
             hideSnapMarker();
             cancelOtrackAcquisition();
+            if (shouldApplyPointOrtho()) {
+                constrainPointToOrtho(pt, basePoint);
+            }
             return pt;
         }
     }
@@ -1592,36 +1614,99 @@ function setupStatusBar(container) {
     bar.appendChild(mk('cad-st-gsnap', 'SNAP', toggleGridSnap));
     bar.appendChild(mk('cad-st-grid', 'GRID', toggleGrid));
 
-    // Manual measurement sync sits beside GRID in the same bottom status bar.
-    // Right-click opens the Auto Update setting; automatic sync is OFF by default.
+    // Manual measurement sync. A current preselection is measured immediately.
+    // Otherwise show a per-click chooser over the active CAD working area.
+    let measurementScopePopup = null;
+    let measurementPopupAnchor = null;
+    function closeMeasurementScopePopup() {
+        if (measurementScopePopup) {
+            measurementScopePopup.remove();
+            measurementScopePopup = null;
+        }
+        if (measurementPopupAnchor) {
+            window.removeEventListener('resize', measurementPopupAnchor);
+            window.removeEventListener('scroll', measurementPopupAnchor, true);
+            measurementPopupAnchor = null;
+        }
+    }
+    function showMeasurementScopePopup() {
+        closeMeasurementScopePopup();
+        const workArea = document.getElementById('cad-canvas-container');
+        if (!workArea) return;
+        const popup = document.createElement('div');
+        popup.id = 'cad-measurement-scope-popup';
+        popup.setAttribute('role', 'dialog');
+        popup.setAttribute('aria-label', 'Choose measurement scope');
+        popup.style.cssText = [
+            'position:fixed', 'z-index:2147483000', 'display:flex',
+            'align-items:center', 'flex-wrap:wrap', 'gap:9px',
+            'max-width:min(560px,calc(100vw - 24px))',
+            'padding:12px 14px', 'background:rgba(27,32,40,.98)',
+            'border:1px solid #8290a2', 'border-radius:8px',
+            'box-shadow:0 8px 28px rgba(0,0,0,.58)',
+            'color:#f8fafc', 'font:13px Arial,sans-serif'
+        ].join(';');
+        const title = document.createElement('strong');
+        title.textContent = 'Measure drawing';
+        const hint = document.createElement('span');
+        hint.textContent = 'No objects are preselected.';
+        hint.style.cssText = 'color:#cbd5e1;font-size:12px;';
+        const selectButton = document.createElement('button');
+        selectButton.type = 'button';
+        selectButton.textContent = 'Select Objects';
+        selectButton.style.cssText = 'height:32px;padding:0 13px;background:#334155;color:#fff;border:1px solid #64748b;border-radius:5px;cursor:pointer;';
+        const allButton = document.createElement('button');
+        allButton.type = 'button';
+        allButton.textContent = 'All';
+        allButton.style.cssText = 'height:32px;padding:0 18px;background:#2563eb;color:#fff;border:1px solid #3b82f6;border-radius:5px;font-weight:600;cursor:pointer;';
+        const closeButton = document.createElement('button');
+        closeButton.type = 'button';
+        closeButton.textContent = '×';
+        closeButton.setAttribute('aria-label', 'Close');
+        closeButton.style.cssText = 'height:28px;width:28px;background:transparent;color:#e2e8f0;border:0;font-size:20px;cursor:pointer;';
+        selectButton.addEventListener('click', () => {
+            closeMeasurementScopePopup();
+            if (typeof window.setTool === 'function') window.setTool('select');
+            const commandText = document.getElementById('cad-command-text');
+            if (commandText) commandText.textContent = 'Select objects, then click MEASURE.';
+        });
+        allButton.addEventListener('click', () => {
+            const result = window.safarRecordCadMeasurements
+                ? window.safarRecordCadMeasurements('all') : null;
+            if (result && result.ok) closeMeasurementScopePopup();
+            else if (result && result.message) hint.textContent = result.message;
+        });
+        closeButton.addEventListener('click', closeMeasurementScopePopup);
+        popup.append(title, hint, selectButton, allButton, closeButton);
+        document.body.appendChild(popup);
+
+        // Fixed-position overlay is attached to BODY to escape clipping and stacking
+        // contexts in split view, while its position follows the visible CAD canvas.
+        const positionPopup = () => {
+            if (!popup.isConnected) return;
+            const rect = workArea.getBoundingClientRect();
+            const margin = 12;
+            const maxLeft = Math.max(margin, window.innerWidth - popup.offsetWidth - margin);
+            const left = Math.max(margin, Math.min(rect.left + 12, maxLeft));
+            const maxTop = Math.max(margin, window.innerHeight - popup.offsetHeight - margin);
+            const top = Math.max(margin, Math.min(rect.top + 12, maxTop));
+            popup.style.left = left + 'px';
+            popup.style.top = top + 'px';
+        };
+        measurementPopupAnchor = positionPopup;
+        positionPopup();
+        window.addEventListener('resize', positionPopup);
+        window.addEventListener('scroll', positionPopup, true);
+        measurementScopePopup = popup;
+    }
     const measureButton = mk('cad-st-measure', 'MEASURE', () => {
-        if (typeof window.safarRecordCadMeasurements === 'function') {
-            window.safarRecordCadMeasurements();
-        }
+        if (typeof window.safarRecordCadMeasurements !== 'function') return;
+        const result = window.safarRecordCadMeasurements();
+        if (result && result.needsScopeChoice) showMeasurementScopePopup();
+        else if (result && result.ok) closeMeasurementScopePopup();
     });
-    measureButton.title = 'Left-click: update measurement sheet | Right-click: Auto Update settings';
+    measureButton.title = 'Measure preselected objects; if none are selected, choose Select Objects or All in the drawing area';
     bar.appendChild(measureButton);
-    
-    // Dedicated shuttering takeoff button.
-    const shutteringButton = mk('cad-st-shuttering', 'SHUTTERING', () => {
-        const engine = window.SafarEdgeShutteringTakeoff;
-
-        if (!engine || typeof engine.sync !== 'function') {
-            console.error('SAFAR EDGE Shuttering Takeoff module is not loaded.');
-            return;
-        }
-
-        const result = engine.sync();
-
-        console.log('SHUTTERING TAKEOFF RESULT:', result);
-
-        if (!result.ok) {
-            alert(result.message || 'Shuttering takeoff failed.');
-        }
-    });
-
-    shutteringButton.title = 'Generate detailed shuttering measurements';
-    bar.appendChild(shutteringButton);
 
     // Split-view toggle sits immediately beside MEASURE.
     const splitButton = mk('cad-st-split-view', 'Split ◧', () => {
@@ -1847,6 +1932,22 @@ function persistOsnapModes() {
     }
 }
 
+function saveCadWorkspacePreferences() {
+    try {
+        localStorage.setItem(
+            'safarEdge.cad.workspacePreferences.v1',
+            JSON.stringify({
+                osnapOn,
+                orthoOn,
+                gridSnapOn,
+                otrackOn
+            })
+        );
+    } catch (error) {
+        console.warn('CAD workspace preferences could not be saved:', error);
+    }
+}
+
 function updateStatusBar() {
     const set = (id, on, extra) => {
         const b = document.getElementById(id);
@@ -1864,12 +1965,14 @@ function updateStatusBar() {
 
 function toggleOsnap() {
     osnapOn = !osnapOn;
+    saveCadWorkspacePreferences();
     if (!osnapOn) hideSnapMarker();
     updateStatusBar();
     notify(`<Object Snap ${osnapOn ? 'on' : 'off'}>`);
 }
 function toggleOtrack(force) {
     otrackOn = typeof force === 'boolean' ? force : !otrackOn;
+    saveCadWorkspacePreferences();
     cancelOtrackAcquisition();
     otrackPoints = [];
     hideOtrackGuide();
@@ -1879,11 +1982,13 @@ function toggleOtrack(force) {
 }
 function toggleOrtho() {
     orthoOn = !orthoOn;
+    saveCadWorkspacePreferences();
     updateStatusBar();
     notify(`<Ortho ${orthoOn ? 'on' : 'off'}>`);
 }
 function toggleGridSnap() {
     gridSnapOn = !gridSnapOn;
+    saveCadWorkspacePreferences();
     updateStatusBar();
     notify(`<Snap mode ${gridSnapOn ? 'on' : 'off'}>`);
 }

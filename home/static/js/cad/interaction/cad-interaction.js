@@ -25,15 +25,111 @@ function forEachCadMaterial(object, callback) {
     else visit(object);
 }
 
+// Always choose a selection colour that contrasts with the object's
+// original colour. Cyan remains the preferred colour; alternatives are
+// used automatically when cyan is too similar to the original.
+function getCadSelectionHighlightHex(material) {
+    const baseColor = cadOriginalMaterialColors.get(material);
+    const originalHex = baseColor
+        ? baseColor.getHex()
+        : material.color.getHex();
+
+    const primary = 0x00ffff;
+
+    const rgb = hex => [
+        (hex >> 16) & 255,
+        (hex >> 8) & 255,
+        hex & 255
+    ];
+
+    const distance = (a, b) => {
+        const A = rgb(a);
+        const B = rgb(b);
+        return Math.sqrt(
+            (A[0] - B[0]) ** 2 +
+            (A[1] - B[1]) ** 2 +
+            (A[2] - B[2]) ** 2
+        );
+    };
+
+    // Keep cyan unless it is too close to the original object colour.
+    if (distance(originalHex, primary) >= 110) {
+        return primary;
+    }
+
+    // Automatic fallback palette. Choose the colour with the greatest
+    // contrast against the original object colour.
+    const fallbackColors = [
+        0xffff00, // yellow
+        0xff00ff, // magenta
+        0x00ff00, // lime
+        0xffffff, // white
+        0xff3333, // red
+        0x3366ff, // blue
+        0xff8800  // orange
+    ];
+
+    let bestColor = fallbackColors[0];
+    let bestDistance = -1;
+
+    fallbackColors.forEach(color => {
+        const contrast = distance(originalHex, color);
+
+        if (contrast > bestDistance) {
+            bestDistance = contrast;
+            bestColor = color;
+        }
+    });
+
+    return bestColor;
+}
+
+function setCadWideLineSelectionState(object, selected) {
+    if (!object) return;
+
+    const isBoundary = selected === 'boundary';
+    const isHighlighted = selected === true || isBoundary;
+
+    const selectionHex = isBoundary
+        ? 0xff00ff
+        : (isHighlighted
+            ? getCadSelectionHighlightHex({
+                color: cadOriginalMaterialColors.get(object.material)
+                    || object.material?.color
+            })
+            : null);
+
+    object.traverse(node => {
+        if (!node.isLine || !node.userData) return;
+
+        const hasWideLineVisual = (node.children || []).some(
+            child => child.userData &&
+                child.userData.safarWideLineVisual === true
+        );
+
+        if (!hasWideLineVisual) return;
+
+        if (isHighlighted) {
+            node.userData.__cadSelectionHighlightHex = selectionHex;
+        } else {
+            delete node.userData.__cadSelectionHighlightHex;
+        }
+    });
+}
+
 function applyCadObjectVisualState(object, state) {
     if (!object) return;
+        setCadWideLineSelectionState(
+        object,
+        state === 'boundary' ? 'boundary' : state === 'selected'
+    );
     if (state === 'boundary') cadPersistentBoundaryHighlights.add(object);
     forEachCadMaterial(object, material => {
         if (!cadOriginalMaterialColors.has(material)) {
             cadOriginalMaterialColors.set(material, material.color.clone());
         }
         if (state === 'selected') {
-            material.color.setHex(0x00ffff); // persistent selection: cyan
+            material.color.setHex(getCadSelectionHighlightHex(material));
         } else if (state === 'hover') {
             material.color.setHex(0xffa500); // rollover: amber/orange
         } else if (state === 'boundary') {
@@ -153,16 +249,23 @@ function updateCadRolloverHighlight() {
         return;
     }
 
-    const pickable = drawnObjects.filter(object =>
-        !(object.userData && object.userData.layerLocked)
-    );
-    // Rollover is a visual aid, not a selection operation. Use one centre
-    // ray and throttle it; the full 9-point CAD pick aperture remains active
-    // for actual selection/commands. This avoids repeated 9-ray scans over
-    // thousands of imported PDF entities during free cursor movement.
+    // Rollover is a visual aid, not a selection operation. Throttle it and
+    // use the existing cached screen-space selection index to narrow the
+    // raycast candidates around the cursor. On dense PDF imports this avoids
+    // raycasting tens of thousands of off-screen entities on every hover.
     const now = performance.now();
     if (now - lastCadRolloverCheck < 40) return;
     lastCadRolloverCheck = now;
+    const canvasRect = renderer.domElement.getBoundingClientRect();
+    const px = ((mouse.x + 1) * 0.5) * canvasRect.width;
+    const py = ((1 - mouse.y) * 0.5) * canvasRect.height;
+    let pickable = drawnObjects;
+    if (typeof cadGetSelectionSpatialCandidates === 'function') {
+        const nearby = cadGetSelectionSpatialCandidates({
+            minX: px - 8, maxX: px + 8, minY: py - 8, maxY: py + 8
+        }, canvasRect);
+        if (nearby && Array.isArray(nearby.candidates)) pickable = nearby.candidates;
+    }
     raycaster.setFromCamera(mouse, camera);
     const hits = raycaster.intersectObjects(pickable, true);
     let nextHover = null;
@@ -305,6 +408,11 @@ function onMouseMove(event) {
         return;
     }
 
+    // EXTEND / SELECT BOX DRAG — process before object-drag handling.
+    if (boxSel.down && updateBoxSelect(event)) {
+        return;
+    }
+
     // DIRECT OBJECT DRAGGING
     if (objectDrag) {
 
@@ -351,7 +459,7 @@ function onMouseMove(event) {
     }
 
     // WINDOW / CROSSING SELECTION
-    if (updateBoxSelect(event)) {
+    if (!boxSel.down && updateBoxSelect(event)) {
         return;
     }
 
@@ -392,6 +500,7 @@ function clearHover() {
 // Keep selection highlighting consistent for simple clicks, window/crossing
 // selection, and grouped entities containing child meshes.
 function setCadObjectSelectedState(obj, selected) {
+    setCadWideLineSelectionState(obj, selected);
     if (!obj) return;
     applyCadObjectVisualState(
         obj,
@@ -418,6 +527,7 @@ function applyCadObjectsSelectedState(objects, selected) {
     for (let i = 0; i < objects.length; i++) {
         const object = objects[i];
         if (!object) continue;
+        setCadWideLineSelectionState(object, selected);
         const state = cadPersistentBoundaryHighlights.has(object)
             ? 'boundary'
             : (selected ? 'selected' : (hoverObject === object ? 'hover' : 'normal'));
@@ -435,7 +545,9 @@ function applyCadObjectsSelectedState(objects, selected) {
         if (!cadOriginalMaterialColors.has(material)) {
             cadOriginalMaterialColors.set(material, material.color.clone());
         }
-        if (state === 'selected') material.color.setHex(0x00ffff);
+        if (state === 'selected') {
+            material.color.setHex(getCadSelectionHighlightHex(material));
+        }
         else if (state === 'hover') material.color.setHex(0xffa500);
         else if (state === 'boundary') material.color.setHex(0xff00ff);
         else material.color.copy(cadOriginalMaterialColors.get(material));
@@ -445,14 +557,34 @@ function applyCadObjectsSelectedState(objects, selected) {
     // their original Three.js materials. Material highlighting alone therefore
     // cannot recolour those lines. Update their renderer selection state as one
     // batch so the GPU renderer rebuilds the affected cells with selection colour.
+
     const pdfRenderer = window.SafarEdgePdfGpuRenderer;
+
     if (pdfRenderer && typeof pdfRenderer.setEntitiesSelected === 'function') {
-        // One renderer call builds/swaps one cyan overlay for the entire batch.
         pdfRenderer.setEntitiesSelected(objects, !!selected);
     } else if (pdfRenderer && typeof pdfRenderer.setEntitySelected === 'function') {
         for (let i = 0; i < objects.length; i++) {
-            if (objects[i]) pdfRenderer.setEntitySelected(objects[i], !!selected);
+            if (objects[i]) {
+                pdfRenderer.setEntitySelected(objects[i], !!selected);
+            }
         }
+    }
+
+    // PDF GPU entities use their original Three.js objects while selected.
+    // Apply the selection colour AFTER switching them out of the GPU batch.
+    for (let i = 0; i < objects.length; i++) {
+        const object = objects[i];
+
+        if (!object || !object.userData ||
+            object.userData.pdfGpuBatch !== true) continue;
+
+        forEachCadMaterial(object, material => {
+            if (selected) {
+                material.color.setHex(0xffff00); // bright yellow selection
+            } else if (cadOriginalMaterialColors.has(material)) {
+                material.color.copy(cadOriginalMaterialColors.get(material));
+            }
+        });
     }
 
     return {
@@ -488,6 +620,21 @@ function addSelectedObject(obj) {
     if (window.SafarEdgeRefreshSidePanel) window.SafarEdgeRefreshSidePanel();
     return true;
 }
+
+// Public selection bridge for CAD modify commands.
+window.CADSelection = window.CADSelection || {};
+
+window.CADSelection.getObjects = function () {
+    return selectedObjects.slice();
+};
+
+window.CADSelection.remove = function (object) {
+    return removeSelectedObject(object);
+};
+
+window.CADSelection.clear = function () {
+    clearSelection();
+};
 
 function onCanvasClick(event) {
     if (window.SafarEdge3D && window.SafarEdge3D.isNavigationGestureActive && window.SafarEdge3D.isNavigationGestureActive()) return;
@@ -756,7 +903,17 @@ function onMouseDown(event) {
         return;
     }
 
-    if (event.button !== 0 || currentTool !== 'select') return;
+    const activeCadTool = CAD.getTool(currentTool);
+
+    const supportsCommandBox =
+        (currentTool === 'extend' || currentTool === 'trim') &&
+        activeCadTool &&
+        typeof activeCadTool.onBoxSelect === 'function';
+
+    if (
+        event.button !== 0 ||
+        (currentTool !== 'select' && !supportsCommandBox)
+    ) return;
 
     const rect = renderer.domElement.getBoundingClientRect();
 
@@ -766,7 +923,11 @@ function onMouseDown(event) {
 
     // If the pointer is on a visible grip, begin editing that node instead
     // of starting a window-selection gesture.
-    if (selectedObjects.length && selectionGripMeshes.length) {
+    if (
+        currentTool === 'select' &&
+        selectedObjects.length &&
+        selectionGripMeshes.length
+    ) {
         raycaster.setFromCamera(mouse, camera);
         const gripHits = raycaster.intersectObjects(selectionGripMeshes, true);
         if (gripHits.length) {
@@ -837,8 +998,25 @@ function updateBoxSelect(event) {
         boxEl.style.border = '1px solid #3a8bff';
         boxEl.style.background = 'rgba(58, 139, 255, 0.18)';
     }
-    setCommandPrompt(crossing ? 'SELECT — CROSSING (right to left): touch objects.'
-                              : 'SELECT — WINDOW (left to right): enclose objects.');
+    if (currentTool === 'extend') {
+        setCommandPrompt(
+            crossing
+                ? 'EXTEND — CROSSING: release to extend every touched source line.'
+                : 'EXTEND — WINDOW: release to extend completely enclosed source lines.'
+        );
+    } else if (currentTool === 'trim') {
+        setCommandPrompt(
+            crossing
+                ? 'TRIM — CROSSING: release to trim every touched eligible object.'
+                : 'TRIM — WINDOW: release to trim completely enclosed eligible objects.'
+        );
+    } else {
+        setCommandPrompt(
+            crossing
+                ? 'SELECT — CROSSING (right to left): touch objects.'
+                : 'SELECT — WINDOW (left to right): enclose objects.'
+        );
+    }
     return true;
 }
 
@@ -900,6 +1078,12 @@ function onMouseUp(event) {
 
             redoStack = [];
             if (window.SafarEdgeProjectFiles) window.SafarEdgeProjectFiles.markDirty();
+            // Direct pointer dragging bypasses context.translateObjects().
+            // Rebuild the broad-phase index before the next hover/pick.
+            if (window.CADSelectionSpatialIndex &&
+                typeof window.CADSelectionSpatialIndex.invalidate === 'function') {
+                window.CADSelectionSpatialIndex.invalidate('pointer-drag-committed');
+            }
 
             notify(`Moved ${drag.objects.length} object(s).`);
 
@@ -939,6 +1123,22 @@ function onMouseUp(event) {
         minX: Math.min(boxSel.startX, boxSel.curX), maxX: Math.max(boxSel.startX, boxSel.curX),
         minY: Math.min(boxSel.startY, boxSel.curY), maxY: Math.max(boxSel.startY, boxSel.curY)
     };
+
+    if (currentTool === 'extend' || currentTool === 'trim') {
+        // Get the active tool instead of always calling EXTEND.
+        const activeCadTool = CAD.getTool(currentTool);
+
+        if (activeCadTool && typeof activeCadTool.onBoxSelect === 'function') {
+            activeCadTool.onBoxSelect(
+                r,
+                crossing,
+                CAD.createContext()
+            );
+        }
+
+        return;
+    }
+
     applyBoxSelection(r, crossing, boxSel.shift || event.shiftKey);
 }
 
