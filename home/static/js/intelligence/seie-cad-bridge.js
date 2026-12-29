@@ -51,5 +51,4 @@
         record: record,
         summarizeEntities: entityTypeCounts
     });
-    console.info("SAFAREST CAD feedback bridge ready: 0.2.0");
 })(window);

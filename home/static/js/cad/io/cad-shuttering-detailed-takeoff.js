@@ -1236,7 +1236,4 @@
         classify,
         auditContacts
     };
-
-    console.info('SAFAR EDGE detailed shuttering takeoff ready:', VERSION,
-        '(circle calculations use 3.142; through-openings deduct both exposed faces when opposing profile edge is verified)');
 })(window);

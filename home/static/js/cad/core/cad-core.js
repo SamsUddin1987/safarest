@@ -1917,10 +1917,13 @@ function createCADCommandContext() {
                 return object;
             }
 
-            // Apply current drawing property defaults to newly created entities.
+            // Apply current drawing defaults only to newly created entities.
+            // Loaded project entities (record === false) must retain their
+            // saved colour, lineweight, linetype and other property overrides.
             const objectProperties = window.SafarEdgeObjectProperties;
 
             if (
+                record !== false &&
                 objectProperties &&
                 typeof objectProperties.applyDefaultsToNewObject === 'function'
             ) {

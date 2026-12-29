@@ -157,8 +157,17 @@
 
         const frame = global.SafarEdge3D.getDrawingFrame();
 
+        const currentLayer =
+            global.CAD &&
+            global.CAD.Dimension &&
+            typeof global.CAD.Dimension.getCurrentLayer === 'function'
+                ? global.CAD.Dimension.getCurrentLayer()
+                : '0';
+
         circle.userData = {
             type: 'circle',
+            layer: currentLayer,
+            colorMode: 'ByLayer',
             center: center.clone(),
             radius: radius,
             workPlane: frame.name || 'XY',
@@ -171,13 +180,18 @@
                 x: getDrawingAxes().v.x,
                 y: getDrawingAxes().v.y,
                 z: getDrawingAxes().v.z
-            },
-            originalColor: 0xffff00
+            }
         };
 
-        const contrastColor = getContrastDrawingColor(context);
         context.addEntity(circle);
-        preserveContrastOnCommittedEntity(circle, contrastColor);
+
+        if (
+            global.CAD &&
+            global.CAD.Dimension &&
+            typeof global.CAD.Dimension.applyLayerState === 'function'
+        ) {
+            global.CAD.Dimension.applyLayerState(circle);
+        }
 
         return circle;
     }

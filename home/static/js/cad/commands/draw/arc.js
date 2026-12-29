@@ -212,16 +212,67 @@
     reset(ctx);
     commit(d, axes, ctx);
   }
-  function commit(d,a,ctx) {
-    const pts=makePoints(d,a), geometry=new THREE.BufferGeometry().setFromPoints(pts);
-    geometry.computeBoundingBox?.(); geometry.computeBoundingSphere?.();
-    const entity=new THREE.Line(geometry,new THREE.LineBasicMaterial({color:getContrastDrawingColor(ctx),linewidth:2,depthTest:false,depthWrite:false,toneMapped:false}));
-    entity.renderOrder = 10000;
-    entity.userData={type:'polyline',entityKind:'polyline',curveType:'arc',closed:false,isClosed:false,
-      workPlane:a.name,originalColor:0xffffff,points:pts.map(rec),
-      arcData:{center:rec(d.center),radius:d.radius,startAngle:d.startAngle,sweep:d.sweep,direction:d.direction,
-        axesU:rec(a.u),axesV:rec(a.v),workPlane:a.name,sourceType:'arc'}};
-    const contrastColor = getContrastDrawingColor(ctx); ctx.addEntity(entity); preserveContrastOnCommittedEntity(entity, contrastColor); return entity;
+  function commit(d, a, ctx) {
+      const pts = makePoints(d, a);
+      const geometry = new THREE.BufferGeometry().setFromPoints(pts);
+
+      geometry.computeBoundingBox?.();
+      geometry.computeBoundingSphere?.();
+
+      const entity = new THREE.Line(
+          geometry,
+          new THREE.LineBasicMaterial({
+              color: getContrastDrawingColor(ctx),
+              linewidth: 2,
+              depthTest: false,
+              depthWrite: false,
+              toneMapped: false
+          })
+      );
+
+      entity.renderOrder = 10000;
+
+      const currentLayer =
+          global.CAD &&
+          global.CAD.Dimension &&
+          typeof global.CAD.Dimension.getCurrentLayer === 'function'
+              ? global.CAD.Dimension.getCurrentLayer()
+              : '0';
+
+      entity.userData = {
+          type: 'polyline',
+          entityKind: 'polyline',
+          curveType: 'arc',
+          layer: currentLayer,
+          colorMode: 'ByLayer',
+          closed: false,
+          isClosed: false,
+          workPlane: a.name,
+          points: pts.map(rec),
+          arcData: {
+              center: rec(d.center),
+              radius: d.radius,
+              startAngle: d.startAngle,
+              sweep: d.sweep,
+              direction: d.direction,
+              axesU: rec(a.u),
+              axesV: rec(a.v),
+              workPlane: a.name,
+              sourceType: 'arc'
+          }
+      };
+
+      ctx.addEntity(entity);
+
+      if (
+          global.CAD &&
+          global.CAD.Dimension &&
+          typeof global.CAD.Dimension.applyLayerState === 'function'
+      ) {
+          global.CAD.Dimension.applyLayerState(entity);
+      }
+
+      return entity;
   }
   function clear(ctx) { ctx.clearPreview(); }
   function installInitialOptions(ctx) {

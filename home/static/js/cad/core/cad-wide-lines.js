@@ -439,26 +439,35 @@
             return;
         }
 
-        // CAD.applyLayerState() resolves ByLayer/True Colour on the source
-        // material. Use that live resolved colour so the axis matches its
-        // assigned layer (and therefore the grid annotation colour) instead
-        // of retaining a stale colour from an earlier attachment.
+        // Resolve the display colour for the wide-line visual.
         const layerStyle = getLayerStyle(source);
         const overrides = (source.userData && source.userData.propertyOverrides) || {};
-        const colourMode = String((source.userData && source.userData.colorMode) || 'ByLayer').toLowerCase();
-        const isByLayerColour = !overrides.color && (colourMode === 'bylayer' || colourMode === '');
-        if (isByLayerColour && layerStyle && layerStyle.color && THREE.Color) {
+        const colourMode = String(
+            (source.userData && source.userData.colorMode) || 'ByLayer'
+        ).toLowerCase();
+
+        const explicitColour = overrides.color;
+        const hasExplicitColour =
+            explicitColour !== undefined &&
+            explicitColour !== null &&
+            String(explicitColour).trim() !== '' &&
+            !['bylayer', 'byblock'].includes(
+                String(explicitColour).trim().toLowerCase()
+            );
+
+        if (hasExplicitColour) {
+            overlay.material.color.set(explicitColour);
+        } else if (colourMode === 'bylayer' && layerStyle && layerStyle.color) {
             overlay.material.color.set(layerStyle.color);
         } else if (sourceMat && sourceMat.color) {
             overlay.material.color.copy(sourceMat.color);
         }
 
-        // Selection highlight has priority over the original/layer colour.
-        // This override persists across every renderer refresh.
+        // Apply selection highlight only when no explicit object colour exists.
         const selectionHex = source.userData &&
             source.userData.__cadSelectionHighlightHex;
 
-        if (selectionHex) {
+        if (selectionHex && !hasExplicitColour) {
             overlay.material.color.set(selectionHex);
         }
 

@@ -80,5 +80,4 @@
 
   // The file is loaded after the CAD history module, so both batch APIs exist.
   install();
-  console.info('SAFAR EDGE large CAD diagnostics ready:', state.version);
 })(window);

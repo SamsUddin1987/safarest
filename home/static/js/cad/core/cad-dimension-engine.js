@@ -1097,18 +1097,6 @@
             const colorSystem = global.SafarEdgeColorSystem;
             const resolvedColor = colorSystem ? colorSystem.toHex(layerColor) : layerColor;
             const hex = new THREE.Color(resolvedColor).getHex();
-            console.log('[COLOUR TEST 3] Material colour:', {
-                objectName: entity.name,
-                objectId: entity.id,
-                uuid: entity.uuid,
-                layer: entity.userData.layer,
-                objectType: entity.userData.type,
-                colorMode: entity.userData.colorMode,
-                propertyOverrides: entity.userData.propertyOverrides,
-                layerColor,
-                resolvedColor,
-                hex: '#' + hex.toString(16).padStart(6, '0')
-            });
             const effectiveLineweight = overrides.lineweight != null ? Number(overrides.lineweight) : Number(layer.lineweight);
             const effectiveLinetype = overrides.linetype || layer.linetype || 'Continuous';
             const linetypeFactor = Math.max(0.01, Number(overrides.linetypeFactor != null ? overrides.linetypeFactor : layer.linetypeFactor) || 1);
@@ -1154,13 +1142,6 @@
                         return replacement;
                     }
                     if (material.color) material.color.setHex(hex);
-
-                    console.log('[COLOUR TEST 4] Material after assignment:', {
-                        objectId: entity.id,
-                        uuid: entity.uuid,
-                        materialColor: '#' + material.color.getHex().toString(16).padStart(6, '0'),
-                        visible: entity.visible
-                    });
 
                     if (isLine) {
                         material.linewidth = effectiveLineweight || 1;

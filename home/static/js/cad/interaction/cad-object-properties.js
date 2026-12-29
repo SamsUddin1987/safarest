@@ -61,11 +61,6 @@
     }
     if (!Object.keys(overrides).length) delete object.userData.propertyOverrides;
     if (global.CAD && global.CAD.Dimension && global.CAD.Dimension.applyLayerState) {
-      console.log('[COLOUR TEST 2] Object property:', {
-          object: object.name,
-          color: values.color,
-          overrides: object.userData.propertyOverrides
-      });
       global.CAD.Dimension.applyLayerState(object);
     }
     // Keep the real material colour separate from the temporary selection
@@ -365,78 +360,24 @@
         return;
       }
 
-      // No selection: Custom colour is an object-level override on all
-      // objects assigned to the current layer. The Layer Properties Manager
-      // layer colour itself is deliberately left unchanged.
+      // No selection: update only the current property default.
+      // Never modify existing drawing objects or other objects on this layer.
       if (key === 'color') {
-        const dim = global.CAD && global.CAD.Dimension;
-        const layerName = dim && typeof dim.getCurrentLayer === 'function'
-          ? dim.getCurrentLayer()
-          : '0';
-        const context = getContext();
-        const objects = context && typeof context.getObjects === 'function'
-          ? context.getObjects()
-          : [];
-        const affected = objects.filter(object => object && object.userData &&
-          String(object.userData.layer || '0') === String(layerName));
-        const before = context && typeof context.captureObjects === 'function'
-          ? context.captureObjects(affected)
-          : null;
+          global.SafarEdgeCurrentObjectProperties = Object.assign(
+              {},
+              normalize(global.SafarEdgeCurrentObjectProperties || defaults),
+              {
+                  color: values.color,
+                  colorIndex: values.colorIndex || null
+              }
+          );
 
-        affected.forEach(object => {
-          object.userData = object.userData || {};
-          const overrides = object.userData.propertyOverrides ||
-            (object.userData.propertyOverrides = {});
+          $('sop-status').textContent =
+              'Custom colour set as the current default. Select objects to apply it.';
 
-          if (values.color === 'ByLayer') {
-            delete overrides.color;
-            delete object.userData.colorIndex;
-            object.userData.colorMode = 'ByLayer';
-          } else {
-            overrides.color = values.color;
-            object.userData.colorMode = 'Explicit';
-            if (values.colorIndex) object.userData.colorIndex = values.colorIndex;
-            else delete object.userData.colorIndex;
-          }
-
-          if (!Object.keys(overrides).length) {
-            delete object.userData.propertyOverrides;
-          }
-          if (dim && typeof dim.applyLayerState === 'function') {
-            dim.applyLayerState(object);
-          }
-          if (global.CADVisualState &&
-              typeof global.CADVisualState.syncBase === 'function') {
-            global.CADVisualState.syncBase(object);
-          }
-        });
-
-        // Keep the ribbon in the chosen mode for this current drawing layer.
-        // This does not alter the layer's stored colour in Layer Properties Manager.
-        global.SafarEdgeCurrentObjectProperties = Object.assign(
-          {},
-          normalize(global.SafarEdgeCurrentObjectProperties || defaults),
-          { color: values.color, colorIndex: values.colorIndex || null }
-        );
-
-        if (before && context && typeof context.recordModify === 'function') {
-          context.recordModify(affected, before);
-        }
-        if (global.SafarEdgeProjectFiles &&
-            typeof global.SafarEdgeProjectFiles.markDirty === 'function') {
-          global.SafarEdgeProjectFiles.markDirty();
-        }
-        if (global.SafarEdgePdfGpuRenderer &&
-            typeof global.SafarEdgePdfGpuRenderer.markDirty === 'function' && affected.length) {
-          global.SafarEdgePdfGpuRenderer.markDirty(affected);
-        }
-        if (context && typeof context.renderNow === 'function') context.renderNow();
-        $('sop-count').textContent = 'LAYER: ' + layerName;
-        $('sop-status').textContent = values.color === 'ByLayer'
-          ? 'Current-layer objects now inherit the stored layer colour.'
-          : 'Custom colour applied to current-layer objects. Layer Properties Manager colour unchanged.';
-        refreshDisplay();
-        return;
+          $('sop-count').textContent = 'CURRENT DEFAULTS';
+          refreshDisplay();
+          return;
       }
 
       // Other no-selection properties retain their existing layer-level behaviour.
@@ -872,7 +813,6 @@
                 colorOpenButton,
                 currentColor,
                 (chosenColor) => {
-                    console.log('[COLOUR TEST 1] Palette returned:', chosenColor);
                     colorInput.value = chosenColor;
                     colorInput.dataset.aci = '';
 
@@ -900,9 +840,20 @@
                             'Custom colour applied to ' +
                             count + ' selected object(s).';
                     } else {
-                        // No selection: retain the existing current-layer behaviour.
-                        update('sop-color');
-                    }
+                          // No selection: update only the current default.
+                          global.SafarEdgeCurrentObjectProperties = Object.assign(
+                              {},
+                              normalize(global.SafarEdgeCurrentObjectProperties || defaults),
+                              {
+                                  color: chosenColor,
+                                  colorIndex: null
+                              }
+                          );
+
+                          $('sop-count').textContent = 'CURRENT DEFAULTS';
+                          $('sop-status').textContent =
+                              'Colour default updated. No existing objects changed.';
+                      }
 
                     refreshDisplay();
                 }

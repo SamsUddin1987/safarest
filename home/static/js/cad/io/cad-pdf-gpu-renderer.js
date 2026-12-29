@@ -581,5 +581,4 @@
         beginImport, endImport, registerEntity, unregisterEntity,
         setEntitySelected, markDirty, rebuild, getStats
     };
-    console.info('SAFAR EDGE PDF GPU renderer ready (incremental cell updates).');
 })(window);

@@ -472,7 +472,4 @@
         auditShutteringFaces,
         setMemberType
     };
-
-    console.info('SAFAR EDGE Shuttering Takeoff Phase 1 ready:', VERSION);
-
 })(window);

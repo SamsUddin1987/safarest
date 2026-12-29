@@ -28,7 +28,6 @@ import { OcctKernel } from "./dist/occt-wasm/index.js";
             runtime: "occt-wasm",
             packageVersion: "5.18.6"
         };
-        console.info("SAFAR EDGE OCCT kernel initialized.");
         return kernel;
     }).catch(function (error) {
         global.SafarEdgeOCCTStatus = {

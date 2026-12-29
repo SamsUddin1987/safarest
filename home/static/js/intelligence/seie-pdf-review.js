@@ -117,6 +117,4 @@
       return submitReview("rejection", { reason: reason || "" });
     }
   });
-
-  console.info("SAFAREST PDF geometry review ready: " + VERSION);
 })(window);

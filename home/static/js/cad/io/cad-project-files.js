@@ -49,6 +49,11 @@
     let startupMode = 'pending';
     const FRESH_LAUNCH_QUERY_KEY = 'safarEdgeCadLaunch';
 
+    const RECOVERY_SESSION_ID =
+    (global.crypto && typeof global.crypto.randomUUID === 'function')
+        ? global.crypto.randomUUID()
+        : 'recovery-' + Date.now() + '-' + Math.random().toString(36).slice(2);
+
     function consumeFreshLaunchFlag() {
         try {
             const currentUrl = new URL(global.location.href);
@@ -183,6 +188,14 @@
                 item.target.extrudePath = item.value;
             });
         }
+
+        // SAFAR EDGE FIX:
+        // Explicitly preserve authoritative CAD entity metadata.
+        // This ensures Custom colour overrides survive .est save and reload.
+        if (json && json.object && object.userData) {
+            json.object.userData = cloneJSON(object.userData);
+        }
+
         if (!Array.isArray(json.geometries) || !object.traverse) return json;
 
         // Solid outlines are derived display helpers. They are rebuilt from
@@ -1836,11 +1849,6 @@
         );
 
         global.__safarEdgeComponentLibraryProjectListenerBound = true;
-
-        console.info(
-            'SAFAR EDGE: Structural Component Library AutoSave connected.'
-        );
-
         return true;
     }
 
@@ -2043,20 +2051,56 @@
         await restorePersistedFileHandle();
     }
 
-    async function saveRecoverySnapshot(data) {
+    async function saveRecoverySnapshot(data, version = dirtyVersion) {
         const db = await openRecoveryDatabase();
         if (!db) return false;
+
         return new Promise(function (resolve, reject) {
             const tx = db.transaction(RECOVERY_STORE_NAME, 'readwrite');
-            tx.objectStore(RECOVERY_STORE_NAME).put({
-                id: RECOVERY_KEY,
-                savedAt: new Date().toISOString(),
-                fileName: currentFileName || 'Unsaved project',
-                data: data
-            });
-            tx.oncomplete = function () { resolve(true); };
-            tx.onerror = function () { reject(tx.error || new Error('Could not write the local recovery copy.')); };
-            tx.onabort = function () { reject(tx.error || new Error('Local recovery write was cancelled.')); };
+            const store = tx.objectStore(RECOVERY_STORE_NAME);
+            const request = store.get(RECOVERY_KEY);
+
+            let skipped = false;
+
+            request.onsuccess = function () {
+                const existing = request.result;
+
+                // An older AutoSave must never overwrite a newer snapshot
+                // created during the same browser session.
+                if (
+                    existing &&
+                    existing.sessionId === RECOVERY_SESSION_ID &&
+                    Number(existing.version || 0) > Number(version || 0)
+                ) {
+                    skipped = true;
+                    return;
+                }
+
+                store.put({
+                    id: RECOVERY_KEY,
+                    savedAt: new Date().toISOString(),
+                    fileName: currentFileName || 'Unsaved project',
+                    sessionId: RECOVERY_SESSION_ID,
+                    version: Number(version) || 0,
+                    data: data
+                });
+            };
+
+            request.onerror = function () {
+                reject(request.error || new Error('Could not read the existing recovery snapshot.'));
+            };
+
+            tx.oncomplete = function () {
+                resolve(!skipped);
+            };
+
+            tx.onerror = function () {
+                reject(tx.error || new Error('Could not write the local recovery copy.'));
+            };
+
+            tx.onabort = function () {
+                reject(tx.error || new Error('Local recovery write was cancelled.'));
+            };
         });
     }
 
@@ -2165,7 +2209,7 @@
                     // Persist the browser recovery copy before marking this
                     // version clean. If IndexedDB fails, the retry path below
                     // remains active instead of silently losing refresh recovery.
-                    await saveRecoverySnapshot(data);
+                    await saveRecoverySnapshot(data, versionBeingSaved);
                     lastAutoSavedVersion = versionBeingSaved;
                     if (dirtyVersion === versionBeingSaved) isDirty = false;
                     getContext().notify('AutoSaved: ' + currentFileName);
@@ -2175,7 +2219,7 @@
 
             // No file handle / no silent write permission: keep a recovery copy
             // in this browser's IndexedDB. This is local to this browser profile.
-            const stored = await saveRecoverySnapshot(data);
+            const stored = await saveRecoverySnapshot(data, versionBeingSaved);
             if (stored) {
                 lastAutoSavedVersion = versionBeingSaved;
                 if (!recoveryNoticeShown) {
@@ -2192,7 +2236,7 @@
             // so a refresh still cannot discard the current drawing.
             try {
                 const fallbackData = buildProjectData();
-                const stored = await saveRecoverySnapshot(fallbackData);
+                const stored = await saveRecoverySnapshot(fallbackData, versionBeingSaved);
                 if (stored) {
                     lastAutoSavedVersion = versionBeingSaved;
                     recoveryNoticeShown = true;
@@ -2370,7 +2414,6 @@
                 await restorePersistedProjectState();
                 startAutoSaveTimer();
                 await offerRecoveryOnStartup();
-                console.info('SAFAR EDGE: existing CAD session restored (reload/reopen).');
             }
         } catch (error) {
             console.error('SAFAR EDGE CAD startup failed:', error);

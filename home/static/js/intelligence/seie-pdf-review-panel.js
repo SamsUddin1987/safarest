@@ -285,5 +285,4 @@
   } else {
     refresh();
   }
-  console.info("SAFAREST PDF geometry review panel ready: " + VERSION);
 })(window);

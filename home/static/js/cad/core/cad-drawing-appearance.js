@@ -9,7 +9,7 @@
   const MATERIAL_KEY = '__safarEdgeAppearanceMaterialV2';
   const OBJECT_KEY = '__safarEdgeAppearancePrivateMaterialsV2';
   const defaults = Object.freeze({ brightness: 100, contrast: 100, saturation: 100 });
-  const limits = { brightness: [50, 180], contrast: [0, 250], saturation: [0, 250] };
+  const limits = { brightness: [50, 300], contrast: [0, 250], saturation: [0, 250] };
   let settings = { ...defaults };
   let staged = { ...defaults };
   let renderValues = { ...defaults };
@@ -232,7 +232,7 @@
           <button type="button" data-cancel aria-label="Close" title="Close" style="width:30px;height:30px;border:0;border-radius:5px;background:transparent;color:#fff;font-size:24px;line-height:1;cursor:pointer">×</button>
         </header>
         <div style="padding:17px 20px 10px">
-          ${[['brightness','Brightness',50,180,'Adjust overall drawing lightness.'],['contrast','Contrast',0,250,'Increase separation between darker and lighter drawing colours.'],['saturation','Saturation',0,250,'Increase or reduce colour intensity.']].map(([key,label,min,max,help]) => `
+          ${[['brightness','Brightness',50,300,'Adjust overall drawing lightness.'],['contrast','Contrast',0,250,'Increase separation between darker and lighter drawing colours.'],['saturation','Saturation',0,250,'Increase or reduce colour intensity.']].map(([key,label,min,max,help]) => `
             <label style="display:block;margin:0 0 19px">
               <span style="display:flex;justify-content:space-between;align-items:center;margin-bottom:7px;font-weight:600"><span>${label}</span><output data-safar-appearance-value="${key}" style="font-variant-numeric:tabular-nums;color:#7de2c6">${staged[key]}%</output></span>
               <input data-safar-appearance="${key}" type="range" min="${min}" max="${max}" step="1" value="${staged[key]}" style="width:100%;accent-color:#20c7a0;cursor:pointer">
@@ -280,5 +280,4 @@
     reset: () => { staged = { ...defaults }; return commit(); },
     diagnostics: () => ({ ready: true, version: '20261205-drawing-appearance-2', settings: { ...settings }, preview: { ...staged }, dialogOpen: isOpen, entityCount: collectEntities().length, backgroundFilter: false, gridFilter: false, method: 'material shader uniforms + PDF vertex-colour transform' })
   });
-  console.info('SAFAR EDGE Drawing Appearance v2 ready.');
 })(window);
