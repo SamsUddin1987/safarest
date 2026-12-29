@@ -227,6 +227,98 @@
         );
     }
 
+    function extendQuickSourcesInBox(rect, crossing, context) {
+        const canvasRect = context.getRenderer().domElement.getBoundingClientRect();
+        const scene = context.getScene();
+
+        if (scene && typeof scene.updateMatrixWorld === 'function') {
+            scene.updateMatrixWorld(true);
+        }
+
+        // Find all eligible source objects inside the selection box.
+        const index = cadGetSelectionSpatialCandidates(rect, canvasRect);
+        const sources = [];
+
+        index.candidates.forEach(object => {
+            if (
+                !object ||
+                (object.userData && object.userData.layerLocked) ||
+                !isExtendableSource(object)
+            ) {
+                return;
+            }
+
+            if (cadEntityMatchesSelectionRect(object, rect, crossing, canvasRect)) {
+                sources.push(object);
+            }
+        });
+
+        if (!sources.length) {
+            context.setPrompt(
+                'EXTEND — No eligible source lines found in the selection box.'
+            );
+            return;
+        }
+
+        // Automatic mode uses all available unlocked boundaries.
+        const boundaries = context.getObjects().filter(object =>
+            object &&
+            !object.userData?.layerLocked &&
+            isExtendBoundary(object)
+        );
+
+        if (!boundaries.length) {
+            context.setPrompt('EXTEND — No eligible boundary objects available.');
+            return;
+        }
+
+        const before = context.captureObjects(sources);
+        let modified = 0;
+
+        sources.forEach(source => {
+            let points = Utils.pointFromGeometry(source);
+
+            if (!points || points.length < 2) return;
+
+            // First try the start endpoint.
+            let changed = Utils.extendAt(
+                context,
+                source,
+                points[0],
+                boundaries,
+                undefined,
+                { preferFarthest: false }
+            );
+
+            // If the start endpoint cannot extend, try the opposite endpoint.
+            if (!changed) {
+                points = Utils.pointFromGeometry(source);
+
+                if (!points || points.length < 2) return;
+
+                changed = Utils.extendAt(
+                    context,
+                    source,
+                    points[points.length - 1],
+                    boundaries,
+                    undefined,
+                    { preferFarthest: false }
+                );
+            }
+
+            if (changed) modified++;
+        });
+
+        if (modified) {
+            context.recordModify(sources, before);
+            changedCount += modified;
+        }
+
+        context.setPrompt(
+            `EXTEND — Automatic batch completed. ${modified} object(s) extended. Drag another selection box or press ENTER to finish.`
+        );
+    }
+
     CAD.registerTool('extend', {
         onStart(context) {
             restoreBoundary();
@@ -243,12 +335,21 @@
         },
 
         onBoxSelect(rect, crossing, context) {
-            if (phase !== PHASE.PICK_SOURCE) {
-                context.setPrompt('EXTEND — Select the target boundary first.');
+            if (phase === PHASE.PICK_SOURCE) {
+                // Existing manually selected boundary mode.
+                extendSourcesInBox(rect, crossing, context);
                 return;
             }
 
-            extendSourcesInBox(rect, crossing, context);
+            if (phase === PHASE.QUICK) {
+                // New automatic batch mode.
+                extendQuickSourcesInBox(rect, crossing, context);
+                return;
+            }
+
+            context.setPrompt(
+                'EXTEND — Select the target boundary first, or press ENTER again for automatic mode.'
+            );
         },
 
         onClick(point, context) {

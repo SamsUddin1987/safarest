@@ -1784,7 +1784,27 @@
         context.setToolName('select');
 
         createBlankSpreadsheet();
+
+        // A new blank sheet must start with a clean, fitted default view.
+        // This is deliberately confined to newProject(); existing drawings
+        // continue to restore their previously saved camera and viewport.
         context.zoomExtents();
+
+        const applyNewSheetZoomAll = function () {
+            if (typeof global.requestAnimationFrame === 'function') {
+                global.requestAnimationFrame(function () {
+                    global.requestAnimationFrame(function () {
+                        context.zoomExtents();
+                    });
+                });
+            } else {
+                global.setTimeout(function () {
+                    context.zoomExtents();
+                }, 50);
+            }
+        };
+
+        applyNewSheetZoomAll();
 
         currentFileHandle = null;
         currentFileName = '';
