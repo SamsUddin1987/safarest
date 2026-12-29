@@ -821,21 +821,21 @@
     }
 
     function placeCadGeneralPropertiesOnRibbon() {
-        const propertiesRow = global.document.getElementById(
-            'sop-general-properties'
-        );
-
         const ribbonHost = global.document.getElementById(
             'safar-cad-ribbon-properties-host'
         );
 
-        if (!propertiesRow || !ribbonHost) return;
+        const propertiesRow = global.document.getElementById(
+            'sop-general-properties'
+        );
 
-        // Move only the four general controls to the ribbon.
-        // Keep the remaining specialised controls in the side panel.
+        if (!ribbonHost || !propertiesRow) return null;
+
         if (propertiesRow.parentElement !== ribbonHost) {
             ribbonHost.appendChild(propertiesRow);
         }
+
+        return propertiesRow;
     }
 
     function getOrCreateCadSidePanel() {

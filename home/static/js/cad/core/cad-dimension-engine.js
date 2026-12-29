@@ -360,18 +360,33 @@
         return sprite;
     }
     function getDimensionTextRotation(style, meta) {
-        let rotation = Number.isFinite(meta && meta.textRotation) ? meta.textRotation : 0;
+        const orientation = String(
+            style && style.textOrientation || 'Along dimension line'
+        );
 
-        if ((style && style.textOrientation) === 'Perpendicular to dimension line') {
+        let rotation = Number.isFinite(meta && meta.textRotation)
+            ? meta.textRotation
+            : 0;
+
+        if (orientation === 'Horizontal') {
+            rotation = 0;
+        } else if (orientation === 'Vertical') {
+            rotation = Math.PI / 2;
+        } else if (orientation === 'Perpendicular to dimension line') {
             rotation += Math.PI / 2;
         }
+        // Along dimension line and Inclined:
+        // retain the actual dimension-line angle.
 
-        // Keep text readable while using the CAD convention for vertical
-        // dimension text: it must read from bottom to top. SpriteMaterial's
-        // positive quarter-turn produces that reading direction in this
-        // viewport, so preserve +90 degrees at the vertical boundary.
-        while (rotation > Math.PI / 2 + 1e-9) rotation -= Math.PI;
-        while (rotation <= -Math.PI / 2 + 1e-9) rotation += Math.PI;
+        // Keep text readable and avoid upside-down text.
+        while (rotation > Math.PI / 2 + 1e-9) {
+            rotation -= Math.PI;
+        }
+
+        while (rotation <= -Math.PI / 2 + 1e-9) {
+            rotation += Math.PI;
+        }
+
         return rotation;
     }
     function getScreenTextRotation(style, meta, frame) {
@@ -591,56 +606,106 @@
         // If the text cannot fit between the arrowheads with readable margins,
         // place it just outside the second arrow instead of squeezing it.
         const textFits = estimatedTextWidth + 2 * (fitMargin + arrowClearance) <= length;
-        const gapHalf=style.textPlacement==='Centered' && textFits
-            ? ((text.length * visualTextHeight(style) * 0.30) + Number(style.textGap||0))*dimScale
+        // ---------------------------------------------------------
+        // DIMENSION TEXT PLACEMENT
+        // On line / Above line / Below line
+        // ---------------------------------------------------------
+
+        const textPlacement = String(
+            style.textPlacement || 'Above'
+        );
+
+        // On-line text needs a gap in the dimension line.
+        // Centered is retained for compatibility with older styles.
+        const isOnLine =
+            textPlacement === 'On line' ||
+            textPlacement === 'Centered';
+
+        const gapHalf = isOnLine && textFits
+            ? (
+                estimatedTextWidth * 0.5 +
+                fitMargin
+            )
             : 0;
-        const leftGap=midpoint.clone().addScaledVector(u,-gapHalf);
-        const rightGap=midpoint.clone().addScaledVector(u,gapHalf);
-        const segs=[[e1,e2],[e3,e4],[q1,leftGap],[rightGap,q2]];
+
+        const leftGap = midpoint.clone().addScaledVector(u, -gapHalf);
+        const rightGap = midpoint.clone().addScaledVector(u, gapHalf);
+
+        const segs = [
+            [e1, e2],
+            [e3, e4],
+            [q1, leftGap],
+            [rightGap, q2]
+        ];
+
         const arrowFaces = [];
-        const as=visualArrowSize(style)*1.35*dimScale;
+        const as = visualArrowSize(style) * 1.35 * dimScale;
+
         arrowSegments(segs, q1, u, as, style.arrowType, arrowFaces);
         arrowSegments(segs, q2, u.clone().negate(), as, style.arrowType, arrowFaces);
+
         const textPoint = midpoint.clone();
-        const perpendicularText = style.textOrientation === 'Perpendicular to dimension line';
-        // Perpendicular text is centred directly on the dimension-line midpoint.
-        // Do not apply the normal "Above" offset in this mode: that offset moves
-        // the text sideways and prevents the line-gap calculation from cutting
-        // the line through the actual centre of the text.
-        if (perpendicularText) {
-            const perpendicularTextExtent = visualTextHeight(style) * 1.35 * dimScale;
-            const perpendicularTextFits = perpendicularTextExtent +
-                2 * (fitMargin + arrowClearance) <= length;
-            if (!perpendicularTextFits) {
-                textPoint.copy(q2).addScaledVector(u, arrowClearance + fitMargin + perpendicularTextExtent * 0.5);
-            }
-        } else if (style.textPlacement === 'Above') {
-            // CAD-style fixed placement for BOTH linear and aligned dimensions:
-            // horizontal dimensions: text above the dimension line (+Y);
-            // vertical dimensions: text left of the dimension line (-X).
-            // Fixed CAD-style "Above" placement for linear AND aligned dimensions.
-            // Choose the same perpendicular side regardless of cursor side:
-            // horizontal = above (+Y), vertical = left (-X), inclined = upper side.
+
+        // Above and Below use a perpendicular offset.
+        // On line keeps the text centre on the dimension line.
+        if (textPlacement === 'Above' || textPlacement === 'Below') {
+
             const orientationTolerance = 0.01;
-            const isHorizontal = Math.abs(delta.y) <= Math.abs(delta.x) * orientationTolerance;
-            const isVertical = Math.abs(delta.x) <= Math.abs(delta.y) * orientationTolerance;
+
+            const isHorizontal =
+                Math.abs(delta.y) <=
+                Math.abs(delta.x) * orientationTolerance;
+
+            const isVertical =
+                Math.abs(delta.x) <=
+                Math.abs(delta.y) * orientationTolerance;
+
             let textPlacementNormal;
+
             if (isHorizontal) {
                 textPlacementNormal = new THREE.Vector3(0, 1, 0);
+
             } else if (isVertical) {
                 textPlacementNormal = new THREE.Vector3(-1, 0, 0);
+
             } else {
                 textPlacementNormal = n.clone();
-                // Canonicalize the perpendicular to the upper half-plane.
-                // Thus dragging on either side cannot flip the text position.
-                if (textPlacementNormal.y < -1e-9 ||
-                    (Math.abs(textPlacementNormal.y) <= 1e-9 && textPlacementNormal.x > 0)) {
+
+                // Keep the inclined text on a consistent side.
+                if (
+                    textPlacementNormal.y < -1e-9 ||
+                    (
+                        Math.abs(textPlacementNormal.y) <= 1e-9 &&
+                        textPlacementNormal.x > 0
+                    )
+                ) {
                     textPlacementNormal.negate();
                 }
             }
-            textPoint.addScaledVector(textPlacementNormal, visualTextHeight(style) * 0.7 * dimScale);
-        } else if (!textFits) {
-            textPoint.copy(q2).addScaledVector(u, arrowClearance + fitMargin + estimatedTextWidth * 0.5);
+
+            // Below is the opposite side of Above.
+            if (textPlacement === 'Below') {
+                textPlacementNormal.negate();
+            }
+
+            const textOffset =
+                visualTextHeight(style) * 0.7 * dimScale;
+
+            textPoint.addScaledVector(
+                textPlacementNormal,
+                textOffset
+            );
+        }
+
+        // If the text cannot fit between the arrowheads,
+        // move it outside the dimension line.
+        if (!textFits) {
+            textPoint.copy(q2).addScaledVector(
+                u,
+                arrowClearance +
+                fitMargin +
+                estimatedTextWidth * 0.5
+            );
         }
         mapDimensionGeometryToWorld(segs,textPoint,arrowFaces,dimensionFrame);
         const meta={type:aligned?'aligned':'linear',p1:worldPoints.p1.toArray(),p2:worldPoints.p2.toArray(),location:worldPoints.location.toArray(),aligned:!!aligned,measured:measured,extensionCount:2,textRotation:Math.atan2(u.y,u.x),workPlane:dimensionFrame.name,workPlaneOrigin:dimensionFrame.origin.toArray()};
@@ -870,7 +935,36 @@
           'Grid Annotation':[['bubbleRadius','Bubble radius','number'],['bubbleOffset','Bubble offset from grid end','number'],['labelTextSize','Grid number / letter size','number']],
           'Lines':[['layer','Dimension layer','select',()=>Object.keys(settings.layers)],['dimensionColor','Dimension line colour','color'],['extensionColor','Extension line colour','color'],['lineweight','Lineweight','select',()=>['ByLayer','Default','0.00','0.05','0.09','0.13','0.15','0.18','0.20','0.25','0.30','0.35','0.40','0.50','0.53','0.60','0.70','0.80','1.00','1.06','1.20','1.40','1.58','2.00','2.11']],['linetype','Linetype','select',()=>['ByLayer','Continuous','Dashed','Hidden','Center','Dotted']],['extensionOffset','Extension line offset','number'],['extensionOvershoot','Extension line overshoot','number']],
           'Symbols & Arrows':[['arrowType','Arrowhead type','select',()=>['Closed filled','Open','Dot','Architectural tick']],['arrowSize','Arrow size','number'],['centerMarkSize','Center mark size','number'],['textGap','Text gap','number']],
-          'Text':[['textFont','Text font','select',()=>['Arial','Arial Narrow','Calibri','Tahoma','Verdana','Times New Roman','Consolas']],['textHeight','Text height','number'],['textColor','Text colour','color'],['textPlacement','Text placement','select',()=>['Above','Centered','Aligned']],['textOrientation','Text orientation','select',()=>['Along dimension line','Perpendicular to dimension line']],['textStyle','Text style','text']],
+          'Text':[
+                ['textFont','Text font','select',()=>[
+                    'Arial',
+                    'Arial Narrow',
+                    'Calibri',
+                    'Tahoma',
+                    'Verdana',
+                    'Times New Roman',
+                    'Consolas'
+                ]],
+
+                ['textHeight','Text height','number'],
+                ['textColor','Text colour','color'],
+
+                ['textPlacement','Text placement','select',()=>[
+                    'On line',
+                    'Below',
+                    'Above'
+                ]],
+
+                ['textOrientation','Text orientation','select',()=>[
+                    'Along dimension line',
+                    'Inclined',
+                    'Vertical',
+                    'Horizontal',
+                    'Perpendicular to dimension line'
+                ]],
+
+                ['textStyle','Text style','text']
+            ],
           'Fit':[['dimensionScale','Overall dimension scale','number'],['scale','Measurement scale factor','number'],['fitMode','Fit preference','select',()=>['Best fit','Text only','Arrows only','Always keep text between extension lines']],['textOutside','Allow text outside','select',()=>['true','false']],['arrowsOutside','Allow arrows outside','select',()=>['true','false']]],
           'Primary Units':[['linearFormat','Linear unit format','select',()=>['Decimal','Architectural','Engineering','Fractional','Scientific']],['displayUnit','Display unit','select',()=>['mm','cm','m','inch','ft']],['precision','Linear precision','select',()=>['0','1','2','3','4','5','6','7','8']],['angularFormat','Angular unit format','select',()=>['Decimal Degrees','Degrees Minutes Seconds','Gradians','Radians']],['angularPrecision','Angular precision','select',()=>['0','1','2','3','4','5','6']],['prefix','Text prefix','text'],['suffix','Text suffix','text']]
         };
@@ -1003,6 +1097,18 @@
             const colorSystem = global.SafarEdgeColorSystem;
             const resolvedColor = colorSystem ? colorSystem.toHex(layerColor) : layerColor;
             const hex = new THREE.Color(resolvedColor).getHex();
+            console.log('[COLOUR TEST 3] Material colour:', {
+                objectName: entity.name,
+                objectId: entity.id,
+                uuid: entity.uuid,
+                layer: entity.userData.layer,
+                objectType: entity.userData.type,
+                colorMode: entity.userData.colorMode,
+                propertyOverrides: entity.userData.propertyOverrides,
+                layerColor,
+                resolvedColor,
+                hex: '#' + hex.toString(16).padStart(6, '0')
+            });
             const effectiveLineweight = overrides.lineweight != null ? Number(overrides.lineweight) : Number(layer.lineweight);
             const effectiveLinetype = overrides.linetype || layer.linetype || 'Continuous';
             const linetypeFactor = Math.max(0.01, Number(overrides.linetypeFactor != null ? overrides.linetypeFactor : layer.linetypeFactor) || 1);
@@ -1048,6 +1154,13 @@
                         return replacement;
                     }
                     if (material.color) material.color.setHex(hex);
+
+                    console.log('[COLOUR TEST 4] Material after assignment:', {
+                        objectId: entity.id,
+                        uuid: entity.uuid,
+                        materialColor: '#' + material.color.getHex().toString(16).padStart(6, '0'),
+                        visible: entity.visible
+                    });
 
                     if (isLine) {
                         material.linewidth = effectiveLineweight || 1;

@@ -61,6 +61,11 @@
     }
     if (!Object.keys(overrides).length) delete object.userData.propertyOverrides;
     if (global.CAD && global.CAD.Dimension && global.CAD.Dimension.applyLayerState) {
+      console.log('[COLOUR TEST 2] Object property:', {
+          object: object.name,
+          color: values.color,
+          overrides: object.userData.propertyOverrides
+      });
       global.CAD.Dimension.applyLayerState(object);
     }
     // Keep the real material colour separate from the temporary selection
@@ -92,88 +97,35 @@
       if (activeRenderer) activeRenderer.render(context.getScene(), context.getCamera());
     }
   }
-  function applyCurrent(values) {
-    const normalized = normalize(values);
-    const objects = getSelected();
-    const context = getContext();
-    const selectedSet = new Set(objects);
-    // Capture the complete pre-edit state before touching userData/materials.
-    // The existing CAD history engine owns the Undo/Redo stacks.
-    const before = objects.length && context && typeof context.captureObjects === 'function'
-      ? context.captureObjects(objects) : null;
-    objects.forEach(object => applyToObject(object, normalized, selectedSet));
-    global.SafarEdgeCurrentObjectProperties = Object.assign({}, normalized);
-    if (objects.length && before && context && typeof context.recordModify === 'function') {
-      context.recordModify(objects, before);
-    }
-    refresh(objects);
-    return objects.length;
-  }
+  function applyCurrent(values, targetObjects) {
+      const normalized = normalize(values);
 
-  function ensureColorPicker() {
-    let dialog = global.document.getElementById('safar-cad-color-picker');
-    if (dialog) return dialog;
-    dialog = global.document.createElement('div');
-    dialog.id = 'safar-cad-color-picker';
-    dialog.style.cssText = 'position:fixed;inset:0;z-index:100000;display:none;align-items:center;justify-content:center;background:rgba(0,0,0,.62);font:12px Segoe UI,Arial,sans-serif;';
-    dialog.innerHTML = `<div style="width:min(650px,94vw);max-height:86vh;overflow:auto;background:#17212d;color:#e8f0f8;border:1px solid #60758a;border-radius:8px;box-shadow:0 18px 60px #000b;padding:14px">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px"><strong style="font-size:14px;letter-spacing:.04em">SAFAR EDGE COLOUR SELECTOR</strong><button type="button" data-close style="background:#33465a;color:white;border:1px solid #60758a;border-radius:4px;padding:5px 10px">Close</button></div>
-      <div style="display:flex;gap:6px;margin-bottom:10px"><button type="button" data-tab="aci" class="sec-tab">ACI INDEX COLOURS</button><button type="button" data-tab="true" class="sec-tab">TRUE COLOUR (RGB)</button></div>
-      <section data-pane="aci"><div style="color:#b9c9d8;margin:0 0 8px">AutoCAD-style indexed colour palette · ACI 1–255</div><div style="display:grid;grid-template-columns:64px 1fr;gap:10px;align-items:center;margin:0 0 10px;padding:8px;background:#0d151e;border:1px solid #405164;border-radius:5px"><div id="safaredge-aci-preview" style="height:48px;background:#ff0000;border:2px solid #fff;border-radius:3px;box-shadow:0 0 0 1px #000"></div><div><strong id="safaredge-aci-label">ACI 1 · #FF0000</strong><div id="safaredge-aci-rgb" style="color:#b9c9d8;margin-top:4px">RGB 255, 0, 0</div></div></div><div id="safaredge-aci-grid" style="display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:4px"></div></section>
-      <section data-pane="true" style="display:none"><div style="display:grid;grid-template-columns:110px 1fr;gap:12px;align-items:center"><div id="safaredge-true-preview" style="height:86px;border:2px solid #aab7c5;border-radius:5px;background:#00aaff"></div><div style="display:grid;gap:9px"><label>Choose RGB colour <input id="safaredge-true-input" type="color" value="#00aaff" style="width:100%;height:38px"></label><label>HEX value <input id="safaredge-true-hex" type="text" value="#00aaff" maxlength="7" style="width:100%;padding:7px;background:#0d151e;color:#fff;border:1px solid #60758a;border-radius:4px"></label></div></div><div style="color:#b9c9d8;margin-top:10px">24-bit True Color · 16.7 million RGB combinations</div></section>
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;border-top:1px solid #405164;padding-top:10px"><span id="safaredge-color-selected">Selected: #ffffff</span><button type="button" data-apply style="background:#087eaa;color:white;border:1px solid #46b9e6;border-radius:4px;padding:7px 18px;font-weight:700">Apply Colour</button></div>
-    </div>`;
-    global.document.body.appendChild(dialog);
-    const style=global.document.createElement('style');
-    style.textContent='#safar-cad-color-picker .sec-tab{background:#2a3a4c;color:#eaf3fc;border:1px solid #60758a;border-radius:4px;padding:7px 12px;cursor:pointer}#safar-cad-color-picker .sec-tab.active{background:#087eaa;border-color:#51c5ed}#safaredge-aci-grid button{min-width:0;aspect-ratio:1;border:1px solid #d3dce5;border-radius:2px;position:relative;cursor:pointer}#safaredge-aci-grid button:hover{outline:2px solid #fff;outline-offset:1px;z-index:1}#safaredge-aci-grid button small{position:absolute;left:1px;bottom:0;background:#0009;color:#fff;font:8px Arial;padding:1px 2px}';
-    global.document.head.appendChild(style);
-    const grid=dialog.querySelector('#safaredge-aci-grid');
-    const cs=global.SafarEdgeColorSystem;
-    if (!cs || typeof cs.getPalette !== 'function') {
-      throw new Error('SAFAR EDGE CAD Colour System did not load. Check cad-color-system.js in the Network tab.');
-    }
-    const palette=cs.getPalette();
-    let selected='#ff0000', selectedAci=1;
-    function rgbText(hex){const h=String(hex||'#000000').replace('#','');const n=parseInt(h,16)||0;return 'RGB '+((n>>16)&255)+', '+((n>>8)&255)+', '+(n&255);}
-    function setSelected(hex,aci){
-      selected=cs.normalizeHex(hex); selectedAci=aci==null?null:Number(aci);
-      const label=dialog.querySelector('#safaredge-color-selected');
-      label.textContent='Selected: '+selected.toUpperCase()+(selectedAci?' · ACI '+selectedAci:' · True Color');
-      dialog.querySelector('#safaredge-true-preview').style.backgroundColor=selected;
-      dialog.querySelector('#safaredge-true-input').value=selected;
-      dialog.querySelector('#safaredge-true-hex').value=selected;
-      dialog.querySelector('#safaredge-aci-preview').style.backgroundColor=selected;
-      dialog.querySelector('#safaredge-aci-label').textContent=(selectedAci?'ACI '+selectedAci:'True Color')+' · '+selected.toUpperCase();
-      dialog.querySelector('#safaredge-aci-rgb').textContent=rgbText(selected);
-      grid.querySelectorAll('button').forEach(b=>b.style.outline=(Number(b.dataset.aci)===selectedAci?'2px solid #ffffff':'none'));
-    }
-    for(let i=1;i<=255;i++){
-      const hex=palette[i];
-      if(!hex || !/^#[0-9a-f]{6}$/i.test(hex)) throw new Error('Invalid ACI palette entry '+i+': '+hex);
-      const b=global.document.createElement('button'); b.type='button'; b.dataset.aci=String(i);
-      b.style.backgroundColor=hex; b.title='ACI '+i+' · '+hex.toUpperCase(); b.setAttribute('aria-label','ACI '+i+' '+hex);
-      b.innerHTML='<small>'+i+'</small>'; b.addEventListener('click',()=>setSelected(hex,i)); grid.appendChild(b);
-    }
-    setSelected(palette[1],1);
-    dialog.querySelectorAll('[data-tab]').forEach(btn=>btn.addEventListener('click',()=>{dialog.querySelectorAll('[data-tab]').forEach(x=>x.classList.toggle('active',x===btn));dialog.querySelectorAll('[data-pane]').forEach(x=>x.style.display=x.dataset.pane===btn.dataset.tab?'':'none');}));
-    dialog.querySelector('[data-tab="aci"]').classList.add('active');
-    dialog.querySelector('#safaredge-true-input').addEventListener('input',e=>setSelected(e.target.value,null));
-    dialog.querySelector('#safaredge-true-hex').addEventListener('change',e=>{const h=cs?cs.normalizeHex(e.target.value):e.target.value;setSelected(h,null);});
-    dialog.querySelector('[data-close]').addEventListener('click',()=>dialog.style.display='none');
-    dialog.addEventListener('click',e=>{if(e.target===dialog)dialog.style.display='none';});
-    dialog.querySelector('[data-apply]').addEventListener('click',()=>{
-      const input=global.document.getElementById('sop-color');
-      const mode=global.document.getElementById('sop-color-mode');
-      if(input && mode){
-        mode.value='Custom'; input.disabled=false;
-        const open=global.document.getElementById('sop-color-open'); if(open) open.disabled=false;
-        input.value=selected; input.dataset.aci=selectedAci||'';
-        input.dispatchEvent(new Event('input',{bubbles:true}));
+      const objects = Array.isArray(targetObjects)
+          ? targetObjects
+          : getSelected();
+
+      const context = getContext();
+      const selectedSet = new Set(objects);
+
+      const before = objects.length && context &&
+          typeof context.captureObjects === 'function'
+          ? context.captureObjects(objects)
+          : null;
+
+      objects.forEach(object => {
+          applyToObject(object, normalized, selectedSet);
+      });
+
+      global.SafarEdgeCurrentObjectProperties =
+          Object.assign({}, normalized);
+
+      if (objects.length && before &&
+          context && typeof context.recordModify === 'function') {
+          context.recordModify(objects, before);
       }
-      dialog.style.display='none';
-    });
-    dialog._setSelected=setSelected;
-    return dialog;
+
+      refresh(objects);
+      return objects.length;
   }
 
   function getDisplayedLayerColor() {
@@ -192,23 +144,37 @@
 
     if (section) {
         const hasRequiredControls =
-            section.querySelector('#sop-color-mode') &&
-            section.querySelector('#sop-color') &&
-            section.querySelector('#sop-color-open') &&
-            section.querySelector('#sop-color-swatch');
+            global.document.getElementById('sop-color-mode') &&
+            global.document.getElementById('sop-color') &&
+            global.document.getElementById('sop-color-open') &&
+            global.document.getElementById('sop-color-swatch') &&
+            global.document.getElementById('sop-lineweight') &&
+            global.document.getElementById('sop-linetype') &&
+            global.document.getElementById('sop-factor');
 
         if (hasRequiredControls) {
-          if (section.parentElement !== host) {
-              host.appendChild(section);
-          }
+            if (section.parentElement !== host) {
+                host.appendChild(section);
+            }
 
-          // Refresh properties when the existing panel is reused.
-          refreshDisplay();
+            const ribbonHost = global.document.getElementById(
+                'safar-cad-ribbon-properties-host'
+            );
 
-          return section;
-      }
+            const generalRow = global.document.getElementById(
+                'sop-general-properties'
+            );
 
-        // Remove an incomplete old properties panel.
+            if (generalRow && ribbonHost &&
+                generalRow.parentElement !== ribbonHost) {
+                ribbonHost.appendChild(generalRow);
+            }
+
+            refreshDisplay();
+            return section;
+        }
+
+        // Remove only an incomplete properties section.
         section.remove();
         section = null;
     }
@@ -305,7 +271,7 @@
     }
     host.appendChild(section);
 
-    const $ = id => section.querySelector('#' + id);
+    const $ = id => global.document.getElementById(id);
     const read = () => {
         const colorMode = $('sop-color-mode');
         const colorInput = $('sop-color');
@@ -843,19 +809,13 @@
     addRebarRow({group:'Top distributor',dia:10,nos:6,cc:150,length:0});
     addRebarRow({group:'Bottom distributor',dia:10,nos:6,cc:150,length:0});
 
-    const currentPanel = () =>
-        global.document.getElementById('safar-object-properties');
-
     global.document.addEventListener('change', (event) => {
-        const panel = currentPanel();
-
-        if (!panel || !panel.contains(event.target)) return;
         if (event.target.id !== 'sop-color-mode') return;
 
-        const colorMode = panel.querySelector('#sop-color-mode');
-        const colorInput = panel.querySelector('#sop-color');
-        const colorOpen = panel.querySelector('#sop-color-open');
-        const colorSwatch = panel.querySelector('#sop-color-swatch');
+        const colorMode = global.document.getElementById('sop-color-mode');
+        const colorInput = global.document.getElementById('sop-color');
+        const colorOpen = global.document.getElementById('sop-color-open');
+        const colorSwatch = global.document.getElementById('sop-color-swatch');
 
         if (!colorMode || !colorInput || !colorOpen || !colorSwatch) {
             console.error('[SAFAR EDGE] Current colour controls missing');
@@ -864,7 +824,8 @@
 
         const custom = colorMode.value === 'Custom';
 
-        if (custom && (!colorInput.value || colorInput.value.toLowerCase() === '#ffffff')) {
+        if (custom && (!colorInput.value ||
+            colorInput.value.toLowerCase() === '#ffffff')) {
             colorInput.value = getDisplayedLayerColor();
         }
 
@@ -891,21 +852,60 @@
 
     if (colorOpenButton && colorInput) {
         colorOpenButton.addEventListener('click', () => {
-            const picker = ensureColorPicker();
 
-            if (!picker || typeof picker._setSelected !== 'function') {
-                console.error('[SAFAR EDGE] Colour picker could not be initialized.');
+            const palette = global.SafarEdgeLayerColourPalette;
+
+            if (!palette || typeof palette.open !== 'function') {
+                console.error(
+                    '[SAFAR EDGE] Existing colour palette is not loaded.'
+                );
                 return;
             }
 
-            const cs = global.SafarEdgeColorSystem;
-            const rawColor = colorInput.value || '#ffffff';
-            const hex = cs ? cs.normalizeHex(rawColor) : rawColor;
+            // Preserve the original selection before opening the palette.
+            const selectedAtOpen = getSelected().slice();
 
-            picker.style.display = 'flex';
-            picker._setSelected(
-                hex,
-                Number(colorInput.dataset.aci) || null
+            const currentColor =
+                colorInput.value || getDisplayedLayerColor();
+
+            palette.open(
+                colorOpenButton,
+                currentColor,
+                (chosenColor) => {
+                    console.log('[COLOUR TEST 1] Palette returned:', chosenColor);
+                    colorInput.value = chosenColor;
+                    colorInput.dataset.aci = '';
+
+                    $('sop-color-mode').value = 'Custom';
+                    colorInput.disabled = false;
+                    colorOpenButton.disabled = false;
+
+                    if (colorSwatch) {
+                        colorSwatch.style.background = chosenColor;
+                    }
+
+                    const values = read();
+
+                    // Apply to the objects selected before opening the palette.
+                    if (selectedAtOpen.length) {
+                        const count = applyCurrent(
+                            values,
+                            selectedAtOpen
+                        );
+
+                        $('sop-count').textContent =
+                            count + ' SELECTED';
+
+                        $('sop-status').textContent =
+                            'Custom colour applied to ' +
+                            count + ' selected object(s).';
+                    } else {
+                        // No selection: retain the existing current-layer behaviour.
+                        update('sop-color');
+                    }
+
+                    refreshDisplay();
+                }
             );
         });
     }
@@ -934,7 +934,8 @@
   function refreshDisplay() {
     const section = global.document.getElementById('safar-object-properties');
     if (!section) return;
-    const $ = id => section.querySelector('#' + id);
+
+    const $ = id => global.document.getElementById(id);
     const selected = getSelected();
     const dim = global.CAD && global.CAD.Dimension;
     const layerName = selected.length ? String((selected[0].userData || {}).layer || '0')
