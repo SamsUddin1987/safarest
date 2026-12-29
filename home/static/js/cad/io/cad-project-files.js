@@ -604,7 +604,13 @@
 
             spreadsheet: {
                 sheets: getSpreadsheetSheets()
-            }
+            },
+
+            // SAFAR EDGE Structural Component Library
+            componentLibrary: global.SafarEdgeComponentLibrary &&
+                typeof global.SafarEdgeComponentLibrary.getData === 'function'
+                ? global.SafarEdgeComponentLibrary.getData()
+                : null
         };
     }
 
@@ -892,14 +898,99 @@
                         object.userData.dimensionData &&
                         global.CAD.Dimension &&
                         typeof global.CAD.Dimension.refreshEntity === 'function') {
+
+                        // Preserve the saved, manually stretched extension geometry.
+                        const savedExtension = object.children.find(child =>
+                            child.userData && child.userData.isDimensionExtension
+                        );
+
+                        const savedExtensionState = savedExtension?.geometry
+                            ? {
+                                geometry: savedExtension.geometry.clone(),
+                                position: savedExtension.position.clone(),
+                                quaternion: savedExtension.quaternion.clone(),
+                                scale: savedExtension.scale.clone()
+                            }
+                            : null;
+
+                        // Preserve independently positioned dimension text.
+                        // Sprite position is stored relative to the dimension entity.
+                        const savedText = object.children.find(child =>
+                            child.userData && child.userData.isDimensionText
+                        );
+
+                        const savedTextState = savedText
+                            ? {
+                                position: savedText.position.clone(),
+                                quaternion: savedText.quaternion.clone(),
+                                scale: savedText.scale.clone()
+                            }
+                            : null;
+
                         try {
+                            // Make the saved local text position available to refreshEntity().
+                            if (savedTextState && object.userData.dimensionData) {
+                                object.userData.dimensionData.textPosition =
+                                    savedTextState.position.toArray();
+                            }
+
                             global.CAD.Dimension.refreshEntity(object, false);
                             dimensionCount++;
+
+                            // Restore the saved extension geometry after dimension rebuilding.
+                            if (savedExtensionState) {
+                                const restoredExtension = object.children.find(child =>
+                                    child.userData && child.userData.isDimensionExtension
+                                );
+
+                                if (restoredExtension) {
+                                    if (restoredExtension.geometry) {
+                                        restoredExtension.geometry.dispose();
+                                    }
+
+                                    restoredExtension.geometry = savedExtensionState.geometry;
+                                    restoredExtension.position.copy(savedExtensionState.position);
+                                    restoredExtension.quaternion.copy(savedExtensionState.quaternion);
+                                    restoredExtension.scale.copy(savedExtensionState.scale);
+                                    restoredExtension.updateMatrix();
+                                    restoredExtension.updateMatrixWorld(true);
+
+                                    // Ownership transferred to the restored extension.
+                                    savedExtensionState.geometry = null;
+                                }
+                            }
+
+                            // Restore the independently positioned text sprite.
+                            if (savedTextState) {
+                                const restoredText = object.children.find(child =>
+                                    child.userData && child.userData.isDimensionText
+                                );
+
+                                if (restoredText) {
+                                    restoredText.position.copy(savedTextState.position);
+                                    restoredText.quaternion.copy(savedTextState.quaternion);
+                                    restoredText.scale.copy(savedTextState.scale);
+
+                                    restoredText.updateMatrix();
+                                    restoredText.updateMatrixWorld(true);
+
+                                    // Keep the saved local position as authoritative metadata.
+                                    object.userData.dimensionData.textPosition =
+                                        savedTextState.position.toArray();
+                                }
+                            }
+
+                            object.updateMatrixWorld(true);
+
                         } catch (error) {
                             console.warn(
                                 'SAFAR EDGE: Could not refresh one saved dimension:',
                                 error
                             );
+                        } finally {
+                            if (savedExtensionState?.geometry) {
+                                savedExtensionState.geometry.dispose();
+                            }
                         }
                     }
                     restoredCount++;
@@ -961,6 +1052,24 @@
             context.setToolName('select');
             restoreCadCrosshairCursor();
             restoreSpreadsheet(data.spreadsheet.sheets);
+
+            // Restore the Structural Component Library saved inside the .est project.
+            if (
+                global.SafarEdgeComponentLibrary &&
+                typeof global.SafarEdgeComponentLibrary.setData === 'function'
+            ) {
+                if (data.componentLibrary) {
+                    global.SafarEdgeComponentLibrary.setData(
+                        data.componentLibrary
+                    );
+                } else {
+                    // Compatibility with older .est projects.
+                    // Older projects do not contain Structural Component Library data.
+                    global.SafarEdgeComponentLibrary.reset({
+                        silent: true
+                    });
+                }
+            }
 
             if (global.SafarEdgeSplitView &&
                 typeof global.SafarEdgeSplitView.restoreProjectSettings === 'function') {
@@ -1630,6 +1739,17 @@
 
         const context = getContext();
 
+        // A new project must not inherit the previous project's
+        // Structural Component Library.
+        if (
+            global.SafarEdgeComponentLibrary &&
+            typeof global.SafarEdgeComponentLibrary.reset === 'function'
+        ) {
+            global.SafarEdgeComponentLibrary.reset({
+                silent: true
+            });
+        }
+
         context.clearSelection();
 
         context.getObjects().forEach(function (object) {
@@ -1680,6 +1800,48 @@
             autoSaveDebounceTimer = null;
             autoSaveProject();
         }, delay);
+    }
+
+    // -------------------------------------------------
+    // STRUCTURAL COMPONENT LIBRARY PROJECT PERSISTENCE
+    // -------------------------------------------------
+
+    function bindComponentLibraryChanges() {
+        const library = global.SafarEdgeComponentLibrary;
+
+        if (
+            !library ||
+            typeof library.getData !== 'function'
+        ) {
+            console.warn(
+                'SAFAR EDGE: Structural Component Library is not available.'
+            );
+            return false;
+        }
+
+        if (global.__safarEdgeComponentLibraryProjectListenerBound) {
+            return true;
+        }
+
+        global.addEventListener(
+            'safar:component-library-changed',
+            function (event) {
+                if (
+                    event.detail &&
+                    event.detail.libraryId === library.libraryId
+                ) {
+                    markDirty();
+                }
+            }
+        );
+
+        global.__safarEdgeComponentLibraryProjectListenerBound = true;
+
+        console.info(
+            'SAFAR EDGE: Structural Component Library AutoSave connected.'
+        );
+
+        return true;
     }
 
     function markDirty() {
@@ -2184,6 +2346,9 @@
     //    local recovery snapshot, camera and viewport exactly as before.
     global.addEventListener('load', async function () {
         try {
+            // The library script loads after this project-files script.
+            // By the window load event, all scripts are available.
+            bindComponentLibraryChanges();
             if (freshHomeLaunchRequested) {
                 startupMode = 'fresh-home-launch';
                 // newProject() clears the prior active recovery state and

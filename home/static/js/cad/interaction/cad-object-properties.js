@@ -955,17 +955,29 @@
             ? (overrides.lineweight != null
                 ? String(overrides.lineweight)
                 : String(layer.lineweight != null ? layer.lineweight : 'ByLayer'))
-            : String(currentDefaults.lineweight || 'ByLayer'),
+            : (
+                currentDefaults.lineweight === 'ByLayer'
+                    ? String(layer.lineweight != null ? layer.lineweight : 'ByLayer')
+                    : String(currentDefaults.lineweight || 'ByLayer')
+            ),
 
         linetype: selected.length
             ? (overrides.linetype || layer.linetype || 'Continuous')
-            : (currentDefaults.linetype || 'ByLayer'),
+            : (
+                currentDefaults.linetype === 'ByLayer'
+                    ? (layer.linetype || 'Continuous')
+                    : (currentDefaults.linetype || 'ByLayer')
+            ),
 
         linetypeFactor: selected.length
             ? (overrides.linetypeFactor != null
                 ? String(overrides.linetypeFactor)
                 : String(layer.linetypeFactor != null ? layer.linetypeFactor : 1))
-            : String(currentDefaults.linetypeFactor || 1)
+            : (
+                currentDefaults.linetypeFactor === 'ByLayer'
+                    ? String(layer.linetypeFactor != null ? layer.linetypeFactor : 1)
+                    : String(currentDefaults.linetypeFactor || 1)
+            )
     };
     if ($('sop-lineweight')) $('sop-lineweight').value = ['ByLayer','0.13','0.18','0.25','0.35','0.50','0.70','1.00','1.40','2.00'].includes(effective.lineweight) ? effective.lineweight : 'ByLayer';
     if ($('sop-linetype')) $('sop-linetype').value = ['ByLayer','Continuous','Dashed','Hidden','Center','Dotted'].includes(effective.linetype) ? effective.linetype : 'ByLayer';

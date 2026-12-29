@@ -6,6 +6,8 @@
 {% block title %}{{ tool_title }} | SafarEdge{% endblock %}
 
 {% block extra_css %}
+<link rel="stylesheet" href="{% static 'css/cad-layer-color-palette.css' %}?v=20261226-layer-palette-1">
+
 <style>
     .app-workspace {
         display: flex;
@@ -784,17 +786,31 @@
 
                     </div>
                 </div>
-
+                
                 <!-- 6. INSERT -->
                 <div class="cad-menu">
-                    <button class="cad-menu-trigger" type="button">Insert</button>
+                    <button class="cad-menu-trigger" type="button">
+                        Table
+                    </button>
+
                     <div class="cad-menu-panel">
-                        <button class="cad-menu-item" disabled>Block</button>
-                        <button class="cad-menu-item" disabled>Insert Block</button>
-                        <button class="cad-menu-item" disabled>External Reference</button>
-                        <button class="cad-menu-item" disabled>Image</button>
-                        <button class="cad-menu-item" disabled>PDF Underlay</button>
-                        <button class="cad-menu-item" disabled>Table</button>
+
+                        <!-- Dynamic Component Category Tables -->
+                        <div id="safar-component-table-menu-items">
+                        </div>
+
+                        <hr>
+
+                        <button class="cad-menu-item" type="button"
+                            onclick="window.SafarEdgeComponentLibraryManager.openLevelManager()">
+                            Floor / Level Manager
+                        </button>
+
+                        <button class="cad-menu-item" type="button"
+                            onclick="window.SafarEdgeComponentLibraryManager.openCategoryManager()">
+                            Component Library Manager
+                        </button>
+
                     </div>
                 </div>
 
@@ -972,8 +988,11 @@
 <script src="{% static 'js/cad/commands/modify/join.js' %}?v=20261123-5"></script>
 <script src="{% static 'js/cad/commands/modify/explode.js' %}?v=20261123-5"></script>
 
+<!-- INDEPENDENT LAYER COLOUR PALETTE -->
+<script src="{% static 'js/cad/core/cad-layer-color-palette.js' %}?v=20261226-layer-palette-4-custom-polish"></script>
+
 <!-- DIMENSION ENGINE & STYLES -->
-<script src="{% static 'js/cad/core/cad-dimension-engine.js' %}?v=20261218-layer-linetype-render-3"></script>
+<script src="{% static 'js/cad/core/cad-dimension-engine.js' %}?v=20261226-layer-ribbon-refresh-2"></script>
 <script src="{% static 'js/cad/commands/dimension/dimension-tools-common.js' %}?v=20261207-dimension-plane-2"></script>
 <script src="{% static 'js/cad/commands/dimension/dim-linear.js' %}?v=20261123-5"></script>
 <script src="{% static 'js/cad/commands/dimension/dim-aligned.js' %}?v=20261123-5"></script>
@@ -993,7 +1012,7 @@
 <script src="{% static 'js/cad/interaction/cad-interaction.js' %}?v=20261213-surface-plane-first-pick-1"></script>
 <script src="{% static 'js/cad/interaction/cad-snapping.js' %}?v=20261221-measure-popup-workingarea-2"></script>
 
-<script src="{% static 'js/cad/interaction/cad-object-properties.js' %}?v=20261222-measurement-sections-layout-3"></script>
+<script src="{% static 'js/cad/interaction/cad-object-properties.js' %}?v=20261226-layer-ribbon-refresh-2"></script>
 
 <!-- HISTORY -->
 <script src="{% static 'js/cad/history/cad-history-view.js' %}?v=20261218-layer-linetype-render-3"></script>
@@ -1030,12 +1049,22 @@
 <script src="{% static 'js/cad/io/cad-pdf-import.js' %}?v=20261223-pdf04-deferred-stream-progress-1"></script>
 
 <!-- NATIVE PROJECT FILE SYSTEM -->
-<script src="{% static 'js/cad/io/cad-project-files.js' %}?v=20261223-clear-stale-sheet-copy-1"></script>
+<script src="{% static 'js/cad/io/cad-project-files.js' %}?v=20261226-component-library-project-persistence-1"></script>
+
+<!-- SAFAR EDGE STRUCTURAL COMPONENT LIBRARY DATA ENGINE -->
+<script src="{% static 'js/cad/core/cad-component-library.js' %}?v=20261226-component-library-stage1-1"></script>
+
+<!-- SAFAR EDGE COMPONENT LIBRARY MANAGER -->
+<script src="{% static 'js/cad/core/cad-component-library-manager.js' %}?v=20261227-manager-final-layout-1"></script>
+
+<!-- SAFAR EDGE MODEL-SPACE COMPONENT TABLE -->
+<script src="{% static 'js/cad/core/cad-component-table.js' %}?v=20261227-component-library-integration-2"></script>
+
 <!-- CAD CLOSED-POLYLINE MEASUREMENT TAKEOFF -->
 <script src="{% static 'js/cad/io/cad-grid-system.js' %}?v=20261221-grid-bubble-move-sync-1"></script>
 <script src="{% static 'js/cad/io/cad-measurement-takeoff.js' %}?v=20261223-user-requested-tmt-cc-1"></script>
 <script src="{% static 'js/cad/interaction/cad-split-view.js' %}?v=20261126-split-2"></script>
-<script src="{% static 'js/cad/interaction/cad-3d-modeling.js' %}?v=20261221-slab-column-clip-runtime-diagnostic-3"></script>
+<script src="{% static 'js/cad/interaction/cad-3d-modeling.js' %}?v=20261226-layer-ribbon-refresh-2"></script>
 <script src="{% static 'js/cad/io/cad-shuttering-takeoff.js' %}?v=20261213-shuttering-phase-1"></script>
 <script src="{% static 'js/cad/io/cad-shuttering-detailed-takeoff.js' %}?v=20261221-rcc-slab-beam-wall-contact-worldbounds-5"></script>
 
@@ -1147,6 +1176,57 @@ window.safarRecordCadMeasurements = function (selectionMode) {
     }
 };
 
+// ============================================
+// DYNAMIC COMPONENT TABLE MENU
+// ============================================
+
+window.refreshSafarComponentTableMenu = function () {
+    const host = document.getElementById(
+        'safar-component-table-menu-items'
+    );
+
+    const library = window.SafarEdgeComponentLibrary;
+    const table = window.SafarEdgeComponentTable;
+
+    if (!host || !library || !table) return;
+
+    const data = library.getData();
+    const categories = data.categories || [];
+
+    host.innerHTML = '';
+
+    categories.forEach(category => {
+        const item = document.createElement('button');
+
+        item.type = 'button';
+        item.className = 'cad-menu-item';
+        item.textContent = category.name + ' Table';
+
+        item.addEventListener('click', function (event) {
+            event.stopPropagation();
+
+            // Close all CAD menus before opening table settings.
+            document.querySelectorAll(
+                '.cad-menu.open, .cad-menu-sub.open'
+            ).forEach(function (menu) {
+                menu.classList.remove('open');
+            });
+
+            table.openSettings(category.categoryId);
+        });
+
+        host.appendChild(item);
+    });
+};
+
+// Refresh when a category is added, renamed or removed.
+window.addEventListener(
+    'safar:component-library-changed',
+    function () {
+        window.refreshSafarComponentTableMenu();
+    }
+);
+
 document.addEventListener("DOMContentLoaded", function() {
     // CAD MAIN MENU CLICK HANDLING
     document.querySelectorAll('.cad-menu-trigger').forEach(function(trigger) {
@@ -1225,6 +1305,8 @@ document.addEventListener("DOMContentLoaded", function() {
             });
         });
     });
+
+    window.refreshSafarComponentTableMenu();
 
     // Initialize CAD Viewer
     if (typeof initCADViewer === "function") {

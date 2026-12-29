@@ -1275,25 +1275,15 @@
             if (selected.length) {
                 assignSelectedObjectsToLayer(value);
             } else if (CAD.Dimension && CAD.Dimension.setCurrentLayer(value)) {
-                if (global.SafarEdgeProjectFiles) {
-                    global.SafarEdgeProjectFiles.markDirty();
-                }
 
-                // Changing the current layer resets the drawing colour mode.
-                // A new current layer starts in ByLayer mode.
+                // A new current layer starts in ByLayer colour mode.
                 global.SafarEdgeCurrentObjectProperties =
                     global.SafarEdgeCurrentObjectProperties || {};
 
                 global.SafarEdgeCurrentObjectProperties.color = 'ByLayer';
                 delete global.SafarEdgeCurrentObjectProperties.colorIndex;
 
-                // Refresh the ribbon after the current layer has changed.
-                refreshObjectLayerOptions();
-
-                if (global.SafarEdgeObjectProperties &&
-                    typeof global.SafarEdgeObjectProperties.refresh === 'function') {
-                    global.SafarEdgeObjectProperties.refresh();
-                }
+                // setCurrentLayer() dispatches the common refresh event.
             }
         });
 
@@ -5143,6 +5133,17 @@
         getMaterialPresets: () => Object.keys(MATERIAL_PRESETS).map(name => ({ name, color: MATERIAL_PRESETS[name].color })),
         applyLayerMaterial: (object, name) => !!(MATERIAL_PRESETS[name] && object && object.isMesh && applyPresetToObject(object, name))
     };
+
+    // Refresh only the CAD ribbon when the current layer changes in Layer Manager.
+    // Do not rebuild the CAD workspace or force a browser/page refresh.
+    global.addEventListener('safar:current-layer-changed', () => {
+        refreshObjectLayerOptions();
+
+        if (global.SafarEdgeObjectProperties &&
+            typeof global.SafarEdgeObjectProperties.refresh === 'function') {
+            global.SafarEdgeObjectProperties.refresh();
+        }
+    });
 
     // CAD canvas is initialized by the workspace after this script loads.
     global.addEventListener('load', initialize, { once: true });

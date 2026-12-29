@@ -1,0 +1,110 @@
+/* SAFAR EDGE original compact colour palette and advanced colour dialog */
+.safar-layer-colour-button{display:inline-flex;align-items:center;gap:6px;min-width:96px;height:27px;padding:3px 7px;border:1px solid #697482;border-radius:4px;background:#252a32;color:#edf1f6;font:11px Arial,sans-serif;cursor:pointer}
+.safar-layer-colour-button:hover{border-color:#78baff;background:#303946}
+.safar-layer-colour-chip{width:17px;height:17px;flex:0 0 17px;border:1px solid #8793a1;border-radius:2px;background:var(--safar-layer-colour,#fff)}
+.safar-layer-colour-value{font-variant-numeric:tabular-nums}
+.secp-popup{position:fixed;z-index:1000000;box-sizing:border-box;width:212px;padding:5px 6px 4px;border:1px solid #777;border-radius:5px;background:#303030;color:#f4f4f4;box-shadow:0 4px 12px #0009;font:11px/1.2 Arial,sans-serif}
+.secp-section-title{height:19px;padding:1px 2px 2px;font-size:12px;font-weight:700;color:#f3f3f3}
+.secp-theme-grid{display:grid;grid-template-columns:repeat(10,1fr);gap:2px;padding-bottom:5px}
+.secp-theme-column{display:grid;grid-template-rows:repeat(10,14px);gap:1px;min-width:0}
+.secp-swatch{display:block;box-sizing:border-box;width:100%;height:100%;min-width:0;min-height:0;padding:0;border:1px solid #777;background:#fff;cursor:pointer}
+.secp-swatch:hover,.secp-swatch:focus-visible{outline:2px solid #fff;outline-offset:1px;position:relative;z-index:2}
+.secp-standard-grid{display:grid;grid-template-columns:repeat(10,1fr);grid-auto-rows:16px;gap:3px;padding:1px 0 5px}
+.secp-no-fill{display:block;width:calc(100% + 12px);height:23px;margin:0 -6px 2px;border:0;border-top:1px solid #555;border-bottom:1px solid #555;background:#393939;color:#eee;text-align:center;font:11px Arial,sans-serif}
+.secp-no-fill:disabled{opacity:1;cursor:help}
+.secp-more{display:flex;align-items:center;gap:8px;width:100%;height:25px;padding:2px 4px;border:0;background:transparent;color:#f2f2f2;text-decoration:underline;text-align:left;font:11px Arial,sans-serif;cursor:pointer}
+.secp-more:hover{background:#454545}
+.secp-wheel-icon{display:inline-block;width:18px;height:18px;border:1px solid #999;border-radius:50%;background:conic-gradient(#e33,#e90,#ed3,#4b5,#3bc,#36c,#93c,#d4c,#e33)}
+.secp-dialog-backdrop{position:fixed;inset:0;z-index:1000001;display:flex;align-items:center;justify-content:center;background:#0002;font:12px Arial,sans-serif}
+.secp-dialog{position:relative;box-sizing:border-box;width:354px;min-height:420px;padding:8px 10px 10px;border:1px solid #858585;border-radius:7px;background:#f1f1f1;color:#111;box-shadow:0 12px 35px #0006}
+.secp-dialog-title{display:flex;align-items:center;justify-content:space-between;height:23px;margin:-2px -2px 8px;font-size:13px}
+.secp-window-close{width:27px;height:24px;border:0;background:transparent;color:#333;font-size:20px;cursor:pointer}
+.secp-tabs{display:flex;gap:3px;margin-bottom:8px}
+.secp-tabs button{height:27px;padding:3px 13px;border:1px solid #d5d5d5;border-bottom-color:#aaa;border-radius:4px 4px 0 0;background:#e9e9e9;color:#222;font:12px Arial,sans-serif;cursor:pointer}
+.secp-tabs button.active{background:#fafafa;border-color:#aaa}
+.secp-tab-standard,.secp-tab-custom{min-height:265px}
+.secp-colors-label{margin:3px 0 2px 4px}
+.secp-spectrum{display:block;width:100%;height:218px;object-fit:contain;cursor:crosshair}
+.secp-gray-row{display:grid;grid-template-columns:repeat(11,1fr);gap:3px;width:83%;height:23px;margin:0 0 4px 5px}
+.secp-preview-row{display:flex;justify-content:flex-end;align-items:flex-end;gap:8px;min-height:67px;padding:4px 4px 2px;border-top:1px solid #ddd}
+.secp-preview-box{display:flex;flex-direction:column;align-items:center;gap:4px;width:65px;font-size:11px}
+.secp-preview-box i{display:block;width:54px;height:54px;border:1px solid #999;background:#fff}
+.secp-dialog-actions{position:absolute;top:13px;right:10px;display:flex;flex-direction:column;gap:8px}
+.secp-dialog-actions button{width:100px;height:29px;border:1px solid #aaa;border-radius:4px;background:#fafafa;color:#111;font:12px Arial,sans-serif;cursor:pointer}
+.secp-dialog-actions .secp-ok{border-color:#6b9ed0;background:#fff}
+.secp-dialog-actions button:hover{background:#e7f1fb}
+.secp-tab-custom{padding:13px 7px}
+.secp-custom-fields{display:flex;flex-direction:column;gap:13px;width:245px}
+.secp-custom-fields label{display:grid;grid-template-columns:90px 1fr;align-items:center;gap:8px;font-size:12px}
+.secp-custom-fields input[type=text]{height:24px;padding:2px 6px;border:1px solid #aaa;border-radius:3px;font:12px monospace}
+.secp-custom-fields input[type=range]{width:100%}
+.secp-rgb-readout{margin-left:98px;color:#444;font:11px monospace}
+
+/* Custom tab only: keep the Standard tab's original V2 hexagonal palette unchanged. */
+.secp-dialog{width:354px;min-height:420px}
+.secp-tab-custom{min-height:265px;padding:4px 2px}
+.secp-custom-workspace{display:flex;flex-direction:column;gap:8px;width:100%}
+.secp-custom-field-wrap{display:flex;align-items:stretch;gap:9px;height:143px;padding:2px 4px}
+.secp-custom-field{display:block;width:calc(100% - 25px);height:138px;border:1px solid #aaa;cursor:crosshair}
+.secp-custom-brightness{writing-mode:vertical-lr;direction:rtl;width:17px;height:138px;margin:0;accent-color:#555;cursor:pointer}
+.secp-model-row{display:flex;align-items:center;gap:10px;font-size:11px;color:#222}
+.secp-color-model{height:25px;min-width:118px;padding:2px 5px;border:1px solid #aaa;border-radius:2px;background:#fff;color:#111;font:12px Arial,sans-serif}
+.secp-custom-values{display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;padding:1px 5px}
+.secp-custom-values label{display:grid;grid-template-columns:48px minmax(0,1fr);align-items:center;gap:5px;color:#222;font-size:11px}
+.secp-custom-values input{box-sizing:border-box;width:100%;height:24px;padding:2px 5px;border:1px solid #aaa;border-radius:2px;background:#fff;color:#111;font:12px Arial,sans-serif}
+.secp-preview-row{min-height:67px}
+@media(max-width:390px){.secp-dialog{width:calc(100vw - 16px)}}
+
+/* Refined Custom tab layout: wider spectrum, balanced RGB fields and previews.
+   The Standard tab retains its existing dimensions and appearance. */
+.secp-dialog.secp-custom-mode{
+  width:440px;min-height:530px;padding:9px 12px 12px;
+  border-color:#858b94;border-radius:7px;background:#f4f5f6;
+  box-shadow:0 14px 38px #0005;
+}
+.secp-dialog.secp-custom-mode .secp-dialog-title{height:25px;margin-bottom:9px;font-size:13px;font-weight:600}
+.secp-dialog.secp-custom-mode .secp-tabs{margin-bottom:10px}
+.secp-dialog.secp-custom-mode .secp-tab-custom{min-height:0;padding:4px 7px 7px}
+.secp-dialog.secp-custom-mode .secp-custom-workspace{gap:11px}
+.secp-dialog.secp-custom-mode .secp-custom-field-wrap{
+  height:174px;gap:12px;padding:0 1px;
+}
+.secp-dialog.secp-custom-mode .secp-custom-field{
+  width:calc(100% - 29px);height:172px;border:1px solid #aeb4bc;
+  border-radius:2px;box-shadow:inset 0 0 0 1px #ffffff55;
+}
+.secp-dialog.secp-custom-mode .secp-custom-brightness{
+  width:17px;height:172px;accent-color:#626b75;
+}
+.secp-dialog.secp-custom-mode .secp-model-row{
+  gap:12px;font-size:12px;color:#30343a;
+}
+.secp-dialog.secp-custom-mode .secp-color-model{
+  min-width:148px;height:29px;border-color:#aeb4bc;border-radius:3px;
+  font-size:12px;
+}
+.secp-dialog.secp-custom-mode .secp-custom-values{
+  grid-template-columns:1fr 1fr;gap:9px 15px;padding:1px 2px;
+}
+.secp-dialog.secp-custom-mode .secp-custom-values label{
+  grid-template-columns:58px minmax(0,1fr);gap:7px;font-size:12px;color:#30343a;
+}
+.secp-dialog.secp-custom-mode .secp-custom-values input{
+  height:30px;padding:3px 8px;border-color:#aeb4bc;border-radius:3px;
+  font-size:13px;box-shadow:inset 0 1px 2px #0000000a;
+}
+.secp-dialog.secp-custom-mode .secp-preview-row{
+  min-height:92px;margin-top:7px;padding:8px 5px 2px;border-top:1px solid #d5d9de;
+}
+.secp-dialog.secp-custom-mode .secp-preview-box{width:78px;gap:5px;font-size:12px;color:#3c4148}
+.secp-dialog.secp-custom-mode .secp-preview-box i{
+  width:66px;height:66px;border:1px solid #9da5ae;border-radius:2px;
+}
+.secp-dialog.secp-custom-mode .secp-dialog-actions{top:12px;right:12px;gap:9px}
+.secp-dialog.secp-custom-mode .secp-dialog-actions button{
+  width:112px;height:34px;border-radius:4px;font-size:12px;
+}
+@media(max-width:470px){
+  .secp-dialog.secp-custom-mode{width:calc(100vw - 16px)}
+  .secp-dialog.secp-custom-mode .secp-custom-values{gap:7px}
+}

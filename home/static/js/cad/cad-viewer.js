@@ -2136,47 +2136,58 @@ function pasteCadObjects() {
 
 function translateCadObjects(objects, dx, dy) {
     objects.forEach(obj => {
-        // A dimension is a compound entity. Its line geometry is on the root,
-        // while arrowheads and text are children. Translate every geometry and
-        // every Sprite position so the complete annotation moves as one unit.
-        const translateTree = node => {
+        if (!obj) return;
+
+        const dimension = obj.userData?.dimensionData;
+
+        if (dimension) {
+            // Move the complete dimension object.
+            // This keeps line, arrows and text synchronized.
+            obj.position.x += dx;
+            obj.position.y += dy;
+
+            // Update saved dimension coordinates.
+            [
+                'p1', 'p2', 'location',
+                'vertex', 'ray1', 'ray2',
+                'arcPoint', 'center', 'point',
+                'workPlaneOrigin'
+            ].forEach(key => {
+                const p = dimension[key];
+
+                if (!Array.isArray(p)) return;
+
+                p[0] += dx;
+                p[1] += dy;
+            });
+
+            obj.updateMatrixWorld(true);
+            return;
+        }
+
+        // Preserve existing translation behaviour for ordinary CAD objects.
+        obj.traverse(node => {
             if (node.geometry) {
                 node.geometry.translate(dx, dy, 0);
                 node.geometry.computeBoundingSphere();
-                if (node.geometry.computeBoundingBox) node.geometry.computeBoundingBox();
+
+                if (node.geometry.computeBoundingBox) {
+                    node.geometry.computeBoundingBox();
+                }
             }
+
             if (node.isSprite) {
                 node.position.x += dx;
                 node.position.y += dy;
             }
-            node.children.forEach(translateTree);
-        };
-        translateTree(obj);
+        });
 
-        // Keep CAD metadata synchronized on the top-level entity.
-        if (obj.userData && obj.userData.center) {
-            obj.userData.center.x += dx;
-            obj.userData.center.y += dy;
-        }
-        if (obj.userData && Array.isArray(obj.userData.points)) {
-            obj.userData.points.forEach(point => {
-                point.x += dx;
-                point.y += dy;
-            });
-        }
-        if (obj.userData && Array.isArray(obj.userData.p1)) {
-            obj.userData.p1[0] += dx;
-            obj.userData.p1[1] += dy;
-        }
-        if (obj.userData && Array.isArray(obj.userData.p2)) {
-            obj.userData.p2[0] += dx;
-            obj.userData.p2[1] += dy;
-        }
-        if (obj.userData && Array.isArray(obj.userData.location)) {
-            obj.userData.location[0] += dx;
-            obj.userData.location[1] += dy;
-        }
+        obj.updateMatrixWorld(true);
     });
+
+    if (window.CADSnapping?.invalidate) {
+        window.CADSnapping.invalidate();
+    }
 }
 
 function updateMovePreview(pt) {

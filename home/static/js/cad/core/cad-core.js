@@ -444,9 +444,159 @@ function getSelectionGripDescriptors(object) {
     object.updateMatrixWorld(true);
     const data = object.userData || {};
     const descriptors = [];
-    // Dimensions are edited through DIMEDIT/DIMSTYLE. 3D solids receive a
-    // camera-facing centre grip so they can be repositioned in ISO as well.
-    if (data.type === 'dimension') return descriptors;
+    // Dimension grips are driven by the authoritative associative metadata.
+    // The dimension engine rebuilds the rendered geometry after a defining
+    // point changes, so text, arrows, extension lines and measured values stay
+    // synchronized instead of editing the display geometry directly.
+    if (data.type === 'dimension') {
+        const meta = data.dimensionData || {};
+        const textSprite = object.children.find(child =>
+            child.userData && child.userData.isDimensionText
+        );
+
+        if (textSprite) {
+            // Grip overlay uses world coordinates. Follow the actual text sprite
+            // through parent movement, rotation, scaling and copy operations.
+            const textPoint = textSprite.getWorldPosition(
+                new THREE.Vector3()
+            );
+
+            descriptors.push({
+                object,
+                kind: 'dimension-text',
+                label: 'Dimension text position',
+                point: textPoint
+            });
+        }
+
+        const addDimensionGrip = (key, label) => {
+            const value = meta[key];
+
+            if (!Array.isArray(value) || value.length < 2) return;
+
+            const point = new THREE.Vector3(
+                Number(value[0]),
+                Number(value[1]),
+                Number(value[2] || 0)
+            );
+
+            if (![point.x, point.y, point.z].every(Number.isFinite)) return;
+
+            descriptors.push({
+                object,
+                kind: 'dimension-anchor',
+                key,
+                label,
+                point
+            });
+        };
+
+        const dimensionType = String(
+            meta.type || data.dimensionType || ''
+        ).toLowerCase();
+
+        switch (dimensionType) {
+            case 'linear':
+            case 'aligned':
+                // Two independent extension-line free-end grips.
+                // Extension geometry vertices: [e1, e2, e3, e4].
+                // Free tips are e2 (index 1) and e4 (index 3).
+                const extensionEntity = object.children.find(child =>
+                    child.userData && child.userData.isDimensionExtension
+                );
+
+                const extensionAttribute = extensionEntity &&
+                    extensionEntity.geometry &&
+                    extensionEntity.geometry.getAttribute('position');
+
+                if (extensionAttribute && extensionAttribute.count >= 4) {
+                    [
+                        { vertexIndex: 0, label: 'First extension-line free end' },
+                        { vertexIndex: 2, label: 'Second extension-line free end' }
+                    ].forEach(item => {
+                        const localPoint = new THREE.Vector3()
+                            .fromBufferAttribute(extensionAttribute, item.vertexIndex);
+
+                        descriptors.push({
+                            object,
+                            kind: 'dimension-extension-stretch',
+                            vertexIndex: item.vertexIndex,
+                            label: item.label,
+                            point: extensionEntity.localToWorld(localPoint)
+                        });
+                    });
+                }
+
+                // Actual arrow-tip grips and dimension-line midpoint grip.
+                const arrowTipPoints = [];
+
+                object.children.forEach(child => {
+                    if (!child.userData || !child.userData.isDimensionArrowFill) return;
+
+                    const attribute = child.geometry &&
+                        child.geometry.getAttribute('position');
+
+                    if (!attribute) return;
+
+                    for (let i = 0; i < attribute.count; i += 3) {
+                        const point = new THREE.Vector3().fromBufferAttribute(
+                            attribute, i
+                        );
+
+                        const worldTip = child.localToWorld(point);
+
+                        arrowTipPoints.push(worldTip.clone());
+
+                        descriptors.push({
+                            object,
+                            kind: 'dimension-arrow',
+                            key: i === 0 ? 'p1' : 'p2',
+                            label: 'Dimension arrow tip',
+                            point: worldTip.clone()
+                        });
+                    }
+                });
+
+                // Put the dimension-line location grip at the midpoint,
+                // rather than at the original cursor location.
+                if (arrowTipPoints.length >= 2) {
+                    const midpoint = arrowTipPoints[0].clone()
+                        .add(arrowTipPoints[1])
+                        .multiplyScalar(0.5);
+
+                    descriptors.push({
+                        object,
+                        kind: 'dimension-anchor',
+                        key: 'location',
+                        label: 'Dimension line location',
+                        point: midpoint
+                    });
+                } else {
+                    addDimensionGrip('location', 'Dimension line location');
+                }
+                break;
+
+            case 'angular':
+                addDimensionGrip('vertex', 'Angle vertex');
+                addDimensionGrip('ray1', 'First angle ray');
+                addDimensionGrip('ray2', 'Second angle ray');
+                addDimensionGrip('arcPoint', 'Angular arc location');
+                break;
+
+            case 'radius':
+            case 'diameter':
+                addDimensionGrip('center', 'Circle centre');
+                addDimensionGrip('location', 'Radius / diameter location');
+                break;
+
+            case 'ordinate':
+                addDimensionGrip('point', 'Ordinate defining point');
+                addDimensionGrip('location', 'Ordinate leader location');
+                break;
+        }
+        return descriptors;
+    }
+
     if (data.type === 'solid') {
         // Solid grips are true mesh-node grips, not bounding-box stretch
         // handles. Each visible grip represents one unique local vertex.
@@ -798,9 +948,8 @@ function updateSelectionGrips() {
     desired.forEach((descriptor, index) => {
         const grip = selectionGripMeshes[index];
         const point = descriptor.point;
+
         grip.userData.cadGrip = descriptor;
-        // Face each grip toward the active camera. A fixed XY quad becomes
-        // edge-on/foreshortened in ISO, making nodes difficult to see and pick.
         grip.position.copy(point);
         grip.quaternion.copy(camera.quaternion);
         grip.scale.set(gripSize, gripSize, 1);
@@ -923,6 +1072,386 @@ function applySelectionGripPoint(drag, worldPoint) {
         });
         updateSelectionGrips();
         return;
+    }
+
+    // Dimension text grip: move the text independently.
+    // Store the position in the dimension entity's LOCAL coordinates.
+    // The grip descriptor and mouse pointer are in WORLD coordinates.
+    if (drag.descriptor.kind === 'dimension-text') {
+        const meta = object.userData && object.userData.dimensionData;
+
+        const textSprite = object.children.find(child =>
+            child.userData && child.userData.isDimensionText
+        );
+
+        if (!meta || !textSprite) return;
+
+        // Convert the requested world position into the dimension's local space.
+        // This is essential after MOVE, COPY, or other entity transformations.
+        object.updateMatrixWorld(true);
+
+        const localTextPoint = object.worldToLocal(worldPoint.clone());
+
+        meta.textPosition = [
+            localTextPoint.x,
+            localTextPoint.y,
+            localTextPoint.z
+        ];
+
+        textSprite.position.copy(localTextPoint);
+        textSprite.updateMatrix();
+        textSprite.updateMatrixWorld(true);
+
+        object.updateMatrixWorld(true);
+        updateSelectionGrips();
+        return;
+    }
+
+    // Stretch only the selected extension-line free tip.
+    // Keep the inner endpoint, opposite extension line and dimension data fixed.
+    if (drag.descriptor.kind === 'dimension-extension-stretch') {
+        const extensionEntity = object.children.find(child =>
+            child.userData && child.userData.isDimensionExtension
+        );
+
+        if (!extensionEntity || !drag.originalExtensionGeometry) return;
+
+        const vertexIndex = drag.descriptor.vertexIndex;
+        if (vertexIndex !== 0 && vertexIndex !== 2) return;
+
+        // Restore the original extension geometry for each drag update.
+        if (extensionEntity.geometry) {
+            extensionEntity.geometry.dispose();
+        }
+        extensionEntity.geometry = drag.originalExtensionGeometry.clone();
+
+        const attribute = extensionEntity.geometry.getAttribute('position');
+        if (!attribute || attribute.count < 4) return;
+
+        // Each extension line is stored as an inner point followed by its free tip.
+        const innerIndex = vertexIndex === 0 ? 1 : 3;
+
+        extensionEntity.updateMatrixWorld(true);
+
+        const innerLocal = new THREE.Vector3()
+            .fromBufferAttribute(attribute, innerIndex);
+        const freeLocal = new THREE.Vector3()
+            .fromBufferAttribute(attribute, vertexIndex);
+
+        const innerWorld = extensionEntity.localToWorld(innerLocal.clone());
+        const freeWorld = extensionEntity.localToWorld(freeLocal.clone());
+
+        // Restrict movement to the existing extension-line direction.
+        // This supports both horizontal and vertical dimensions, as well as
+        // aligned dimensions, without changing the line's direction.
+        const axis = freeWorld.clone().sub(innerWorld);
+        const axisLengthSq = axis.lengthSq();
+        if (axisLengthSq < 1e-12) return;
+        axis.normalize();
+
+        const requestedDelta = worldPoint.clone().sub(drag.gripWorldPoint);
+        const stretchDistance = requestedDelta.dot(axis);
+
+        const newFreeWorld = freeWorld.clone().addScaledVector(
+            axis,
+            stretchDistance
+        );
+
+        const newFreeLocal = extensionEntity.worldToLocal(
+            newFreeWorld.clone()
+        );
+
+        // Only the selected free endpoint is changed.
+        attribute.setXYZ(
+            vertexIndex,
+            newFreeLocal.x,
+            newFreeLocal.y,
+            newFreeLocal.z
+        );
+
+        attribute.needsUpdate = true;
+        extensionEntity.geometry.computeBoundingBox();
+        extensionEntity.geometry.computeBoundingSphere();
+
+        if (extensionEntity.material?.isLineDashedMaterial) {
+            extensionEntity.computeLineDistances();
+        }
+
+        extensionEntity.updateMatrixWorld(true);
+
+        // Extension stretching must never modify associative dimension data.
+        // Restore the original metadata snapshot before refreshing the grips.
+        if (drag.originalUserData?.dimensionData) {
+            object.userData.dimensionData = JSON.parse(
+                JSON.stringify(drag.originalUserData.dimensionData)
+            );
+        }
+
+        object.updateMatrixWorld(true);
+        updateSelectionGrips();
+        return;
+    }
+
+        // ======================================================
+    // DIMENSION ARROW TIP GRIP
+    // Move the actual dimension defining point.
+    // Rebuild the arrowhead at its new position without
+    // stretching or scaling the arrowhead geometry.
+    // ======================================================
+    if (drag.descriptor.kind === 'dimension-arrow') {
+        const meta = object.userData && object.userData.dimensionData;
+        const key = drag.descriptor.key;
+
+        if (
+            !meta ||
+            (key !== 'p1' && key !== 'p2') ||
+            !Array.isArray(meta[key])
+        ) return;
+
+        object.updateMatrixWorld(true);
+
+        // Convert the dragged world point into the dimension
+        // entity's original local coordinate system.
+        //
+        // This also handles dimensions that have been moved,
+        // copied or transformed.
+        const newPoint = object.worldToLocal(worldPoint.clone());
+
+        if (
+            !Number.isFinite(newPoint.x) ||
+            !Number.isFinite(newPoint.y) ||
+            !Number.isFinite(newPoint.z)
+        ) return;
+
+        // Do not allow both defining points to become identical.
+        const oppositeKey = key === 'p1' ? 'p2' : 'p1';
+
+        const oppositePoint = new THREE.Vector3(
+            Number(meta[oppositeKey][0]),
+            Number(meta[oppositeKey][1]),
+            Number(meta[oppositeKey][2] || 0)
+        );
+
+        if (newPoint.distanceTo(oppositePoint) < 1e-6) return;
+
+                // Calculate arrow movement along the dimension line only.
+        // Keep the extension line perpendicular to the dimension line.
+
+        const oldPoint = new THREE.Vector3(
+            Number(meta[key][0]),
+            Number(meta[key][1]),
+            Number(meta[key][2] || 0)
+        );
+
+        // Use the oppositePoint already declared above.
+        const dimensionAxis = oppositePoint.clone()
+            .sub(oldPoint)
+            .normalize();
+
+        const requestedDelta = newPoint.clone().sub(oldPoint);
+
+        const movementDistance = requestedDelta.dot(dimensionAxis);
+
+        const delta = dimensionAxis.clone()
+            .multiplyScalar(movementDistance);
+
+        const constrainedPoint = oldPoint.clone().add(delta);
+
+        // Regenerate extension lines from the updated dimension.
+        // Remove old endpoint overrides to prevent tilted lines.
+        delete meta.extensionFreeTips;
+
+        // Update the selected dimension endpoint.
+        meta[key] = constrainedPoint.toArray();
+
+        // Rebuild the dimension using the updated defining point.
+        // This recalculates the measurement and regenerates both
+        // arrowheads using the configured arrow size and style.
+        const dimensionApi = window.CAD && window.CAD.Dimension;
+
+        if (
+            !dimensionApi ||
+            typeof dimensionApi.refreshEntity !== 'function'
+        ) return;
+
+        dimensionApi.refreshEntity(object, false);
+
+        object.updateMatrixWorld(true);
+        updateSelectionGrips();
+
+        return;
+    }
+
+    // Dimension defining-point grips: update associative data
+    // and rebuild the complete dimension.
+    // Dimension defining-point grips: update associative data
+    // and rebuild the complete dimension.
+    // All associative dimension coordinates are stored in the entity's
+    // LOCAL coordinate system. The pointer position is in WORLD coordinates.
+    if (drag.descriptor.kind === 'dimension-anchor') {
+        const meta = object.userData && object.userData.dimensionData;
+        const key = drag.descriptor.key;
+
+        if (!meta || !key || !Array.isArray(meta[key])) return;
+
+        object.updateMatrixWorld(true);
+
+        // Convert pointer coordinates from world space to entity-local space.
+        const localPoint = object.worldToLocal(worldPoint.clone());
+
+        const dimensionType = String(meta.type || '').toLowerCase();
+
+        if (
+            (dimensionType === 'radius' || dimensionType === 'diameter') &&
+            key === 'center'
+        ) {
+            const oldCenter = new THREE.Vector3(
+                Number(meta.center[0]),
+                Number(meta.center[1]),
+                Number(meta.center[2] || 0)
+            );
+
+            // Both points are now in the same local coordinate system.
+            const delta = localPoint.clone().sub(oldCenter);
+
+            const oldLocation = new THREE.Vector3(
+                Number(meta.location[0]),
+                Number(meta.location[1]),
+                Number(meta.location[2] || 0)
+            );
+
+            meta.center = localPoint.toArray();
+            meta.location = oldLocation.add(delta).toArray();
+
+        } else if (
+            (dimensionType === 'radius' || dimensionType === 'diameter') &&
+            key === 'location'
+        ) {
+            const center = new THREE.Vector3(
+                Number(meta.center[0]),
+                Number(meta.center[1]),
+                Number(meta.center[2] || 0)
+            );
+
+            const nextRadius = center.distanceTo(localPoint);
+
+            if (!Number.isFinite(nextRadius) || nextRadius <= 1e-8) return;
+
+            meta.radius = nextRadius;
+            meta.location = localPoint.toArray();
+
+        } else {
+            // Linear, aligned, angular and ordinate defining points.
+            meta[key] = localPoint.toArray();
+        }
+
+        // Preserve manually stretched extension-line free endpoints
+        // while rebuilding the dimension line at its new location.
+        const savedExtensionTips = [];
+
+        if (dimensionType === 'linear' || dimensionType === 'aligned') {
+            const oldExtension = object.children.find(child =>
+                child.userData && child.userData.isDimensionExtension
+            );
+
+            const oldAttribute = oldExtension &&
+                oldExtension.geometry &&
+                oldExtension.geometry.getAttribute('position');
+
+            if (oldAttribute && oldAttribute.count >= 4) {
+                object.updateMatrixWorld(true);
+                oldExtension.updateMatrixWorld(true);
+
+                // Vertex 0 and vertex 2 are the two free endpoints.
+                [0, 2].forEach(index => {
+                    const point = new THREE.Vector3()
+                        .fromBufferAttribute(oldAttribute, index);
+
+                    const worldPoint = oldExtension.localToWorld(point);
+                    const objectLocalPoint = object.worldToLocal(
+                        worldPoint.clone()
+                    );
+
+                    savedExtensionTips.push({
+                        index,
+                        point: objectLocalPoint.clone()
+                    });
+                });
+            }
+        }
+        
+        // Save stretched extension endpoints in dimension metadata
+        // so they survive subsequent dimension rebuilds.
+        if (savedExtensionTips.length) {
+            meta.extensionFreeTips = savedExtensionTips.map(
+                ({ index, point }) => ({
+                    index,
+                    point: point.toArray()
+                })
+            );
+        }
+
+        const dimensionApi = globalThis.CAD && globalThis.CAD.Dimension;
+
+        if (
+            dimensionApi &&
+            typeof dimensionApi.refreshEntity === 'function'
+        ) {
+            dimensionApi.refreshEntity(object, false);
+
+            // Restore the stretched free endpoints.
+            // The other two vertices remain at the newly generated
+            // dimension-line connection points.
+            if (savedExtensionTips.length) {
+                const newExtension = object.children.find(child =>
+                    child.userData && child.userData.isDimensionExtension
+                );
+
+                const newAttribute = newExtension &&
+                    newExtension.geometry &&
+                    newExtension.geometry.getAttribute('position');
+
+                if (newAttribute && newAttribute.count >= 4) {
+                    object.updateMatrixWorld(true);
+                    newExtension.updateMatrixWorld(true);
+
+                    savedExtensionTips.forEach(saved => {
+                        const worldPoint = object.localToWorld(
+                            saved.point.clone()
+                        );
+
+                        const extensionLocalPoint =
+                            newExtension.worldToLocal(worldPoint.clone());
+
+                        newAttribute.setXYZ(
+                            saved.index,
+                            extensionLocalPoint.x,
+                            extensionLocalPoint.y,
+                            extensionLocalPoint.z
+                        );
+                    });
+
+                    newAttribute.needsUpdate = true;
+                    newExtension.geometry.computeBoundingBox();
+                    newExtension.geometry.computeBoundingSphere();
+
+                    if (newExtension.material?.isLineDashedMaterial) {
+                        newExtension.computeLineDistances();
+                    }
+                }
+            }
+
+            object.updateMatrixWorld(true);
+
+            if (object.parent) {
+                object.parent.updateMatrixWorld(true);
+            }
+
+            updateSelectionGrips();
+        }
+
+        return;
+
     }
 
     if (drag.descriptor.kind === 'arc-center') {
@@ -1615,7 +2144,18 @@ function createCADCommandContext() {
                     if (su && sv) data.arcData.radius *= (su + sv) / 2;
                 }
                 if (data.dimensionData) {
-                    ['p1','p2','location','vertex','ray1','ray2','arcPoint','center','point'].forEach(k => transformArray(data.dimensionData[k]));
+                    [
+                        'p1',
+                        'p2',
+                        'location',
+                        'vertex',
+                        'ray1',
+                        'ray2',
+                        'arcPoint',
+                        'center',
+                        'point',
+                        'textPosition'
+                    ].forEach(k => transformArray(data.dimensionData[k]));
                     const sx = new THREE.Vector3(1, 0, 0).applyMatrix4(matrix).length();
                     const sy = new THREE.Vector3(0, 1, 0).applyMatrix4(matrix).length();
                     if (data.dimensionData.radius !== undefined) data.dimensionData.radius *= (sx + sy) / 2;
@@ -1646,6 +2186,7 @@ function createCADCommandContext() {
                     if (child === object) return;
                     children.push({
                         child,
+                        parent: child.parent,
                         geometry: child.geometry ? child.geometry.clone() : null,
                         position: child.position.clone(),
                         quaternion: child.quaternion.clone(),
@@ -1665,50 +2206,110 @@ function createCADCommandContext() {
                 };
             });
         },
+        
         restoreObjects(snapshots) {
             const restoreMaterialRotations = entries => (entries || []).forEach(entry => {
-                if (entry.material && entry.rotation !== null && Number.isFinite(entry.rotation)) {
+                if (entry.material && entry.rotation !== null &&
+                    Number.isFinite(entry.rotation)) {
                     entry.material.rotation = entry.rotation;
                 }
             });
+
             (snapshots || []).forEach(snapshot => {
                 const object = snapshot.object;
+                if (!object) return;
+
+                // Identify the original direct children saved before the edit.
+                const savedDirectChildren = new Set(
+                    (snapshot.children || [])
+                        .filter(item => item.parent === object)
+                        .map(item => item.child)
+                );
+
+                // Remove newly generated children that did not exist
+                // in the original snapshot.
+                object.children.slice().forEach(child => {
+                    if (!savedDirectChildren.has(child)) {
+                        object.remove(child);
+                    }
+                });
+
+                // Restore the root object.
                 if (object.geometry) object.geometry.dispose();
-                object.geometry = snapshot.geometry ? snapshot.geometry.clone() : object.geometry;
+
+                object.geometry = snapshot.geometry
+                    ? snapshot.geometry.clone()
+                    : object.geometry;
+
                 object.position.copy(snapshot.position);
                 object.quaternion.copy(snapshot.quaternion);
                 object.scale.copy(snapshot.scale);
+
                 restoreMaterialRotations(snapshot.materialRotations);
-                object.userData = JSON.parse(JSON.stringify(snapshot.userData || {}));
+
+                object.userData = JSON.parse(
+                    JSON.stringify(snapshot.userData || {})
+                );
+
+                // Restore every original child, including its original parent.
                 (snapshot.children || []).forEach(childSnapshot => {
                     const child = childSnapshot.child;
+                    if (!child) return;
+
                     if (child.geometry) child.geometry.dispose();
-                    child.geometry = childSnapshot.geometry ? childSnapshot.geometry.clone() : child.geometry;
+
+                    child.geometry = childSnapshot.geometry
+                        ? childSnapshot.geometry.clone()
+                        : child.geometry;
+
                     child.position.copy(childSnapshot.position);
                     child.quaternion.copy(childSnapshot.quaternion);
                     child.scale.copy(childSnapshot.scale);
+
                     restoreMaterialRotations(childSnapshot.materialRotations);
+
+                    const originalParent = childSnapshot.parent || object;
+
+                    if (child.parent !== originalParent) {
+                        originalParent.add(child);
+                    }
                 });
+
+                object.updateMatrixWorld(true);
             });
-            // SAFAR EDGE V8: notify the PDF GPU renderer after undo/redo
-            // restores original CAD entities. The command context is frozen,
-            // so lifecycle hooks belong here rather than monkey-patching it.
+
+            // Refresh PDF GPU rendering after restoration.
             if (window.SafarEdgePdfGpuRenderer &&
                 typeof window.SafarEdgePdfGpuRenderer.markDirty === 'function') {
                 window.SafarEdgePdfGpuRenderer.markDirty(
                     (snapshots || []).map(snapshot => snapshot.object)
                 );
             }
-            const restoredObjects = (snapshots || []).map(snapshot => snapshot.object);
-            if (window.CAD && window.CAD.Dimension && typeof window.CAD.Dimension.applyLayerState === 'function') {
-                restoredObjects.forEach(object => window.CAD.Dimension.applyLayerState(object));
+
+            const restoredObjects = (snapshots || []).map(
+                snapshot => snapshot.object
+            );
+
+            if (window.CAD && window.CAD.Dimension &&
+                typeof window.CAD.Dimension.applyLayerState === 'function') {
+                restoredObjects.forEach(object =>
+                    window.CAD.Dimension.applyLayerState(object)
+                );
             }
-            if (window.CADSnapping && typeof window.CADSnapping.update === 'function') {
+
+            if (window.CADSnapping &&
+                typeof window.CADSnapping.update === 'function') {
                 window.CADSnapping.update(restoredObjects);
             } else {
                 invalidateCadSnapGeometry('objects-restored');
             }
+
+            restoredObjects.forEach(object => {
+                object.updateMatrixWorld(true);
+                if (object.parent) object.parent.updateMatrixWorld(true);
+            });
         },
+
         // MOVE is a pure translation. Store its delta rather than cloning
         // every geometry/material snapshot; this keeps large multi-entity moves
         // lightweight while preserving one-step Undo/Redo.

@@ -256,8 +256,8 @@
         const d = vec(direction).normalize();
         const n = new THREE.Vector3(-d.y, d.x, 0);
 
-        const back = vec(tip).addScaledVector(d, size);
-        const half = size * 0.34;
+        const back = vec(tip).addScaledVector(d, size * 1.35);
+        const half = size * 0.18;
 
         const left = back.clone().addScaledVector(n, half);
         const right = back.clone().addScaledVector(n, -half);
@@ -587,7 +587,7 @@
         const textHeight = visualTextHeight(style) * dimScale;
         const estimatedTextWidth = Math.max(textHeight * 1.2, textHeight * (text.length || 1) * 0.62);
         const fitMargin = Math.max(0.5, (Number(style.textGap) || 0.8) * dimScale);
-        const arrowClearance = visualArrowSize(style) * dimScale;
+        const arrowClearance = visualArrowSize(style) * 1.35 * dimScale;
         // If the text cannot fit between the arrowheads with readable margins,
         // place it just outside the second arrow instead of squeezing it.
         const textFits = estimatedTextWidth + 2 * (fitMargin + arrowClearance) <= length;
@@ -598,7 +598,7 @@
         const rightGap=midpoint.clone().addScaledVector(u,gapHalf);
         const segs=[[e1,e2],[e3,e4],[q1,leftGap],[rightGap,q2]];
         const arrowFaces = [];
-        const as=visualArrowSize(style)*dimScale;
+        const as=visualArrowSize(style)*1.35*dimScale;
         arrowSegments(segs, q1, u, as, style.arrowType, arrowFaces);
         arrowSegments(segs, q2, u.clone().negate(), as, style.arrowType, arrowFaces);
         const textPoint = midpoint.clone();
@@ -733,7 +733,7 @@
         }
         const estimatedTextWidth = Math.max(textHeight * 1.2, textHeight * (text.length || 1) * 0.62);
         const fitMargin = Math.max(0.5, (Number(style.textGap) || 0.8) * dimScale);
-        const arrowClearance = visualArrowSize(style) * dimScale;
+        const arrowClearance = visualArrowSize(style) * 1.35 * dimScale;
         const lineLength = lineStart.distanceTo(lineEnd);
         if (estimatedTextWidth + 2 * (fitMargin + arrowClearance) > lineLength) {
             textPoint.copy(lineEnd).addScaledVector(dir, arrowClearance + fitMargin + estimatedTextWidth * 0.5);
@@ -999,10 +999,7 @@
         // explicitly opt out with colorMode:'Explicit' to preserve DXF colour.
         const colorMode = overrides.color ? 'Explicit' : (entity.userData.colorMode || (entity.userData.type === 'dimension' ? 'DimensionStyle' : 'ByLayer'));
         if ((colorMode === 'ByLayer' || colorMode === 'Explicit') && entity.userData.type !== 'dimension') {
-            const materialApi = global.SafarEdge3D;
-            const presetInfo = materialApi && typeof materialApi.getMaterialPresets === 'function'
-                ? materialApi.getMaterialPresets().find(item => item.name === layer.materialPreset) : null;
-            const layerColor = overrides.color || (presetInfo ? presetInfo.color : (layer.color || '#ffffff'));
+            const layerColor = overrides.color || (layer.color || '#ffffff');
             const colorSystem = global.SafarEdgeColorSystem;
             const resolvedColor = colorSystem ? colorSystem.toHex(layerColor) : layerColor;
             const hex = new THREE.Color(resolvedColor).getHex();
@@ -1084,9 +1081,6 @@
             if (typeof entity.traverse === 'function') entity.traverse(applyMaterial);
             else applyMaterial(entity);
         }
-        if (layer.materialPreset && entity.userData.type === 'solid' && global.SafarEdge3D && typeof global.SafarEdge3D.applyLayerMaterial === 'function') {
-            global.SafarEdge3D.applyLayerMaterial(entity, layer.materialPreset);
-        }
     }
     function applyLayerStates() {
         try { CAD.createContext().getObjects().forEach(applyLayerState); } catch (_) {}
@@ -1095,39 +1089,142 @@
             global.SafarEdgeMeasurements.scheduleSync();
         }
     }
+
+    function notifyCurrentLayerChanged() {
+        global.dispatchEvent(new CustomEvent('safar:current-layer-changed', {
+            detail: { currentLayer: settings.currentLayer }
+        }));
+    }
+
     function openLayerManager() {
         const ui=openDialog('Layer Properties Manager','Organize drawing layers, appearance and layer state');
         const toolbar=document.createElement('div');toolbar.style.cssText='display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px';ui.body.append(toolbar);
         const tableWrap=document.createElement('div');tableWrap.className='safar-table-wrap';ui.body.append(tableWrap);
         const table=document.createElement('table');tableWrap.append(table);
-        const head=document.createElement('thead');head.innerHTML='<tr><th>Current</th><th>Layer</th><th>Measure</th><th>On</th><th>Freeze</th><th>Lock</th><th>Material</th><th>Linetype</th><th>Linetype Scale</th><th>Lineweight</th><th>Plot</th></tr>';table.append(head);
+        const head=document.createElement('thead');head.innerHTML='<tr><th>Current</th><th>Layer</th><th>Measure</th><th>On</th><th>Freeze</th><th>Lock</th><th>Colour</th><th>Linetype</th><th>Linetype Scale</th><th>Lineweight</th><th>Plot</th></tr>';table.append(head);
         const body=document.createElement('tbody');table.append(body);
         let selected=settings.currentLayer||'0';
         function redraw(){body.innerHTML='';Object.keys(settings.layers).forEach(name=>{const l=settings.layers[name];const tr=document.createElement('tr');const td=(node)=>{const c=document.createElement('td');c.append(node);tr.append(c);return c;};
             const radio=document.createElement('input');radio.type='radio';radio.name='safar-current-layer';radio.checked=selected===name;radio.onchange=()=>{selected=name;};td(radio);
             const nm=document.createElement('strong');nm.textContent=name;td(nm);
             const measure=document.createElement('input');measure.type='checkbox';measure.checked=l.measure!==false;measure.title='Include objects on this layer in measurement takeoff';measure.onchange=()=>{l.measure=measure.checked;save();markProjectDirty();applyLayerStates();};td(measure);
-            [['visible','On'],['frozen','Freeze'],['locked','Lock'],['plot','Plot']].forEach(([key])=>{const cb=document.createElement('input');cb.type='checkbox';cb.checked=l[key]!==false;cb.onchange=()=>{l[key]=cb.checked;save();markProjectDirty();applyLayerStates();};td(cb);});
-            const material=document.createElement('select');material.className='safar-layer-control';
-            const materialApi=global.SafarEdge3D;
-            const presets=materialApi&&typeof materialApi.getMaterialPresets==='function'?materialApi.getMaterialPresets():[];
-            const none=document.createElement('option');none.value='';none.textContent='No material';material.append(none);
-            presets.forEach(p=>{const option=document.createElement('option');option.value=p.name;option.textContent=p.name;material.append(option);});
-            material.value=l.materialPreset||'';
-            material.onchange=()=>{l.materialPreset=material.value||'';const chosen=presets.find(p=>p.name===l.materialPreset);if(chosen)l.color=chosen.color;save();markProjectDirty();applyLayerStates();refreshAll();};td(material);
+            [['visible','On'],['frozen','Freeze'],['locked','Lock']].forEach(([key])=>{const cb=document.createElement('input');cb.type='checkbox';cb.checked=l[key]!==false;cb.onchange=()=>{l[key]=cb.checked;save();markProjectDirty();applyLayerStates();};td(cb);});
+            const colourCell=td(document.createElement('button'));
+            const colourButton=colourCell.firstChild;
+            colourButton.type='button';
+            colourButton.className='safar-layer-colour-button';
+            colourButton.title='Choose layer colour';
+            colourButton.setAttribute('aria-label',`Choose colour for layer ${name}`);
+            const currentLayerColour=global.SafarEdgeColorSystem
+                ? global.SafarEdgeColorSystem.toHex(l.color||'#ffffff')
+                : (l.color||'#ffffff');
+            colourButton.style.setProperty('--safar-layer-colour',currentLayerColour);
+            colourButton.innerHTML='<span class="safar-layer-colour-chip"></span><span class="safar-layer-colour-value"></span>';
+            colourButton.querySelector('.safar-layer-colour-value').textContent=currentLayerColour.toUpperCase();
+            colourButton.onclick=()=>{
+                if(!global.SafarEdgeLayerColourPalette){
+                    global.alert('SAFAR EDGE colour palette is not loaded. Please refresh the CAD workspace.');
+                    return;
+                }
+                global.SafarEdgeLayerColourPalette.open(colourButton,currentLayerColour,(chosenColour)=>{
+                    l.color=chosenColour;
+                    l.materialPreset='';
+                    colourButton.style.setProperty('--safar-layer-colour',chosenColour);
+                    colourButton.querySelector('.safar-layer-colour-value').textContent=chosenColour.toUpperCase();
+                    save();
+                    markProjectDirty();
+                    applyLayerStates();
+                    refreshAll();
+                });
+            };
             const lt=document.createElement('select');lt.className='safar-layer-control';['Continuous','Dashed','Dashed2','Hidden','Center','Center2','Dotted','Dash-Dot','Phantom'].forEach(v=>{const o=document.createElement('option');o.value=v;o.textContent=v;lt.append(o);});lt.value=l.linetype||'Continuous';lt.onchange=()=>{l.linetype=lt.value;save();markProjectDirty();applyLayerStates();refreshAll();};td(lt);
             const factor=document.createElement('input');factor.type='number';factor.min='0.01';factor.max='100';factor.step='0.1';factor.value=String(Math.max(0.01,Number(l.linetypeFactor)||1));factor.title='Linetype scale factor (1 = standard pattern)';factor.className='safar-layer-control';factor.style.width='82px';factor.onchange=()=>{const value=Number(factor.value);if(!Number.isFinite(value)||value<=0){factor.value=String(l.linetypeFactor||1);return;}l.linetypeFactor=Math.max(0.01,Math.min(100,value));factor.value=String(l.linetypeFactor);save();markProjectDirty();applyLayerStates();refreshAll();};td(factor);
             const lw=document.createElement('select');lw.className='safar-layer-control';['Default','0.00','0.05','0.09','0.13','0.15','0.18','0.20','0.25','0.30','0.35','0.40','0.50','0.53','0.60','0.70','0.80','1.00','1.06','1.20','1.40','1.58','2.00','2.11'].forEach(v=>{const o=document.createElement('option');o.value=v;o.textContent=v==='Default'?v:v+' mm';lw.append(o);});lw.value=String(l.lineweight||'Default');lw.onchange=()=>{l.lineweight=lw.value==='Default'?0:Number(lw.value);save();markProjectDirty();applyLayerStates();refreshAll();};td(lw);
+            const plot=document.createElement('input');plot.type='checkbox';plot.checked=l.plot!==false;plot.title='Include this layer when plotting';plot.onchange=()=>{l.plot=plot.checked;save();markProjectDirty();applyLayerStates();};td(plot);
             body.append(tr);
         });}
         const toolBtn=(text,fn,primary=false)=>{const b=document.createElement('button');b.type='button';b.className='safar-btn'+(primary?' primary':'');b.textContent=text;b.onclick=fn;toolbar.append(b);};
         toolBtn('Grid Labels',()=>{if(global.SafarEdgeGridSystem)global.SafarEdgeGridSystem.openGridManager();else global.alert('Grid system is not ready.');});
         toolBtn('New layer',()=>{const n=global.prompt('New layer name:','LAYER-'+(Object.keys(settings.layers).length));if(!n||settings.layers[n])return;settings.layers[n]={name:n,color:'#ffffff',materialPreset:'',lineweight:0.25,linetype:'Continuous',linetypeFactor:1,visible:true,frozen:false,locked:false,plot:true};selected=n;redraw();save();markProjectDirty();});
-        toolBtn('Set current',()=>{settings.currentLayer=selected;save();markProjectDirty();applyLayerStates();if(global.notify)global.notify(`Current layer: ${selected}`);redraw();});
-        toolBtn('Rename',()=>{if(selected==='0'||selected==='Grid'){global.alert('The standard Grid layer name is protected.');return;}const oldName=selected;const n=global.prompt('Rename layer:',oldName);if(!n||settings.layers[n])return;settings.layers[n]=Object.assign({},settings.layers[oldName],{name:n});delete settings.layers[oldName];if(settings.currentLayer===oldName)settings.currentLayer=n;try{CAD.createContext().getObjects().forEach(o=>{if(o.userData&&o.userData.layer===oldName)o.userData.layer=n;});}catch(_){}selected=n;save();markProjectDirty();redraw();applyLayerStates();});
-        toolBtn('Delete',()=>{if(selected==='0'||selected==='Grid'){global.alert('The standard Grid layer cannot be deleted.');return;}if(!global.confirm(`Delete layer ${selected}?`))return;const oldName=selected;delete settings.layers[oldName];try{CAD.createContext().getObjects().forEach(o=>{if(o.userData&&o.userData.layer===oldName)o.userData.layer='0';});}catch(_){}if(settings.currentLayer===oldName)settings.currentLayer='0';selected=settings.currentLayer;save();markProjectDirty();redraw();applyLayerStates();},false);
+        toolBtn('Set current',()=>{
+            settings.currentLayer = selected;
+            save();
+            markProjectDirty();
+            applyLayerStates();
+            notifyCurrentLayerChanged();
+            if (global.notify) global.notify(`Current layer: ${selected}`);
+            redraw();
+        });
+        toolBtn('Rename',()=>{
+            if(selected==='0'||selected==='Grid'){
+                global.alert('The standard Grid layer name is protected.');
+                return;
+            }
+
+            const oldName=selected;
+            const n=global.prompt('Rename layer:',oldName);
+            if(!n||settings.layers[n]) return;
+
+            settings.layers[n]=Object.assign({},settings.layers[oldName],{name:n});
+            delete settings.layers[oldName];
+
+            const currentLayerRenamed = settings.currentLayer === oldName;
+            if(currentLayerRenamed) settings.currentLayer=n;
+
+            try {
+                CAD.createContext().getObjects().forEach(o=>{
+                    if(o.userData&&o.userData.layer===oldName) o.userData.layer=n;
+                });
+            } catch(_) {}
+
+            selected=n;
+            save();
+            markProjectDirty();
+            redraw();
+            applyLayerStates();
+
+            if(currentLayerRenamed) notifyCurrentLayerChanged();
+        });
+        toolBtn('Delete',()=>{
+            if(selected==='0'||selected==='Grid'){
+                global.alert('The standard Grid layer cannot be deleted.');
+                return;
+            }
+
+            if(!global.confirm(`Delete layer ${selected}?`)) return;
+
+            const oldName=selected;
+            const currentLayerDeleted = settings.currentLayer === oldName;
+
+            delete settings.layers[oldName];
+
+            try {
+                CAD.createContext().getObjects().forEach(o=>{
+                    if(o.userData&&o.userData.layer===oldName) o.userData.layer='0';
+                });
+            } catch(_) {}
+
+            if(currentLayerDeleted) settings.currentLayer='0';
+
+            selected=settings.currentLayer;
+            save();
+            markProjectDirty();
+            redraw();
+            applyLayerStates();
+
+            if(currentLayerDeleted) notifyCurrentLayerChanged();
+        },false);
         const status=document.createElement('div');status.className='safar-status';status.style.marginTop='10px';status.textContent='Layer properties are stored with the dimension/layer settings profile.';ui.body.append(status);
-        ui.button('Close',false,ui.close);ui.button('Apply & Close',true,()=>{settings.currentLayer=selected;save();markProjectDirty();applyLayerStates();ui.close();refreshAll();});
+        ui.button('Close',false,ui.close);
+            ui.button('Apply & Close',true,()=>{
+                settings.currentLayer=selected;
+                save();
+                markProjectDirty();
+                applyLayerStates();
+                notifyCurrentLayerChanged();
+                ui.close();
+                refreshAll();
+            });
         redraw();
     }
     function refreshEntity(entity, useCurrent) {
@@ -1144,14 +1241,130 @@
         else if(data.type==='radius'||data.type==='diameter')fresh=createRadial(vec(data.center),data.radius,vec(data.location),data.type==='diameter',style);
         else if(data.type==='ordinate')fresh=createOrdinate(vec(data.point),vec(data.location),data.axis,style);
         if(!fresh)return;
-        const parent=entity.parent;
-        if(parent)parent.remove(entity);
-        entity.geometry.dispose();entity.material.dispose();
-        while(entity.children.length){const c=entity.children[0];entity.remove(c);if(c.material){if(c.material.map)c.material.map.dispose();c.material.dispose();}}
-        entity.geometry=fresh.geometry;entity.material=fresh.material;entity.userData=fresh.userData;
-        while(fresh.children.length){const c=fresh.children[0];fresh.remove(c);entity.add(c);}
-        if(parent)parent.add(entity);
-        fresh.geometry=null;fresh.material=null;
+
+        // Restore manually stretched extension-line free endpoints.
+        const savedTips = Array.isArray(data.extensionFreeTips)
+            ? data.extensionFreeTips
+            : [];
+
+        if (savedTips.length) {
+            const extension = fresh.children.find(child =>
+                child.userData && child.userData.isDimensionExtension
+            );
+
+            const attribute = extension &&
+                extension.geometry &&
+                extension.geometry.getAttribute('position');
+
+            if (attribute) {
+                savedTips.forEach(saved => {
+                    if (
+                        !saved ||
+                        !Number.isInteger(saved.index) ||
+                        !Array.isArray(saved.point) ||
+                        saved.point.length < 3 ||
+                        saved.index < 0 ||
+                        saved.index >= attribute.count
+                    ) return;
+
+                    attribute.setXYZ(
+                        saved.index,
+                        Number(saved.point[0]),
+                        Number(saved.point[1]),
+                        Number(saved.point[2])
+                    );
+                });
+
+                attribute.needsUpdate = true;
+                extension.geometry.computeBoundingBox();
+                extension.geometry.computeBoundingSphere();
+            }
+        }
+
+        // Keep the dimension attached to its existing scene parent
+        // while replacing its geometry and child objects.
+        const parent = entity.parent;
+        if (entity.geometry) entity.geometry.dispose();
+        if (entity.material) entity.material.dispose();
+        // Remove old dimension graphics, but preserve the wide-line
+        // rendering overlay attached to the original dimension object.
+        entity.children.slice().forEach(c => {
+            const isWideLineOverlay =
+                c.name === 'SAFAR_EDGE_WIDE_LINE_VISUAL' ||
+                (c.userData && c.userData.safarWideLineVisual === true);
+
+            if (isWideLineOverlay) {
+                return;
+            }
+
+            entity.remove(c);
+
+            if (c.geometry && typeof c.geometry.dispose === 'function') {
+                c.geometry.dispose();
+            }
+
+            if (c.material) {
+                const materials = Array.isArray(c.material)
+                    ? c.material
+                    : [c.material];
+
+                materials.forEach(m => {
+                    if (!m) return;
+                    if (m.map) m.map.dispose();
+                    m.dispose();
+                });
+            }
+        });
+        entity.geometry = fresh.geometry;
+        entity.material = fresh.material;
+        entity.userData = fresh.userData;
+
+        // Preserve independently positioned dimension text.
+        if (
+            Array.isArray(data.textPosition) &&
+            data.textPosition.length >= 2
+        ) {
+            entity.userData.dimensionData.textPosition =
+                data.textPosition.slice();
+
+            const textSprite = fresh.children.find(child =>
+                child.userData && child.userData.isDimensionText
+            );
+
+            if (textSprite) {
+                textSprite.position.fromArray(data.textPosition);
+            }
+        }
+
+        while (fresh.children.length) {
+            const child = fresh.children[0];
+            fresh.remove(child);
+            entity.add(child);
+            child.updateMatrixWorld(true);
+        }
+
+        // Force the rebuilt dimension and all its children to update.
+        entity.visible = fresh.visible !== false;
+        entity.updateMatrixWorld(true);
+
+        if (entity.parent) {
+            entity.parent.updateMatrixWorld(true);
+        }
+        // The entity was never detached from the scene.
+        entity.updateMatrixWorld(true);
+
+        if (entity.geometry) {
+            entity.geometry.computeBoundingBox();
+            entity.geometry.computeBoundingSphere();
+
+            const position = entity.geometry.getAttribute('position');
+            if (position) position.needsUpdate = true;
+        }
+
+        if (entity.material) entity.material.needsUpdate = true;
+
+        fresh.geometry = null;
+        fresh.material = null;
         // Re-apply both layer state and active-plane visibility after rebuilding.
         applyLayerState(entity);
     }
@@ -1250,7 +1463,18 @@
         add, openStyleManager, openLayerManager, openUnitsManager, refreshEntity, refreshAll, setTextOverride,
         setCurrentStyle(name){if(settings.styles[name]){settings.currentStyle=name;save();markProjectDirty();return true;}return false;},
         setLayer(name,props){settings.layers[name]=Object.assign({name,color:'#ffffff',lineweight:0.25,linetype:'Continuous',linetypeFactor:1,visible:true,frozen:false,locked:false,plot:true},props||{});save();markProjectDirty();applyLayerStates();},
-        setCurrentLayer(name){if(!settings.layers[name])return false;settings.currentLayer=name;save();markProjectDirty();return true;},
+        setCurrentLayer(name) {
+            if (!settings.layers[name]) return false;
+
+            settings.currentLayer = name;
+            save();
+            markProjectDirty();
+
+            // Notify the CAD ribbon that the current layer has changed.
+            notifyCurrentLayerChanged();
+
+            return true;
+        },
         getLastLinear(){return lastLinear;},
         setLastLinear(value){lastLinear=value?clone(value):null;}
     };

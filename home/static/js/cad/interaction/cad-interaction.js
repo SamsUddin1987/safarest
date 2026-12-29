@@ -346,9 +346,11 @@ function onMouseMove(event) {
         if (drag.pointerOffset) gripPoint.add(drag.pointerOffset);
 
         const isSolidGrip = String((drag.object.userData || {}).type || '').toLowerCase() === 'solid';
+        const isDimensionExtensionGrip =
+            drag.descriptor.kind === 'dimension-extension-stretch';
         // Keep existing 2D OSNAP behaviour. 3D solid grips use a camera-plane
         // drag and must not be flattened onto the XY drawing plane.
-        if (!isSolidGrip && osnapOn && typeof computeOsnap === 'function' && typeof getSnapData === 'function') {
+        if (!isSolidGrip && !isDimensionExtensionGrip && osnapOn && typeof computeOsnap === 'function' && typeof getSnapData === 'function') {
             const snapItems = drawnObjects
                 .filter(object => object !== drag.object)
                 .map(getSnapData);
@@ -375,7 +377,7 @@ function onMouseMove(event) {
         // Object tracking is the next priority after an exact OSNAP solution.
         // It is available while dragging a selected vertex/centre grip.
         let gripOtrackActive = false;
-        if (!currentSnap && otrackOn) {
+        if (!isDimensionExtensionGrip && !currentSnap && otrackOn) {
             const tracked = computeOtrackPoint(gripPoint);
             if (tracked) {
                 gripPoint.set(tracked.x, tracked.y, 0);
@@ -392,7 +394,7 @@ function onMouseMove(event) {
             }
         }
 
-        if (!isSolidGrip && gridSnapOn && !gripOtrackActive && !currentSnap) {
+        if (!isSolidGrip && !isDimensionExtensionGrip && gridSnapOn && !gripOtrackActive && !currentSnap) {
             gripPoint.x = Math.round(gripPoint.x / GRID_SPACING) * GRID_SPACING;
             gripPoint.y = Math.round(gripPoint.y / GRID_SPACING) * GRID_SPACING;
         }
@@ -931,9 +933,28 @@ function onMouseDown(event) {
         raycaster.setFromCamera(mouse, camera);
         const gripHits = raycaster.intersectObjects(selectionGripMeshes, true);
         if (gripHits.length) {
-            let grip = gripHits[0].object;
-            while (grip && !(grip.userData && grip.userData.isCadSelectionGrip)) grip = grip.parent;
-            const descriptor = grip && grip.userData ? grip.userData.cadGrip : null;
+            // Prefer an extension free-end grip when multiple grip meshes
+            // are detected at the same pointer location.
+            const resolvedGripHits = gripHits.map(hit => {
+                let candidate = hit.object;
+
+                while (
+                    candidate &&
+                    !(candidate.userData && candidate.userData.isCadSelectionGrip)
+                ) {
+                    candidate = candidate.parent;
+                }
+
+                return candidate;
+            });
+
+            const grip =
+                resolvedGripHits.find(candidate =>
+                    candidate?.userData?.cadGrip?.kind === 'dimension-extension-stretch'
+                ) ||
+                resolvedGripHits.find(Boolean);
+
+            const descriptor = grip?.userData?.cadGrip || null;
             if (descriptor && descriptor.object && selectedObjects.includes(descriptor.object)) {
                 const context = CAD.createContext();
                 descriptor.object.updateMatrixWorld(true);
@@ -945,12 +966,24 @@ function onMouseDown(event) {
                     before: context.captureObjects([descriptor.object]),
                     originalGeometry: descriptor.object.geometry.clone(),
                     originalUserData: JSON.parse(JSON.stringify(descriptor.object.userData || {})),
+                    originalExtensionGeometry: (() => {
+                        if (descriptor.kind !== 'dimension-extension-stretch') return null;
+
+                        const extension = descriptor.object.children.find(child =>
+                            child.userData && child.userData.isDimensionExtension
+                        );
+
+                        return extension?.geometry ? extension.geometry.clone() : null;
+                    })(),
                     originalPosition: descriptor.object.position.clone(),
                     originalMatrixWorld: descriptor.object.matrixWorld.clone(),
                     originalWorldBox: new THREE.Box3().setFromObject(descriptor.object).clone(),
                     startPoint: cursorPoint,
                     gripWorldPoint: gripPoint,
-                    pointerOffset: descriptor.kind === 'solid-vertex'
+                    pointerOffset: (
+                        descriptor.kind === 'solid-vertex' ||
+                        descriptor.kind === 'dimension-extension-stretch'
+                    )
                         ? gripPoint.clone().sub(cursorPoint)
                         : null,
                     moved: false
@@ -1028,11 +1061,23 @@ function onMouseUp(event) {
         selectionGripDrag = null;
         setCadCursorMode(currentTool);
         if (drag.moved) {
+            if (
+                drag.descriptor.kind === 'dimension-extension-stretch' &&
+                drag.originalUserData?.dimensionData
+            ) {
+                drag.object.userData.dimensionData = JSON.parse(
+                    JSON.stringify(drag.originalUserData.dimensionData)
+                );
+            }
+
             CAD.createContext().recordModify([drag.object], drag.before);
             updateSelectionGrips();
             notify('Grip edit applied. (Ctrl+Z to undo)');
         }
         if (drag.originalGeometry) drag.originalGeometry.dispose();
+        if (drag.originalExtensionGeometry) {
+            drag.originalExtensionGeometry.dispose();
+        }
         suppressNextClick = true;
         setTimeout(() => { suppressNextClick = false; }, 0);
         return;

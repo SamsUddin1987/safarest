@@ -282,6 +282,22 @@ function getNearbyCadSnapItems(cur, aperture) {
 }
 
 window.CADSnapping = window.CADSnapping || {};
+
+let dimensionBasePoint = null;
+
+window.CADSnapping.setDimensionBasePoint = function (point) {
+    dimensionBasePoint = point && point.isVector3
+        ? point.clone()
+        : point
+            ? new THREE.Vector3(point.x, point.y, point.z || 0)
+            : null;
+};
+window.CADSnapping.getDimensionBasePoint = function () {
+    return dimensionBasePoint
+        ? dimensionBasePoint.toArray()
+        : null;
+};
+
 window.CADSnapping.invalidate = invalidateCadSnapCache;
 function invalidateCadSelectionIndex(reason) {
     if (window.CADSelectionSpatialIndex && typeof window.CADSelectionSpatialIndex.invalidate === 'function') {
@@ -385,6 +401,61 @@ function circleCircleIntersect(c1, c2) {
             { x: mx - (h * dy) / d, y: my + (h * dx) / d }];
 }
 
+function getDimensionOsnapEndpoints(obj) {
+    const points = [];
+    const seen = new Set();
+
+    obj.updateWorldMatrix(true, true);
+
+    const addPoint = point => {
+        const key = [
+            point.x.toFixed(5),
+            point.y.toFixed(5),
+            point.z.toFixed(5)
+        ].join(',');
+
+        if (seen.has(key)) return;
+        seen.add(key);
+
+        points.push({
+            x: point.x,
+            y: point.y,
+            z: point.z
+        });
+    };
+
+    obj.traverse(child => {
+        const attr = child.geometry?.getAttribute('position');
+        if (!attr) return;
+
+        child.updateWorldMatrix(true, false);
+
+        // Arrowhead: only the actual tip, never triangle corners.
+        if (child.userData?.isDimensionArrowFill) {
+            for (let i = 0; i + 2 < attr.count; i += 3) {
+                const tip = new THREE.Vector3()
+                    .fromBufferAttribute(attr, i)
+                    .applyMatrix4(child.matrixWorld);
+
+                addPoint(tip);
+            }
+        }
+
+        // Extension lines: expose their actual line endpoints.
+        if (child.userData?.isDimensionExtension) {
+            for (let i = 0; i < attr.count; i++) {
+                const endpoint = new THREE.Vector3()
+                    .fromBufferAttribute(attr, i)
+                    .applyMatrix4(child.matrixWorld);
+
+                addPoint(endpoint);
+            }
+        }
+    });
+
+    return points;
+}
+
 // Break an entity into snap-able pieces (all in world coordinates)
 function getSnapData(obj) {
 
@@ -398,6 +469,13 @@ function getSnapData(obj) {
     };
 
     const ud = obj.userData || {};
+
+    // DIMENSIONS: only arrow tips and extension-line endpoints.
+    // Text is deliberately excluded from OSNAP.
+    if (ud.dimensionData) {
+        d.endpoints.push(...getDimensionOsnapEndpoints(obj));
+        return d;
+    }
 
     // Ensure the object's world transformation is current
     obj.updateWorldMatrix(true, false);
@@ -676,6 +754,20 @@ function buildMoveNodeCache() {
         if (!object || !object.visible || !object.geometry) return;
         object.updateWorldMatrix(true, false);
         const ud = object.userData || {};
+        // Dimension objects expose only arrow tips and extension-line endpoints.
+        // Never index their triangular arrow geometry as ordinary CAD edges.
+        if (ud.dimensionData) {
+            getDimensionOsnapEndpoints(object).forEach(point => {
+                nodes.push({
+                    point: new THREE.Vector3(point.x, point.y, point.z),
+                    type: 'endpoint',
+                    object
+                });
+            });
+
+            return;
+        }
+
         const addLocal = (point, type) => {
             if (!point || ![point.x, point.y, point.z].every(Number.isFinite)) return;
             nodes.push({ point: object.localToWorld(point.clone()), type, object });
@@ -1017,7 +1109,12 @@ function getDrawPoint() {
         // In SELECT mode, hovering an enabled object-snap point may acquire
         // an OTRACK reference for subsequent grip editing. Acquisition is
         // deliberate (350 ms dwell), not triggered by simply crossing it.
-        if (otrackOn && osnapOn) {
+        if (
+            otrackOn &&
+            osnapOn &&
+            typeof selectedObjects !== 'undefined' &&
+            selectedObjects.length > 0
+        ) {
             const selectItems = getNearbyCadSnapItems(pt, OSNAP_APERTURE_PX * worldPerPixel());
             const snap = computeOsnap(
                 selectItems,
@@ -1072,7 +1169,11 @@ function getDrawPoint() {
     // Acquire exact 3D endpoint/midpoint/node snaps for all drawing commands.
     // The legacy spatial index stores only world X/Y and cannot represent XZ/YZ
     // views or elevated vertices on extruded solids.
-    if (osnapOn) {
+    if (
+        osnapOn &&
+        currentTool !== 'dimlinear' &&
+        currentTool !== 'dimaligned'
+    ) {
         const projectedSnap = findMoveNodeSnap();
         if (projectedSnap) {
             currentSnap = projectedSnap;
@@ -1124,10 +1225,13 @@ function getDrawPoint() {
             snapItems.push(snapDataFromPoints(currentPoints));
         }
 
+        const activeDimensionBase = dimensionBasePoint ||
+            (isDrawing ? basePoint : null);
+
         const snap = computeOsnap(
             snapItems,
             pt,
-            isDrawing ? basePoint : null,
+            activeDimensionBase,
             OSNAP_APERTURE_PX * worldPerPixel(),
             osnapModes
         );

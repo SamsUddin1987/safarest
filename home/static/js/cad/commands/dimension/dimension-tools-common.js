@@ -116,7 +116,17 @@
     }
     function registerLinearTool(toolName,commandName,alias,aligned){
         let pts=[],mode='normal',pickedSegment=null;
-        function reset(){pts=[];mode='normal';pickedSegment=null;setPickCursor(false);}
+        function reset(){
+            pts=[];
+            mode='normal';
+            pickedSegment=null;
+            setPickCursor(false);
+
+            if (global.CADSnapping &&
+                typeof global.CADSnapping.setDimensionBasePoint === 'function') {
+                global.CADSnapping.setDimensionBasePoint(null);
+            }
+        }
         function buildLinear(a,b,location,preview){
             return CAD.Dimension.createLinear(a,b,location,aligned,preview?{dimensionColor:'#00ffff',extensionColor:'#00ffff',textColor:'#00ffff'}:undefined);
         }
@@ -147,8 +157,18 @@
                     return;
                 }
                 pts.push(point(p));
-                if(pts.length===1)ctx.setPrompt(`${commandName} — Specify second extension line origin:`);
-                else if(pts.length===2)ctx.setPrompt(`${commandName} — Specify dimension line location:`);
+
+                if (pts.length === 1 &&
+                    global.CADSnapping &&
+                    typeof global.CADSnapping.setDimensionBasePoint === 'function') {
+                    global.CADSnapping.setDimensionBasePoint(pts[0]);
+                }
+
+                if (pts.length === 1) {
+                    ctx.setPrompt(`${commandName} — Specify second extension line origin:`);
+                } else if (pts.length === 2) {
+                    ctx.setPrompt(`${commandName} — Specify dimension line location:`);
+                }
                 else{
                     const entity=addLinear(ctx,pts[0],pts[1],pts[2]);
                     ctx.setPrompt(entity?`${commandName} — Dimension created: ${entity.userData.dimensionText}`:`${commandName} — Invalid points; dimension not created.`);

@@ -151,6 +151,24 @@ function translateCadObjects(objects, dx, dy, dz = 0) {
 
         const rootLocalDelta = rootLocalTarget.sub(rootLocalOrigin);
 
+        
+        // DIMENSION: move the complete dimension entity as one unit.
+        // Its geometry and dimensionData are already in local coordinates.
+        // Do NOT translate dimensionData here, otherwise refreshEntity()
+        // will rebuild the geometry at shifted coordinates and the root
+        // transform will shift it a second time after reopening.
+        if (object.userData?.type === 'dimension' &&
+            object.userData?.dimensionData) {
+
+            object.position.add(rootLocalDelta);
+
+            object.updateMatrix();
+            object.updateWorldMatrix(true, true);
+
+            changedObjects.push(object);
+            return;
+        }
+
         object.traverse(node => {
             if (!node.geometry) return;
 
@@ -220,14 +238,49 @@ function translateCadObjects(objects, dx, dy, dz = 0) {
         if (data.dimensionData) {
             const dimension = data.dimensionData;
 
-            ["start", "end", "position", "center"].forEach(key => {
-                const point = dimension[key];
+            const translateDimensionPoint = point => {
+                if (Array.isArray(point)) {
+                    if (point.length < 2) return;
 
-                if (!point) return;
+                    point[0] += rootLocalDelta.x;
+                    point[1] += rootLocalDelta.y;
 
-                point.x += rootLocalDelta.x;
-                point.y += rootLocalDelta.y;
-                point.z = (point.z || 0) + rootLocalDelta.z;
+                    if (point.length > 2) {
+                        point[2] = (point[2] || 0) + rootLocalDelta.z;
+                    }
+
+                    return;
+                }
+
+                if (point && typeof point === 'object') {
+                    point.x += rootLocalDelta.x;
+                    point.y += rootLocalDelta.y;
+                    point.z = (point.z || 0) + rootLocalDelta.z;
+                }
+            };
+
+            // Linear and aligned dimensions
+            // Angular dimensions
+            // Radius, diameter and ordinate dimensions
+            // Also move the saved work-plane origin.
+            [
+                'p1',
+                'p2',
+                'location',
+                'vertex',
+                'ray1',
+                'ray2',
+                'arcPoint',
+                'center',
+                'point',
+                'workPlaneOrigin',
+
+                // Compatibility with older dimension data
+                'start',
+                'end',
+                'position'
+            ].forEach(key => {
+                translateDimensionPoint(dimension[key]);
             });
         }
 
