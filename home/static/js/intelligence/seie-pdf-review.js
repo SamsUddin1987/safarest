@@ -40,7 +40,11 @@
       detected_class: String(data.pdfRecognition || data.type || entity && entity.type || "unknown").slice(0, 64),
       linetype: String(data.pdfLinetype || "unknown").slice(0, 64),
       dash_pattern: dash,
-      source_point_count: Array.isArray(data.pdfSourcePoints) ? data.pdfSourcePoints.length : 0,
+      source_point_count: Number.isFinite(Number(data.pdfSourcePointCount))
+          ? Number(data.pdfSourcePointCount)
+          : (Array.isArray(data.pdfSourcePoints)
+              ? data.pdfSourcePoints.length
+              : 0),
       vertex_count: position && Number.isFinite(position.count) ? position.count : null,
       layer: String(data.layerName || data.layer || "").slice(0, 128)
     };

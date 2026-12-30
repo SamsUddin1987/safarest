@@ -565,6 +565,220 @@ def _group_progressive_chord_arcs(paths):
     return output, consumed
 
 
+def _group_disconnected_dash_fragments(
+        paths,
+        excluded_indices=None,
+        min_fragments=4,
+        angle_tolerance_deg=1.0,
+        line_tolerance=0.35,
+        min_gap=0.35,
+        max_gap_to_length=3.0):
+
+    """Group repeated, collinear and equally spaced PDF line fragments.
+
+    Every original dash remains a separate physical segment.
+    Only the CAD entity wrapper is combined.
+    """
+
+    excluded = set(excluded_indices or ())
+    buckets = {}
+
+    for index, path in enumerate(paths):
+
+        if index in excluded or path.get("closed"):
+            continue
+
+        pts = path.get("points") or []
+
+        if len(pts) != 2:
+            continue
+
+        (x1, y1), (x2, y2) = pts
+
+        dx = x2 - x1
+        dy = y2 - y1
+        length = math.hypot(dx, dy)
+
+        if length < 0.15:
+            continue
+
+        angle = math.atan2(dy, dx) % math.pi
+        angle_step = math.radians(angle_tolerance_deg)
+        angle_key = round(angle / angle_step)
+
+        ux, uy = math.cos(angle), math.sin(angle)
+        nx, ny = -uy, ux
+
+        offset = (
+            ((x1 + x2) * 0.5) * nx +
+            ((y1 + y2) * 0.5) * ny
+        )
+
+        style = (
+            path.get("color"),
+            path.get("layer"),
+            path.get("linetype", "Continuous"),
+            tuple(path.get("dash_pattern", ())),
+            path.get("width", 0.0)
+        )
+
+        offset_key = round(offset / line_tolerance)
+        key = (style, angle_key, offset_key)
+
+        projection = (
+            x1 * ux + y1 * uy,
+            x2 * ux + y2 * uy
+        )
+
+        lo, hi = sorted(projection)
+
+        buckets.setdefault(key, []).append({
+            "index": index,
+            "lo": lo,
+            "hi": hi,
+            "length": length,
+            "points": pts,
+            "ux": ux,
+            "uy": uy,
+            "nx": nx,
+            "ny": ny,
+            "offset": offset,
+            "path": path
+        })
+
+    groups = []
+    consumed = set()
+
+    for entries in buckets.values():
+
+        if len(entries) < min_fragments:
+            continue
+
+        entries.sort(
+            key=lambda item: (item["lo"], item["hi"])
+        )
+
+        run = []
+
+        def finish_run(items):
+
+            if len(items) < min_fragments:
+                return
+
+            lengths = [item["length"] for item in items]
+
+            median_length = sorted(lengths)[len(lengths) // 2]
+
+            if median_length <= 0:
+                return
+
+            if (
+                (max(lengths) - min(lengths)) /
+                median_length > 0.30
+            ):
+                return
+
+            gaps = [
+                items[i + 1]["lo"] - items[i]["hi"]
+                for i in range(len(items) - 1)
+            ]
+
+            if not gaps or any(
+                gap < min_gap or
+                gap > median_length * max_gap_to_length
+                for gap in gaps
+            ):
+                return
+
+            gap_median = sorted(gaps)[len(gaps) // 2]
+
+            if (
+                gap_median <= 0 or
+                (max(gaps) - min(gaps)) / gap_median > 0.45
+            ):
+                return
+
+            offsets = [item["offset"] for item in items]
+
+            if max(offsets) - min(offsets) > line_tolerance * 1.5:
+                return
+
+            indices = [item["index"] for item in items]
+
+            if any(index in consumed for index in indices):
+                return
+
+            first = items[0]["path"]
+            segments = []
+
+            for item in items:
+
+                segments.append([
+                    {
+                        "x": round(item["points"][0][0], 6),
+                        "y": round(item["points"][0][1], 6)
+                    },
+                    {
+                        "x": round(item["points"][1][0], 6),
+                        "y": round(item["points"][1][1], 6)
+                    }
+                ])
+
+            groups.append({
+                "indices": indices,
+                "segments": segments,
+                "color": first["color"],
+                "layer": first["layer"],
+                "linetype": first.get("linetype", "Continuous"),
+                "dash_pattern": first.get("dash_pattern", []),
+                "width": first.get("width", 0.0),
+                "fragmentCount": len(items)
+            })
+
+            consumed.update(indices)
+
+        for item in entries:
+
+            if not run:
+                run = [item]
+                continue
+
+            previous = run[-1]
+            gap = item["lo"] - previous["hi"]
+            candidate = run + [item]
+
+            lengths = [
+                value["length"] for value in candidate
+            ]
+
+            median_length = sorted(lengths)[len(lengths) // 2]
+
+            aligned = (
+                abs(item["offset"] - previous["offset"])
+                <= line_tolerance
+            )
+
+            reasonable_gap = (
+                min_gap <= gap <=
+                median_length * max_gap_to_length
+            )
+
+            similar_length = (
+                (max(lengths) - min(lengths)) /
+                max(median_length, 1e-9) <= 0.30
+            )
+
+            if aligned and reasonable_gap and similar_length:
+                run.append(item)
+
+            else:
+                finish_run(run)
+                run = [item]
+
+        finish_run(run)
+
+    return groups, consumed
+
 def extract_pdf_page(pdf_bytes, page_number=1, scale=1.0):
     # Large Django uploads are disk-backed TemporaryUploadedFile instances.
     # Accept their path directly to avoid copying the entire PDF into a second
@@ -682,6 +896,24 @@ def extract_pdf_page(pdf_bytes, page_number=1, scale=1.0):
         consumed_progressive_indices = {i for item in progressive for i in item["indices"]}
         fragmented.extend(progressive)
         consumed_fragment_indices.update(consumed_progressive_indices)
+
+        # Recognize repeated disconnected dashed-line fragments.
+        dash_groups, consumed_dash_indices = _group_disconnected_dash_fragments(
+            merged_paths,
+            excluded_indices=consumed_fragment_indices
+        )
+
+        dash_groups_by_start = {
+            min(group["indices"]): group
+            for group in dash_groups
+        }
+
+        recognition_stats["dashFragmentGroups"] = len(dash_groups)
+
+        recognition_stats["dashFragmentSegments"] = sum(
+            group["fragmentCount"] for group in dash_groups
+        )
+
         recognition_stats["progressiveArcGroups"] = len(progressive)
         recognition_stats["fragmentCandidates"] = sum(
             1 for candidate_path in merged_paths
@@ -690,18 +922,83 @@ def extract_pdf_page(pdf_bytes, page_number=1, scale=1.0):
         )
         fragmented_by_index = {min(item["indices"]): item for item in fragmented}
         for path_index, path in enumerate(merged_paths):
+
+            if (
+                path_index in consumed_fragment_indices
+                and path_index not in fragmented_by_index
+            ):
+                continue
+
+            if (
+                path_index in consumed_dash_indices
+                and path_index not in dash_groups_by_start
+            ):
+                continue
+
+            if path_index in dash_groups_by_start:
+
+                grouped_dash = dash_groups_by_start[path_index]
+
+                segments = []
+
+                for segment in grouped_dash["segments"]:
+
+                    segments.append([
+                        _convert_xy(
+                            (segment[0]["x"], segment[0]["y"]),
+                            page_height,
+                            scale
+                        ),
+                        _convert_xy(
+                            (segment[1]["x"], segment[1]["y"]),
+                            page_height,
+                            scale
+                        )
+                    ])
+
+                entities.append({
+                    "kind": "multiline",
+                    "segments": segments,
+                    "color": grouped_dash["color"],
+                    "layer": grouped_dash["layer"],
+                    "linetype": grouped_dash.get(
+                        "linetype", "Continuous"
+                    ),
+                    "dashPattern": grouped_dash.get(
+                        "dash_pattern", []
+                    ),
+                    "sourceWidth": grouped_dash.get("width", 0.0),
+                    "sourcePointCount": len(segments) * 2,
+                    "sourceFragmentCount": grouped_dash["fragmentCount"],
+                    "physicalDashSegments": True,
+                    "closed": False
+                })
+
+                recognition_stats["unchangedPaths"] += 1
+                continue
             if path_index in consumed_fragment_indices and path_index not in fragmented_by_index:
                 continue
             if path_index in fragmented_by_index:
                 grouped = fragmented_by_index[path_index]
                 center = _convert_xy(grouped["center"], page_height, scale)
                 source_points = [_convert_xy(point, page_height, scale) for point in grouped["sourcePoints"]]
-                common = {"color": path["color"], "layer": path["layer"],
-                          "linetype": grouped.get("linetype", path.get("linetype", "Continuous")),
-                          "dashPattern": grouped.get("dash_pattern", path.get("dash_pattern", [])),
-                          "sourceWidth": path.get("width", 0.0),
-                          "sourcePoints": source_points, "closed": grouped["kind"] == "circle",
-                          "sourceFragmentCount": grouped["fragmentCount"]}
+                common = {
+                    "color": path["color"],
+                    "layer": path["layer"],
+                    "linetype": grouped.get(
+                        "linetype", path.get("linetype", "Continuous")
+                    ),
+                    "dashPattern": grouped.get(
+                        "dash_pattern", path.get("dash_pattern", [])
+                    ),
+                    "sourceWidth": path.get("width", 0.0),
+
+                    # Store count only. Do not duplicate source coordinates.
+                    "sourcePointCount": len(source_points),
+
+                    "closed": grouped["kind"] == "circle",
+                    "sourceFragmentCount": grouped["fragmentCount"]
+                }
                 if grouped["kind"] == "circle":
                     entities.append(dict(common, kind="circle", center=center,
                                          radius=round(grouped["radius"] * scale, 6)))
@@ -720,11 +1017,16 @@ def extract_pdf_page(pdf_bytes, page_number=1, scale=1.0):
             converted = [_convert_xy(point, page_height, scale) for point in points]
             circular = _recognize_circular_path(points, bool(path["closed"]))
             common = {
-                "color": path["color"], "layer": path["layer"],
+                "color": path["color"],
+                "layer": path["layer"],
                 "linetype": path.get("linetype", "Continuous"),
                 "dashPattern": path.get("dash_pattern", []),
                 "sourceWidth": path.get("width", 0.0),
-                "sourcePoints": converted, "closed": bool(path["closed"])
+
+                # Actual coordinates are already stored in the points field.
+                "sourcePointCount": len(converted),
+
+                "closed": bool(path["closed"])
             }
             if circular:
                 center = _convert_xy(circular["center"], page_height, scale)

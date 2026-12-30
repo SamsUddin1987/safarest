@@ -10,7 +10,9 @@
 
     const FORMAT_ID = 'safaredge.est';
     const FORMAT_MAGIC = 'SAFAREDGE_EST';
-    const FORMAT_VERSION = 1;
+    // Version 2 adds drawing-level shared PDF vector material definitions.
+    // Version 1 projects remain readable because sharedMaterials is optional.
+    const FORMAT_VERSION = 2;
 
     let currentFileHandle = null;
     let currentFileName = '';
@@ -558,6 +560,7 @@
         const objects = context.getObjects();
 
         const sharedImagesById = new Map();
+        const sharedPdfMaterialsBySignature = new Map();
         // ISO dimensions are temporary analysis marks, not drawing content.
         // Exclude them from manual saves, autosaves and recovery snapshots.
         const persistentObjects = objects.filter(object => !(object && object.userData &&
@@ -580,9 +583,19 @@
                 }
             });
             delete entityJSON.images;
+
+            // Deduplicate identical PDF vector materials.
+            deduplicatePdfVectorMaterials(
+                entityJSON,
+                sharedPdfMaterialsBySignature
+            );
+
             return entityJSON;
         });
         const sharedImages = Array.from(sharedImagesById.values());
+
+        const sharedMaterials =
+            Array.from(sharedPdfMaterialsBySignature.values());
 
         return {
             magic: FORMAT_MAGIC,
@@ -612,7 +625,8 @@
                 navigation3D: global.SafarEdge3D && typeof global.SafarEdge3D.getNavigationState === 'function'
                     ? global.SafarEdge3D.getNavigationState() : null,
                 entities: entities,
-                sharedImages: sharedImages
+                sharedImages: sharedImages,
+                sharedMaterials: sharedMaterials
             },
 
             spreadsheet: {
@@ -625,6 +639,135 @@
                 ? global.SafarEdgeComponentLibrary.getData()
                 : null
         };
+    }
+
+    // PDF vector entities often have identical materials but different Three.js
+    // UUIDs. Store each equivalent, texture-free PDF vector material once at
+    // drawing level, and rewrite entity material references to its shared UUID.
+    //
+    // Runtime entities are still parsed independently, so editing one entity's
+    // material after opening does not change another entity's material.
+
+    function stableMaterialValue(value) {
+        if (Array.isArray(value)) {
+            return value.map(stableMaterialValue);
+        }
+
+        if (value && typeof value === 'object') {
+            const result = {};
+
+            Object.keys(value).sort().forEach(function (key) {
+                result[key] = stableMaterialValue(value[key]);
+            });
+
+            return result;
+        }
+
+        return value;
+    }
+
+    function deduplicatePdfVectorMaterials(
+        entityJSON,
+        sharedMaterialsBySignature
+    ) {
+        const rootData =
+            entityJSON &&
+            entityJSON.object &&
+            entityJSON.object.userData;
+
+        if (
+            !rootData ||
+            rootData.importedPDF !== true ||
+            rootData.type === 'text'
+        ) {
+            return;
+        }
+
+        const materials = Array.isArray(entityJSON.materials)
+            ? entityJSON.materials
+            : [];
+
+        if (!materials.length) return;
+
+        const retainedMaterials = [];
+        const uuidRemap = new Map();
+
+        materials.forEach(function (material) {
+            if (!material || !material.uuid) {
+                retainedMaterials.push(material);
+                return;
+            }
+
+            // Do not deduplicate materials that use textures.
+            const hasTextureMap = Object.keys(material).some(function (key) {
+                return /map$/i.test(key) &&
+                    material[key] !== null &&
+                    material[key] !== undefined;
+            });
+
+            if (hasTextureMap) {
+                retainedMaterials.push(material);
+                return;
+            }
+
+            // UUID and name do not affect the material's visual definition.
+            const signatureSource = {};
+
+            Object.keys(material).sort().forEach(function (key) {
+                if (key !== 'uuid' && key !== 'name') {
+                    signatureSource[key] = material[key];
+                }
+            });
+
+            const signature = JSON.stringify(
+                stableMaterialValue(signatureSource)
+            );
+
+            let sharedMaterial =
+                sharedMaterialsBySignature.get(signature);
+
+            if (!sharedMaterial) {
+                sharedMaterial = cloneJSON(material);
+                sharedMaterialsBySignature.set(
+                    signature,
+                    sharedMaterial
+                );
+            }
+
+            uuidRemap.set(
+                material.uuid,
+                sharedMaterial.uuid
+            );
+        });
+
+        if (!uuidRemap.size) return;
+
+        // Change material references in the entity hierarchy.
+        function rewriteMaterialReferences(node) {
+            if (!node) return;
+
+            if (typeof node.material === 'string') {
+                node.material =
+                    uuidRemap.get(node.material) || node.material;
+
+            } else if (Array.isArray(node.material)) {
+                node.material = node.material.map(function (id) {
+                    return uuidRemap.get(id) || id;
+                });
+            }
+
+            (node.children || []).forEach(
+                rewriteMaterialReferences
+            );
+        }
+
+        rewriteMaterialReferences(entityJSON.object);
+
+        if (retainedMaterials.length) {
+            entityJSON.materials = retainedMaterials;
+        } else {
+            delete entityJSON.materials;
+        }
     }
 
     function validateProject(data) {
@@ -835,11 +978,18 @@
                 active: false, minX: 0, minY: 0, maxX: 420, maxY: 297
             });
 
-            // Build the shared image lookup once. The previous implementation
-            // rebuilt this Map for every entity, which is costly on large files.
+            // Build the shared image lookup once.
+            // Images are stored once at drawing level during project saving.
             const sharedImageMap = new Map(
                 (data.drawing.sharedImages || []).map(function (image) {
                     return [image.uuid, image];
+                })
+            );
+
+            // Restore drawing-level shared PDF vector materials.
+            const sharedMaterialMap = new Map(
+                (data.drawing.sharedMaterials || []).map(function (material) {
+                    return [material.uuid, material];
                 })
             );
 
@@ -890,6 +1040,29 @@
                         entityJSON.images = Array.from(requiredImageIds)
                             .map(function (id) { return sharedImageMap.get(id); })
                             .filter(Boolean);
+                    }
+
+                    // Add shared material definitions required by this entity.
+                    // ObjectLoader creates independent runtime materials for each entity.
+                    if (sharedMaterialMap.size) {
+
+                        const localMaterials = Array.isArray(entityJSON.materials)
+                            ? entityJSON.materials
+                            : [];
+
+                        const materialIds = new Set(
+                            localMaterials.map(function (material) {
+                                return material && material.uuid;
+                            }).filter(Boolean)
+                        );
+
+                        sharedMaterialMap.forEach(function (material, id) {
+                            if (!materialIds.has(id)) {
+                                localMaterials.push(material);
+                            }
+                        });
+
+                        entityJSON.materials = localMaterials;
                     }
 
                     removeSerializedEdgeHelpers(entityJSON);

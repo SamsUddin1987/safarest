@@ -35,7 +35,15 @@
         const color = pdfDisplayColorFromSource(sourceColor);
         const name = String(item.linetype || 'Continuous').toLowerCase();
         let material;
-        if (name === 'dashed' || name === 'hidden' || name === 'center' || name === 'dotted') {
+        if (
+            !item.physicalDashSegments &&
+            (
+                name === 'dashed' ||
+                name === 'hidden' ||
+                name === 'center' ||
+                name === 'dotted'
+            )
+        ) {
             const patterns = {
                 dashed: [8, 4], hidden: [4, 3], center: [12, 3], dotted: [1, 3]
             };
@@ -71,8 +79,43 @@
                     Number(center.x) + Math.cos(angle) * radius,
                     Number(center.y) + Math.sin(angle) * radius, 0));
             }
+        } else if (
+            item.kind === 'multiline' &&
+            Array.isArray(item.segments)
+        ) {
+
+            points = [];
+
+            item.segments.forEach(segment => {
+
+                if (!Array.isArray(segment) || segment.length !== 2) {
+                    return;
+                }
+
+                segment.forEach(p => {
+
+                    points.push(
+                        new THREE.Vector3(
+                            Number(p.x),
+                            Number(p.y),
+                            Number(p.z) || 0
+                        )
+                    );
+
+                });
+
+            });
+
         } else {
-            points = (item.points || []).map(p => new THREE.Vector3(Number(p.x), Number(p.y), 0));
+
+            points = (item.points || []).map(
+                p => new THREE.Vector3(
+                    Number(p.x),
+                    Number(p.y),
+                    0
+                )
+            );
+
         }
         const geometry = new THREE.BufferGeometry().setFromPoints(points);
         geometry.computeBoundingBox();
@@ -80,15 +123,49 @@
         const color = pdfColorToHex(item.color);
         const displayColor = pdfDisplayColorFromSource(color);
         const isNativeLine = item.kind === 'line' && points.length === 2;
-        const cadObject = new THREE.Line(geometry, pdfLineMaterial(item));
+        const cadObject = item.kind === 'multiline'
+            ? new THREE.LineSegments(
+                geometry,
+                pdfLineMaterial(item)
+            )
+            : new THREE.Line(
+                geometry,
+                pdfLineMaterial(item)
+            );
         const centerVector = (isCircle || isArc)
             ? new THREE.Vector3(Number(item.center.x), Number(item.center.y), Number(item.center.z) || 0) : null;
         cadObject.userData = {
-            type: isCircle ? 'circle' : (isNativeLine ? 'line' : 'polyline'),
-            entityKind: isCircle ? 'circle' : (isNativeLine ? 'line' : 'polyline'),
+            type: isCircle ? 'circle' :
+                (isNativeLine ? 'line' : 'polyline'),
+
+            entityKind: item.kind === 'multiline'
+                ? 'pdf-multiline'
+                : (
+                    isCircle ? 'circle' :
+                    (isNativeLine ? 'line' : 'polyline')
+                ),
+
+            pdfMultiSegment: item.kind === 'multiline',
+
+            pdfPhysicalDashSegments: !!item.physicalDashSegments,
+
+            pdfSourceFragmentCount: Math.max(
+                0,
+                Number(item.sourceFragmentCount) || 0
+            ),
             curveType: isArc ? 'arc' : undefined,
             workPlane: 'XY',
-            points: (isNativeLine || isCircle) ? undefined : points.map(p => ({ x: p.x, y: p.y, z: p.z })),
+            points: (
+                isNativeLine ||
+                isCircle ||
+                item.kind === 'multiline'
+            )
+                ? undefined
+                : points.map(p => ({
+                    x: p.x,
+                    y: p.y,
+                    z: p.z
+                })),
             closed: isCircle || !!item.closed,
             isClosed: isCircle || !!item.closed,
             center: centerVector || undefined,
@@ -104,8 +181,20 @@
             pdfLinetype: item.linetype || 'Continuous',
             pdfDashPattern: Array.isArray(item.dashPattern) ? item.dashPattern.slice() : [],
             pdfSourceWidth: Number(item.sourceWidth) || 0,
-            pdfSourcePoints: Array.isArray(item.sourcePoints) ? item.sourcePoints.map(p => ({ x: Number(p.x), y: Number(p.y), z: Number(p.z) || 0 })) : undefined,
-            pdfSourceFileKey: sourceKey || null, pdfRecognition: isCircle ? 'circle-fit' : (isArc ? 'arc-fit' : 'unchanged')
+            pdfSourcePointCount: Number.isFinite(Number(item.sourcePointCount))
+                ? Math.max(0, Math.floor(Number(item.sourcePointCount)))
+                : (Array.isArray(item.sourcePoints)
+                    ? item.sourcePoints.length
+                    : 0),
+            pdfSourceFileKey: sourceKey || null,
+
+            pdfRecognition: item.kind === 'multiline'
+                ? 'disconnected-dash-fragments'
+                : (
+                    isCircle
+                        ? 'circle-fit'
+                        : (isArc ? 'arc-fit' : 'unchanged')
+                )
         };
         if (cadObject.material && cadObject.material.isLineDashedMaterial &&
             typeof cadObject.computeLineDistances === 'function') cadObject.computeLineDistances();
@@ -398,16 +487,36 @@
                 const batchEnd = Math.min(offset + batchSize, entities.length);
                 for (let i = offset; i < batchEnd; i++) {
                     const item = entities[i];
-                    if (['line', 'polyline', 'circle', 'arc'].includes(item.kind) &&
-                        ((Array.isArray(item.points) && item.points.length >= 2) ||
-                         ((item.kind === 'circle' || item.kind === 'arc') && item.center && Number(item.radius) > 0))) {
-                        if (repairingExistingPdf) { pathCount++; processed++; continue; }
-                        const cadObject = makePdfPathEntity(item, targetLayer, data.sourceKey);
-                        context.addEntity(cadObject);
-                        pathCount++;
+                    if (
+                        ['line', 'polyline', 'circle', 'arc', 'multiline'].includes(item.kind) &&
+                        (
+                            (Array.isArray(item.points) && item.points.length >= 2) ||
+                            (
+                                item.kind === 'multiline' &&
+                                Array.isArray(item.segments) &&
+                                item.segments.length >= 2
+                            ) ||
+                            (
+                                (item.kind === 'circle' || item.kind === 'arc') &&
+                                item.center &&
+                                Number(item.radius) > 0
+                            )
+                        )
+                    ) {
+                        const object = makePdfPathEntity(item, targetLayer, data.sourceKey);
+
+                        if (object) {
+                            context.addEntity(object);
+                            pathCount++;
+                        }
+
                     } else if (item.kind === 'text' && item.text) {
+
                         const existingSprite = existingTextMatches && existingTextMatches.get(item);
-                        if (makePdfText(item, context, targetLayer, existingSprite, data.sourceKey)) textCount++;
+
+                        if (makePdfText(item, context, targetLayer, existingSprite, data.sourceKey)) {
+                            textCount++;
+                        }
                     }
                     processed++;
                 }
@@ -460,16 +569,44 @@
             const end = Math.min(offset + batchSize, entities.length);
             for (let i = offset; i < end; i++) {
                 const item = entities[i];
-                if (['line', 'polyline', 'circle', 'arc'].includes(item.kind) &&
-                    ((Array.isArray(item.points) && item.points.length >= 2) ||
-                     ((item.kind === 'circle' || item.kind === 'arc') && item.center && Number(item.radius) > 0))) {
+                if (
+                    ['line', 'polyline', 'circle', 'arc', 'multiline'].includes(item.kind) &&
+                    (
+                        (Array.isArray(item.points) && item.points.length >= 2) ||
+                        (
+                            item.kind === 'multiline' &&
+                            Array.isArray(item.segments) &&
+                            item.segments.length >= 2
+                        ) ||
+                        (
+                            (item.kind === 'circle' || item.kind === 'arc') &&
+                            item.center &&
+                            Number(item.radius) > 0
+                        )
+                    )
+                ) {
                     const object = makePdfPathEntity(item, session.targetLayer, session.sourceKey);
-                    session.context.addEntity(object);
-                    session.addedObjects.push(object);
-                    session.pathCount++;
+
+                    if (object) {
+                        session.context.addEntity(object);
+                        session.addedObjects.push(object);
+                        session.pathCount++;
+                    }
+
                 } else if (item.kind === 'text' && item.text) {
-                    const object = makePdfText(item, session.context, session.targetLayer, null, session.sourceKey);
-                    if (object) { session.addedObjects.push(object); session.textCount++; }
+
+                    const object = makePdfText(
+                        item,
+                        session.context,
+                        session.targetLayer,
+                        null,
+                        session.sourceKey
+                    );
+
+                    if (object) {
+                        session.addedObjects.push(object);
+                        session.textCount++;
+                    }
                 }
                 session.processed++;
             }
