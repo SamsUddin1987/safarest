@@ -90,6 +90,38 @@
         }
     })();
 
+    // One-time migration: change default Layer 0 lineweight
+    // from 0.00 mm to 0.25 mm.
+    // Existing lineweight options remain unchanged.
+    (function migrateDefaultLayerLineweightTo025() {
+        const migrationKey = STORAGE_KEY + '.defaultLayer0LineweightTo025';
+
+        try {
+            if (global.localStorage.getItem(migrationKey) === '1') return;
+
+            const defaultLayer = settings.layers && settings.layers['0'];
+            let changed = false;
+
+            if (defaultLayer && Number(defaultLayer.lineweight) === 0) {
+                defaultLayer.lineweight = 0.25;
+                changed = true;
+            }
+
+            global.localStorage.setItem(migrationKey, '1');
+
+            if (changed) {
+                save();
+                markProjectDirty();
+            }
+        } catch (_) {
+            const defaultLayer = settings.layers && settings.layers['0'];
+
+            if (defaultLayer && Number(defaultLayer.lineweight) === 0) {
+                defaultLayer.lineweight = 0.25;
+            }
+        }
+    })();
+
     // SAFAR EDGE: migrate legacy default dimension sizes.
     (function migrateDefaultDimensionSizes() {
         let changed = false;
@@ -975,7 +1007,9 @@
         function saveVisibleToStyle(){
           const isGridTab=activeTab==='Grid Annotation';
           const target=Object.assign({},isGridTab?(settings.grid||defaults.grid):(settings.styles[activeName]||currentStyle()));
-          Object.keys(controls).forEach(k=>{const el=controls[k];let v=el && el.mode ? (el.mode.value==='Custom'?el.color.value:el.mode.value) : el.value;if(k==='precision'||k==='angularPrecision')v=Number(v);if(['arrowSize','centerMarkSize','textGap','textHeight','dimensionScale','scale','extensionOffset','extensionOvershoot','bubbleRadius','bubbleOffset','labelTextSize'].includes(k)){v=Number(v);if(!Number.isFinite(v)||v<=0)v=Number(target[k])||1;}if(k==='lineweight')v=v==='Default'?0:(v==='ByLayer'?'ByLayer':Number(v));if(k==='textOutside'||k==='arrowsOutside')v=v==='true';target[k]=v;});
+          Object.keys(controls).forEach(k=>{const el=controls[k];let v=el && el.mode ? (el.mode.value==='Custom'?el.color.value:el.mode.value) : el.value;if(k==='precision'||k==='angularPrecision')v=Number(v);if(['arrowSize','centerMarkSize','textGap','textHeight','dimensionScale','scale','extensionOffset','extensionOvershoot','bubbleRadius','bubbleOffset','labelTextSize'].includes(k)){v=Number(v);if(!Number.isFinite(v)||v<=0)v=Number(target[k])||1;}
+          if(k==='lineweight')v=v==='Default'?0.25:(v==='ByLayer'?'ByLayer':Number(v));
+          if(k==='textOutside'||k==='arrowsOutside')v=v==='true';target[k]=v;});
           if(isGridTab) settings.grid=target; else settings.styles[activeName]=target;
         }
         function renderTabs(){tabs.innerHTML='';tabNames.forEach(t=>{const b=document.createElement('button');b.type='button';b.className='safar-tab'+(t===activeTab?' active':'');b.textContent=t;b.onclick=()=>{saveVisibleToStyle();activeTab=t;renderTabs();renderFields();};tabs.append(b);});}
@@ -1233,7 +1267,15 @@
             };
             const lt=document.createElement('select');lt.className='safar-layer-control';['Continuous','Dashed','Dashed2','Hidden','Center','Center2','Dotted','Dash-Dot','Phantom'].forEach(v=>{const o=document.createElement('option');o.value=v;o.textContent=v;lt.append(o);});lt.value=l.linetype||'Continuous';lt.onchange=()=>{l.linetype=lt.value;save();markProjectDirty();applyLayerStates();refreshAll();};td(lt);
             const factor=document.createElement('input');factor.type='number';factor.min='0.01';factor.max='100';factor.step='0.1';factor.value=String(Math.max(0.01,Number(l.linetypeFactor)||1));factor.title='Linetype scale factor (1 = standard pattern)';factor.className='safar-layer-control';factor.style.width='82px';factor.onchange=()=>{const value=Number(factor.value);if(!Number.isFinite(value)||value<=0){factor.value=String(l.linetypeFactor||1);return;}l.linetypeFactor=Math.max(0.01,Math.min(100,value));factor.value=String(l.linetypeFactor);save();markProjectDirty();applyLayerStates();refreshAll();};td(factor);
-            const lw=document.createElement('select');lw.className='safar-layer-control';['Default','0.00','0.05','0.09','0.13','0.15','0.18','0.20','0.25','0.30','0.35','0.40','0.50','0.53','0.60','0.70','0.80','1.00','1.06','1.20','1.40','1.58','2.00','2.11'].forEach(v=>{const o=document.createElement('option');o.value=v;o.textContent=v==='Default'?v:v+' mm';lw.append(o);});lw.value=String(l.lineweight||'Default');lw.onchange=()=>{l.lineweight=lw.value==='Default'?0:Number(lw.value);save();markProjectDirty();applyLayerStates();refreshAll();};td(lw);
+            const lw=document.createElement('select');lw.className='safar-layer-control';['Default','0.00','0.05','0.09','0.13','0.15','0.18','0.20','0.25','0.30','0.35','0.40','0.50','0.53','0.60','0.70','0.80','1.00','1.06','1.20','1.40','1.58','2.00','2.11'].forEach(v=>{const o=document.createElement('option');o.value=v;o.textContent=v==='Default'?v:v+' mm';lw.append(o);});lw.value=String(l.lineweight||'Default');
+            lw.onchange=()=>{
+                l.lineweight=lw.value==='Default'?0.25:Number(lw.value);
+                save();
+                markProjectDirty();
+                applyLayerStates();
+                refreshAll();
+            };
+            td(lw);
             const plot=document.createElement('input');plot.type='checkbox';plot.checked=l.plot!==false;plot.title='Include this layer when plotting';plot.onchange=()=>{l.plot=plot.checked;save();markProjectDirty();applyLayerStates();};td(plot);
             body.append(tr);
         });}

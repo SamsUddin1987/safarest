@@ -299,6 +299,59 @@ window.CADSnapping.getDimensionBasePoint = function () {
 };
 
 window.CADSnapping.invalidate = invalidateCadSnapCache;
+// Temporarily suppress drafting aids for commands such as OFFSET.
+// Original workspace preferences are preserved.
+window.CADSnapping.suspendInteractionAids = function () {
+    const previous = {
+        osnapOn,
+        otrackOn
+    };
+
+    osnapOn = false;
+    otrackOn = false;
+
+    currentSnap = null;
+
+    if (typeof hideSnapMarker === 'function') {
+        hideSnapMarker();
+    }
+
+    if (typeof cancelOtrackAcquisition === 'function') {
+        cancelOtrackAcquisition();
+    }
+
+    if (typeof hideOtrackGuide === 'function') {
+        hideOtrackGuide();
+    }
+
+    updateStatusBar();
+
+    let restored = false;
+
+    return function restoreInteractionAids() {
+        if (restored) return;
+        restored = true;
+
+        osnapOn = previous.osnapOn;
+        otrackOn = previous.otrackOn;
+
+        currentSnap = null;
+
+        if (typeof hideSnapMarker === 'function') {
+            hideSnapMarker();
+        }
+
+        if (typeof cancelOtrackAcquisition === 'function') {
+            cancelOtrackAcquisition();
+        }
+
+        if (typeof hideOtrackGuide === 'function') {
+            hideOtrackGuide();
+        }
+
+        updateStatusBar();
+    };
+};
 function invalidateCadSelectionIndex(reason) {
     if (window.CADSelectionSpatialIndex && typeof window.CADSelectionSpatialIndex.invalidate === 'function') {
         window.CADSelectionSpatialIndex.invalidate(reason);

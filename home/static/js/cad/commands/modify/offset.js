@@ -37,6 +37,14 @@
     let offsetDistance = 0;
     let pendingObjects = [];
     let changedCount = 0;
+    let restoreOffsetDraftingAids = null;
+
+    function restoreOffsetAids() {
+        if (typeof restoreOffsetDraftingAids === 'function') {
+            restoreOffsetDraftingAids();
+            restoreOffsetDraftingAids = null;
+        }
+    }
 
     function reset() {
         phase = PHASE.SELECT;
@@ -241,6 +249,125 @@
         return best;
     }
 
+    function cloneOffsetSource(source) {
+        const wideLines = window.SafarEdgeWideLines;
+        const visualState = window.CADVisualState;
+
+        const selectedObjects = window.CADSelection &&
+            typeof window.CADSelection.getObjects === 'function'
+                ? window.CADSelection.getObjects()
+                : [];
+
+        const wasSelected = selectedObjects.includes(source);
+
+        // Temporarily restore the original drawing appearance.
+        // This prevents the selection colour from being copied.
+        if (visualState && typeof visualState.apply === 'function') {
+            visualState.apply(source, 'normal');
+        }
+
+        const serializationToken =
+            wideLines &&
+            typeof wideLines.beginSerialization === 'function'
+                ? wideLines.beginSerialization(source)
+                : null;
+
+        let copy;
+
+        try {
+            copy = source.clone(true);
+
+            // Deep-clone geometry, materials and userData.
+            // This also prevents the new object sharing source materials.
+            const cloneTree = (src, dst) => {
+                if (src.geometry) {
+                    dst.geometry = src.geometry.clone();
+                }
+
+                if (src.material) {
+                    const cloneMaterial = material => {
+                        if (!material) return material;
+                        return material.clone();
+                    };
+
+                    dst.material = Array.isArray(src.material)
+                        ? src.material.map(cloneMaterial)
+                        : cloneMaterial(src.material);
+                }
+
+                // Do not copy renderer callbacks from the original object.
+                // The wide-line engine must install a fresh callback for the new object.
+                dst.onBeforeRender = function () {};
+                dst.onAfterRender = function () {};
+
+                dst.userData = JSON.parse(
+                    JSON.stringify(src.userData || {})
+                );
+
+                // Never carry the original selection highlight into a new object.
+                delete dst.userData.__cadSelectionHighlightHex;
+
+                const childCount = Math.min(
+                    src.children.length,
+                    dst.children.length
+                );
+
+                for (let i = 0; i < childCount; i++) {
+                    cloneTree(src.children[i], dst.children[i]);
+                }
+            };
+
+            cloneTree(source, copy);
+
+            return copy;
+
+        } finally {
+            if (
+                serializationToken &&
+                wideLines &&
+                typeof wideLines.endSerialization === 'function'
+            ) {
+                wideLines.endSerialization(serializationToken);
+            }
+
+            // Restore the original source's selection appearance.
+            if (wasSelected && visualState &&
+                typeof visualState.apply === 'function') {
+                visualState.apply(source, 'selected');
+            }
+        }
+    }
+
+    function removeCopiedWideLineVisuals(object) {
+        const visuals = [];
+
+        object.traverse(child => {
+            if (
+                child !== object &&
+                child.name === 'SAFAR_EDGE_WIDE_LINE_VISUAL'
+            ) {
+                visuals.push(child);
+            }
+        });
+
+        visuals.forEach(child => {
+            if (child.parent) {
+                child.parent.remove(child);
+            }
+        });
+    }
+
+    function getOffsetUserData(source) {
+        const data = JSON.parse(
+            JSON.stringify(source.userData || {})
+        );
+
+        // The offset entity must start with normal drawing appearance.
+        delete data.__cadSelectionHighlightHex;
+
+        return data;
+    }
+
     function createOffset(source, sidePoint) {
         const type = String(source.userData.type).toLowerCase();
 
@@ -271,10 +398,12 @@
                 ));
             }
 
-            const copy = source.clone();
+            const copy = cloneOffsetSource(source);
+            removeCopiedWideLineVisuals(copy);
+
             copy.geometry = new THREE.BufferGeometry().setFromPoints(points);
             copy.userData = {
-                ...source.userData,
+                ...getOffsetUserData(source),
                 center: { ...center },
                 radius: newRadius,
                 type: 'circle'
@@ -302,13 +431,18 @@
 
         if (!result) return null;
 
-        const copy = source.clone();
+        const copy = cloneOffsetSource(source);
+        removeCopiedWideLineVisuals(copy);
+
+        // Remove the original object's copied wide-line visual.
+        // A fresh visual will be generated for the offset geometry.
+        removeCopiedWideLineVisuals(copy);
 
         copy.geometry = new THREE.BufferGeometry().setFromPoints(result);
         copy.geometry.computeBoundingSphere();
 
         copy.userData = {
-            ...source.userData,
+            ...getOffsetUserData(source),
             type: type === 'line' ? 'line' : 'polyline',
             points: result.map(p => ({
                 x: p.x,
@@ -334,6 +468,13 @@
 
         pendingObjects.forEach(object => {
             context.addEntity(object, false);
+
+            const wideLines = window.SafarEdgeWideLines;
+
+            if (wideLines &&
+                typeof wideLines.attachTree === 'function') {
+                wideLines.attachTree(object);
+            }
         });
 
         context.recordReplace([], pendingObjects);
@@ -366,6 +507,15 @@
     CAD.registerTool('offset', {
         onStart(context) {
             reset();
+
+            // Suppress OSNAP and OTRACK only during OFFSET.
+            if (
+                window.CADSnapping &&
+                typeof window.CADSnapping.suspendInteractionAids === 'function'
+            ) {
+                restoreOffsetDraftingAids =
+                    window.CADSnapping.suspendInteractionAids();
+            }
 
             // Allow numeric distance input to reach this tool's onOption() handler.
             context.updateState({ isDrawing: true });
@@ -456,6 +606,7 @@
         },
 
         onFinish() {
+            restoreOffsetAids();
             reset();
         }
     });

@@ -106,9 +106,19 @@
     function setGeometryPoints(object, points) {
         if (!object.geometry || !points || points.length < 2) return false;
 
-        object.geometry.dispose();
-        object.geometry = new THREE.BufferGeometry().setFromPoints(points);
-        object.geometry.computeBoundingSphere();
+        // Create the replacement geometry before disposing the old geometry.
+        const nextGeometry = new THREE.BufferGeometry().setFromPoints(points);
+
+        nextGeometry.computeBoundingBox();
+        nextGeometry.computeBoundingSphere();
+
+        // Replace the original geometry.
+        const oldGeometry = object.geometry;
+        object.geometry = nextGeometry;
+
+        if (oldGeometry) {
+            oldGeometry.dispose();
+        }
 
         if (object.userData) {
             object.userData.points = points.map(point => ({
@@ -116,14 +126,29 @@
                 y: point.y,
                 z: point.z
             }));
+
             // Trimming a closed primitive produces an open polyline fragment.
-            // Do not leave stale circle/rectangle/closed flags on the result.
             object.userData.type = 'polyline';
             object.userData.entityKind = 'polyline';
             object.userData.closed = false;
             object.userData.isClosed = false;
+
             delete object.userData.center;
             delete object.userData.radius;
+        }
+
+        // Rebuild the wide-line overlay against the new geometry.
+        // The previous overlay may still reference the old geometry.
+        const wideLines = window.SafarEdgeWideLines;
+
+        if (wideLines) {
+            if (typeof wideLines.dispose === 'function') {
+                wideLines.dispose(object);
+            }
+
+            if (typeof wideLines.attachTree === 'function') {
+                wideLines.attachTree(object);
+            }
         }
 
         return true;
@@ -261,7 +286,19 @@
 
     function makeTrimPolylineLike(source, points) {
         if (!source || !Array.isArray(points) || points.length < 2) return null;
+
+        // Restore the original source material before cloning it.
+        // The wide-line renderer may have temporarily suppressed it.
+        const wideLines = window.SafarEdgeWideLines;
+
+        if (wideLines && typeof wideLines.dispose === 'function') {
+            wideLines.dispose(source);
+        }
+
         const geometry = new THREE.BufferGeometry().setFromPoints(points);
+        geometry.computeBoundingBox();
+        geometry.computeBoundingSphere();
+
         const sourceMaterial = Array.isArray(source.material)
             ? source.material[0]
             : source.material;

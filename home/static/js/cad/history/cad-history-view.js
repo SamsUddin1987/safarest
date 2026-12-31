@@ -200,6 +200,15 @@ function undo() {
 
         }
 
+    } else if (a.type === 'delete') {
+        // Restore erased objects.
+        addEntities(a.objs || [], false);
+
+    } else if (a.type === 'replace') {
+        // Undo replacement: remove generated objects and restore originals.
+        removeEntities(a.afterObjects || []);
+        addEntities(a.beforeObjects || [], false);
+
     } else if (a.type === 'move') {
         translateCadObjects(a.objs, -a.dx, -a.dy, -(a.dz || 0));
 
@@ -231,6 +240,15 @@ function redo() {
     hoverObject = null;
     if (a.type === 'add') {
         addEntities(a.objs || [], false);
+
+    } else if (a.type === 'delete') {
+        // Redo deletion.
+        removeEntities(a.objs || []);
+
+    } else if (a.type === 'replace') {
+        // Redo replacement: remove originals and restore generated objects.
+        removeEntities(a.beforeObjects || []);
+        addEntities(a.afterObjects || [], false);
 
     } else if (a.type === 'move') {
         translateCadObjects(a.objs, a.dx, a.dy, a.dz || 0);

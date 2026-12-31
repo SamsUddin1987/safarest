@@ -565,23 +565,30 @@ def _group_progressive_chord_arcs(paths):
     return output, consumed
 
 
+
+
 def _group_disconnected_dash_fragments(
         paths,
         excluded_indices=None,
-        min_fragments=4,
-        angle_tolerance_deg=1.0,
-        line_tolerance=0.35,
-        min_gap=0.35,
-        max_gap_to_length=3.0):
+        min_fragments=3,
+        angle_tolerance_deg=2.5,
+        line_tolerance=0.8,
+        min_gap=0.02,
+        max_gap_to_length=8.0):
 
-    """Group repeated, collinear and equally spaced PDF line fragments.
+    """
+    Group disconnected straight PDF strokes into logical dashed,
+    hidden and centre-line CAD entities.
 
-    Every original dash remains a separate physical segment.
-    Only the CAD entity wrapper is combined.
+    Supports variable fragment lengths and gaps.
+    Colour, layer, width and PDF dash descriptors are not
+    mandatory matching conditions.
+
+    Original physical dash segments are preserved.
     """
 
     excluded = set(excluded_indices or ())
-    buckets = {}
+    records = []
 
     for index, path in enumerate(paths):
 
@@ -593,7 +600,8 @@ def _group_disconnected_dash_fragments(
         if len(pts) != 2:
             continue
 
-        (x1, y1), (x2, y2) = pts
+        x1, y1 = pts[0]
+        x2, y2 = pts[1]
 
         dx = x2 - x1
         dy = y2 - y1
@@ -603,59 +611,156 @@ def _group_disconnected_dash_fragments(
             continue
 
         angle = math.atan2(dy, dx) % math.pi
-        angle_step = math.radians(angle_tolerance_deg)
-        angle_key = round(angle / angle_step)
 
-        ux, uy = math.cos(angle), math.sin(angle)
-        nx, ny = -uy, ux
-
-        offset = (
-            ((x1 + x2) * 0.5) * nx +
-            ((y1 + y2) * 0.5) * ny
-        )
-
-        style = (
-            path.get("color"),
-            path.get("layer"),
-            path.get("linetype", "Continuous"),
-            tuple(path.get("dash_pattern", ())),
-            path.get("width", 0.0)
-        )
-
-        offset_key = round(offset / line_tolerance)
-        key = (style, angle_key, offset_key)
-
-        projection = (
-            x1 * ux + y1 * uy,
-            x2 * ux + y2 * uy
-        )
-
-        lo, hi = sorted(projection)
-
-        buckets.setdefault(key, []).append({
+        records.append({
             "index": index,
-            "lo": lo,
-            "hi": hi,
-            "length": length,
+            "path": path,
             "points": pts,
-            "ux": ux,
-            "uy": uy,
-            "nx": nx,
-            "ny": ny,
-            "offset": offset,
-            "path": path
+            "length": length,
+            "angle": angle,
+            "midpoint": ((x1 + x2) / 2, (y1 + y2) / 2)
         })
 
     groups = []
     consumed = set()
 
-    for entries in buckets.values():
+    if len(records) < min_fragments:
+        return groups, consumed
 
-        if len(entries) < min_fragments:
+    angle_tolerance = math.radians(angle_tolerance_deg)
+
+    def angle_difference(a, b):
+        difference = abs(a - b) % math.pi
+        return min(difference, math.pi - difference)
+
+    def median(values):
+        values = sorted(values)
+        n = len(values)
+        m = n // 2
+
+        if n % 2:
+            return values[m]
+
+        return (values[m - 1] + values[m]) / 2.0
+
+    # ---------------------------------------------------------
+    # 1. Cluster fragments by direction.
+    # ---------------------------------------------------------
+
+    # Cluster directions using doubled angles.
+    # This correctly treats 0 degrees and 180 degrees
+    # as the same undirected line orientation.
+
+    direction_clusters = []
+
+    for item in records:
+
+        matched = None
+
+        for cluster in direction_clusters:
+
+            sin_total = sum(
+                math.sin(2 * entry["angle"])
+                for entry in cluster
+            )
+
+            cos_total = sum(
+                math.cos(2 * entry["angle"])
+                for entry in cluster
+            )
+
+            reference = (
+                math.atan2(sin_total, cos_total) / 2.0
+            ) % math.pi
+
+            if angle_difference(item["angle"], reference) <= angle_tolerance:
+                matched = cluster
+                break
+
+        if matched is None:
+            direction_clusters.append([item])
+        else:
+            matched.append(item)
+
+    # ---------------------------------------------------------
+    # 2. Separate parallel lines using perpendicular distance.
+    # ---------------------------------------------------------
+
+    baseline_clusters = []
+
+    for direction_cluster in direction_clusters:
+
+        sin_total = sum(
+            math.sin(2 * item["angle"])
+            for item in direction_cluster
+        )
+
+        cos_total = sum(
+            math.cos(2 * item["angle"])
+            for item in direction_cluster
+        )
+
+        reference_angle = (
+            math.atan2(sin_total, cos_total) / 2.0
+        ) % math.pi
+
+        ux = math.cos(reference_angle)
+        uy = math.sin(reference_angle)
+
+        nx = -uy
+        ny = ux
+
+        for item in direction_cluster:
+
+            mx, my = item["midpoint"]
+
+            item["projection"] = mx * ux + my * uy
+            item["offset"] = mx * nx + my * ny
+
+        direction_cluster.sort(
+            key=lambda item: item["offset"]
+        )
+
+        local_clusters = []
+
+        for item in direction_cluster:
+
+            matched = None
+
+            for cluster in reversed(local_clusters):
+
+                reference_offset = cluster[0]["offset"]
+
+                tolerance = max(
+                    line_tolerance,
+                    min(item["length"], cluster[0]["length"]) * 0.04
+                )
+
+                if abs(item["offset"] - reference_offset) <= tolerance:
+                    matched = cluster
+                    break
+
+                if item["offset"] - reference_offset > tolerance:
+                    break
+
+            if matched is None:
+                local_clusters.append([item])
+            else:
+                matched.append(item)
+
+        baseline_clusters.extend(local_clusters)
+
+    # ---------------------------------------------------------
+    # 3. Find repeated fragments along each baseline.
+    # ---------------------------------------------------------
+
+    for baseline in baseline_clusters:
+
+        if len(baseline) < min_fragments:
             continue
 
-        entries.sort(
-            key=lambda item: (item["lo"], item["hi"])
+        baseline.sort(
+            key=lambda item: item["projection"]
         )
 
         run = []
@@ -665,50 +770,71 @@ def _group_disconnected_dash_fragments(
             if len(items) < min_fragments:
                 return
 
-            lengths = [item["length"] for item in items]
-
-            median_length = sorted(lengths)[len(lengths) // 2]
-
-            if median_length <= 0:
-                return
-
-            if (
-                (max(lengths) - min(lengths)) /
-                median_length > 0.30
-            ):
-                return
-
-            gaps = [
-                items[i + 1]["lo"] - items[i]["hi"]
-                for i in range(len(items) - 1)
-            ]
-
-            if not gaps or any(
-                gap < min_gap or
-                gap > median_length * max_gap_to_length
-                for gap in gaps
-            ):
-                return
-
-            gap_median = sorted(gaps)[len(gaps) // 2]
-
-            if (
-                gap_median <= 0 or
-                (max(gaps) - min(gaps)) / gap_median > 0.45
-            ):
-                return
-
-            offsets = [item["offset"] for item in items]
-
-            if max(offsets) - min(offsets) > line_tolerance * 1.5:
-                return
-
             indices = [item["index"] for item in items]
 
             if any(index in consumed for index in indices):
                 return
 
+            lengths = [item["length"] for item in items]
+            median_length = median(lengths)
+
+            if median_length <= 0:
+                return
+
+            # Permit variable-length centre-line patterns.
+            # Reject only extreme isolated outliers.
+            if min(lengths) < median_length * 0.08:
+                return
+
+            if max(lengths) > median_length * 12.0:
+                return
+
+            gaps = [
+                items[i + 1]["projection"]
+                - items[i]["projection"]
+                - (
+                    items[i]["projection"] -
+                    items[i]["length"] / 2.0
+                    - items[i]["projection"]
+                    + items[i]["length"] / 2.0
+                )
+                for i in range(len(items) - 1)
+            ]
+
+            # Calculate actual projected end-to-start distances.
+            gaps = []
+
+            for i in range(len(items) - 1):
+
+                current = items[i]
+                following = items[i + 1]
+
+                current_end = current["projection"] + current["length"] / 2.0
+                following_start = following["projection"] - following["length"] / 2.0
+
+                gaps.append(following_start - current_end)
+
+            if not gaps:
+                return
+
+            for i, gap in enumerate(gaps):
+
+                local_length = max(
+                    items[i]["length"],
+                    items[i + 1]["length"]
+                )
+
+                if gap < min_gap:
+                    return
+
+                if gap > max(
+                    10.0,
+                    local_length * max_gap_to_length
+                ):
+                    return
+
             first = items[0]["path"]
+
             segments = []
 
             for item in items:
@@ -724,53 +850,60 @@ def _group_disconnected_dash_fragments(
                     }
                 ])
 
+            median_gap = median(gaps)
+
             groups.append({
                 "indices": indices,
                 "segments": segments,
-                "color": first["color"],
-                "layer": first["layer"],
+                "color": first.get("color"),
+                "layer": first.get("layer"),
                 "linetype": first.get("linetype", "Continuous"),
                 "dash_pattern": first.get("dash_pattern", []),
                 "width": first.get("width", 0.0),
-                "fragmentCount": len(items)
+                "fragmentCount": len(items),
+                "recognitionFeatures": {
+                    "medianDashLength": round(median_length, 6),
+                    "medianGap": round(median_gap, 6),
+                    "gapToDashRatio": round(
+                        median_gap / median_length, 6
+                    ),
+                    "lengthVariation": round(
+                        max(lengths) / min(lengths), 6
+                    ),
+                    "gapVariation": round(
+                        max(gaps) / max(min(gaps), 1e-9), 6
+                    )
+                }
             })
 
             consumed.update(indices)
 
-        for item in entries:
+        for item in baseline:
 
             if not run:
                 run = [item]
                 continue
 
             previous = run[-1]
-            gap = item["lo"] - previous["hi"]
-            candidate = run + [item]
 
-            lengths = [
-                value["length"] for value in candidate
-            ]
-
-            median_length = sorted(lengths)[len(lengths) // 2]
-
-            aligned = (
-                abs(item["offset"] - previous["offset"])
-                <= line_tolerance
+            previous_end = (
+                previous["projection"] + previous["length"] / 2.0
             )
 
-            reasonable_gap = (
-                min_gap <= gap <=
-                median_length * max_gap_to_length
+            current_start = (
+                item["projection"] - item["length"] / 2.0
             )
 
-            similar_length = (
-                (max(lengths) - min(lengths)) /
-                max(median_length, 1e-9) <= 0.30
+            gap = current_start - previous_end
+
+            local_limit = max(
+                10.0,
+                max(previous["length"], item["length"])
+                * max_gap_to_length
             )
 
-            if aligned and reasonable_gap and similar_length:
+            if min_gap <= gap <= local_limit:
                 run.append(item)
-
             else:
                 finish_run(run)
                 run = [item]
@@ -902,6 +1035,20 @@ def extract_pdf_page(pdf_bytes, page_number=1, scale=1.0):
             merged_paths,
             excluded_indices=consumed_fragment_indices
         )
+
+        print("\n===== SAFAR EDGE DASH RECOGNITION =====")
+        print("Total merged paths:", len(merged_paths))
+        print("Total dash groups:", len(dash_groups))
+        print("Total consumed fragments:", len(consumed_dash_indices))
+
+        for group_no, group in enumerate(dash_groups, 1):
+            print(
+                "GROUP", group_no,
+                "Fragments:", group.get("fragmentCount"),
+                "Features:", group.get("recognitionFeatures")
+            )
+
+        print("=======================================\n")
 
         dash_groups_by_start = {
             min(group["indices"]): group

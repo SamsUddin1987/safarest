@@ -380,6 +380,26 @@
           return;
       }
 
+      // No selection: lineweight changes update the default
+      // for newly created objects only.
+      if (key === 'lineweight') {
+          global.SafarEdgeCurrentObjectProperties = Object.assign(
+              {},
+              normalize(global.SafarEdgeCurrentObjectProperties || defaults),
+              {
+                  lineweight: values.lineweight
+              }
+          );
+
+          $('sop-count').textContent = 'CURRENT DEFAULTS';
+          $('sop-status').textContent =
+              'Default thickness set to ' + values.lineweight +
+              '. Existing objects are unchanged.';
+
+          refreshDisplay();
+          return;
+      }
+
       // Other no-selection properties retain their existing layer-level behaviour.
       const dim = global.CAD && global.CAD.Dimension;
       const layerName = dim && typeof dim.getCurrentLayer === 'function'
@@ -906,12 +926,8 @@
         lineweight: selected.length
             ? (overrides.lineweight != null
                 ? String(overrides.lineweight)
-                : String(layer.lineweight != null ? layer.lineweight : 'ByLayer'))
-            : (
-                currentDefaults.lineweight === 'ByLayer'
-                    ? String(layer.lineweight != null ? layer.lineweight : 'ByLayer')
-                    : String(currentDefaults.lineweight || 'ByLayer')
-            ),
+                : 'ByLayer')
+            : String(currentDefaults.lineweight || 'ByLayer'),
 
         linetype: selected.length
             ? (overrides.linetype || layer.linetype || 'Continuous')
