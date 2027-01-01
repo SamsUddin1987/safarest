@@ -29,12 +29,20 @@ function forEachCadMaterial(object, callback) {
 // original colour. Cyan remains the preferred colour; alternatives are
 // used automatically when cyan is too similar to the original.
 function getCadSelectionHighlightHex(material) {
-    const baseColor = cadOriginalMaterialColors.get(material);
-    const originalHex = baseColor
-        ? baseColor.getHex()
-        : material.color.getHex();
-
     const primary = 0x00ffff;
+
+    // Safely handle objects without a valid material colour.
+    if (!material) return primary;
+
+    const baseColor = cadOriginalMaterialColors.get(material);
+
+    const sourceColor = baseColor || material.color;
+
+    if (!sourceColor || typeof sourceColor.getHex !== 'function') {
+        return primary;
+    }
+
+    const originalHex = sourceColor.getHex();
 
     const rgb = hex => [
         (hex >> 16) & 255,
@@ -45,6 +53,7 @@ function getCadSelectionHighlightHex(material) {
     const distance = (a, b) => {
         const A = rgb(a);
         const B = rgb(b);
+
         return Math.sqrt(
             (A[0] - B[0]) ** 2 +
             (A[1] - B[1]) ** 2 +
@@ -57,16 +66,14 @@ function getCadSelectionHighlightHex(material) {
         return primary;
     }
 
-    // Automatic fallback palette. Choose the colour with the greatest
-    // contrast against the original object colour.
     const fallbackColors = [
-        0xffff00, // yellow
-        0xff00ff, // magenta
-        0x00ff00, // lime
-        0xffffff, // white
-        0xff3333, // red
-        0x3366ff, // blue
-        0xff8800  // orange
+        0xffff00,
+        0xff00ff,
+        0x00ff00,
+        0xffffff,
+        0xff3333,
+        0x3366ff,
+        0xff8800
     ];
 
     let bestColor = fallbackColors[0];

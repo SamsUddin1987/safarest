@@ -1905,9 +1905,40 @@ function cloneCadObject(source) {
     const cloneTree = (src, dst) => {
         if (src.geometry) dst.geometry = src.geometry.clone();
         if (src.material) {
+            const cloneMaterial = material => {
+                if (!material) return material;
+
+                const cloned = material.clone();
+
+                // Keep the original shared MSDF atlas texture.
+                if (
+                    src.userData?.msdfTextPilot === true &&
+                    material.uniforms?.uMap &&
+                    cloned.uniforms?.uMap
+                ) {
+                    cloned.uniforms.uMap.value = material.uniforms.uMap.value;
+                }
+
+                // Preserve custom MSDF and other shader callbacks.
+                if (typeof material.onBeforeCompile === 'function') {
+                    cloned.onBeforeCompile = material.onBeforeCompile;
+                }
+
+                if (typeof material.customProgramCacheKey === 'function') {
+                    cloned.customProgramCacheKey = material.customProgramCacheKey;
+                }
+
+                // Preserve the original shared texture for MSDF rendering.
+                if (material.userData?.safarEdgeMSDF === true) {
+                    cloned.map = material.map;
+                }
+
+                return cloned;
+            };
+
             dst.material = Array.isArray(src.material)
-                ? src.material.map(m => m ? m.clone() : m)
-                : src.material.clone();
+                ? src.material.map(cloneMaterial)
+                : cloneMaterial(src.material);
         }
 
         // Object3D.clone() does NOT copy onBeforeRender. Dimension text uses

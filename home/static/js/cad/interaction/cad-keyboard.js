@@ -136,86 +136,105 @@ function onKeyDown(event) {
     }
 }
 
-function onMouseWheel(event) {
 
+function onMouseWheel(event) {
     event.preventDefault();
+
+    if (!renderer || !camera) return;
+
+    const rect = renderer.domElement.getBoundingClientRect();
+
+    if (!rect.width || !rect.height) return;
+
+    // Convert wheel movement into pixels.
+    // Trackpads normally provide smaller, more frequent delta values.
+    let deltaPixels = event.deltaY;
+
+    if (event.deltaMode === 1) {
+        deltaPixels *= 16;
+    } else if (event.deltaMode === 2) {
+        deltaPixels *= rect.height;
+    }
+
+    // Prevent unusually large individual zoom jumps.
+    deltaPixels = Math.max(-40, Math.min(40, deltaPixels));
+
+    if (Math.abs(deltaPixels) < 0.01) return;
+
+    // Exponential scaling gives smooth, proportional zoom.
+    // Negative delta = zoom in; positive delta = zoom out.
+    const zoomFactor = Math.exp(-deltaPixels * 0.0028);
+
+    let zoomChanged = false;
 
     if (window.CADView && window.CADView.zoomAt) {
 
-        window.CADView.zoomAt(
+        zoomChanged = window.CADView.zoomAt(
             event.clientX,
             event.clientY,
-            event.deltaY < 0 ? 1.1 : (1 / 1.1),
+            zoomFactor,
             true
         );
 
     } else {
 
-        const rect = renderer.domElement.getBoundingClientRect();
-
+        // Compatibility fallback.
         const ndcX =
             ((event.clientX - rect.left) / rect.width) * 2 - 1;
 
         const ndcY =
             -((event.clientY - rect.top) / rect.height) * 2 + 1;
 
-        mouse.x = ndcX;
-        mouse.y = ndcY;
-
         const halfW = (camera.right - camera.left) / 2;
         const halfH = (camera.top - camera.bottom) / 2;
 
-        const oldZoom = camera.zoom;
+        const oldZoom = camera.zoom || 1;
 
-        const wx =
+        const worldX =
             camera.position.x + (ndcX * halfW) / oldZoom;
 
-        const wy =
+        const worldY =
             camera.position.y + (ndcY * halfH) / oldZoom;
 
-        const minZoom = window.CADView ? window.CADView.MIN_ZOOM : 0.000001;
-        const maxZoom = window.CADView ? window.CADView.MAX_ZOOM : 100;
+        const minZoom = window.CADView
+            ? window.CADView.MIN_ZOOM : 0.000001;
+
+        const maxZoom = window.CADView
+            ? window.CADView.MAX_ZOOM : 100;
+
         const newZoom = Math.max(
             minZoom,
-            Math.min(
-                oldZoom * (event.deltaY < 0 ? 1.1 : 1 / 1.1),
-                maxZoom
-            )
+            Math.min(oldZoom * zoomFactor, maxZoom)
         );
 
-        if (newZoom !== oldZoom) {
+        if (Math.abs(newZoom - oldZoom) > 1e-10) {
 
             camera.zoom = newZoom;
 
             camera.position.x =
-                wx - (ndcX * halfW) / newZoom;
+                worldX - (ndcX * halfW) / newZoom;
 
             camera.position.y =
-                wy - (ndcY * halfH) / newZoom;
+                worldY - (ndcY * halfH) / newZoom;
 
             camera.updateProjectionMatrix();
             camera.updateMatrixWorld(true);
 
+            zoomChanged = true;
         }
-
     }
 
-    const pt = getDrawPoint();
+    if (!zoomChanged) return;
 
+    // Refresh the active drawing tool preview after zooming.
+    const pt = getDrawPoint();
     const activeTool = CAD.getTool(currentTool);
 
     if (activeTool && typeof activeTool.onPreview === 'function') {
-
         activeTool.onPreview(pt, CAD.createContext());
-
-    }
-
-    else if (isDrawing && basePoint) {
-
+    } else if (isDrawing && basePoint) {
         updateActiveBufferPreview(pt);
-
     }
-
 }
 
 function onWindowResize() {

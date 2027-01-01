@@ -54,10 +54,38 @@
 
                         const cloned = material.clone();
 
-                        if (material.map && dst.isSprite) {
-                            cloned.map = material.map.clone();
-                            cloned.map.needsUpdate = true;
+                        // Preserve custom MSDF shader callbacks.
+                        if (typeof material.onBeforeCompile === 'function') {
+                            cloned.onBeforeCompile = material.onBeforeCompile;
                         }
+
+                        if (typeof material.customProgramCacheKey === 'function') {
+                            cloned.customProgramCacheKey = material.customProgramCacheKey;
+                        }
+
+                        // MSDF text uses a shared atlas through the uMap uniform.
+                        // Identify MSDF using the owning TEXT object's metadata.
+                        if (
+                            src.userData?.msdfTextPilot === true &&
+                            material.uniforms?.uMap?.value
+                        ) {
+                            cloned.uniforms.uMap.value = material.uniforms.uMap.value;
+                        } else if (
+                                src.userData?.msdfTextPilot === true &&
+                                material.uniforms?.uMap?.value
+                            ) {
+                                cloned.uniforms.uMap.value = material.uniforms.uMap.value;
+
+                                if (material.uniforms.uColor?.value) {
+                                    cloned.uniforms.uColor.value =
+                                        material.uniforms.uColor.value.clone();
+                                }
+                            } else if (material.userData?.safarEdgeMSDF === true) {
+                                cloned.map = material.map;
+                            } else if (material.map && dst.isSprite) {
+                                cloned.map = material.map.clone();
+                                cloned.map.needsUpdate = true;
+                            }
 
                         return cloned;
                     };
@@ -120,6 +148,55 @@
             : (object.material ? [object.material] : []);
         materials.forEach(material => callback(material, object));
         (object.children || []).forEach(child => visitObjectMaterials(child, callback));
+    }
+
+    function createCopyPreview(context, sources) {
+        const scene = context.getScene();
+
+        const previews = (sources || []).map(source => {
+            // Use COPY's own complete cloning implementation.
+            const copy = cloneCadObject(source);
+
+            // Apply preview appearance recursively.
+            visitObjectMaterials(copy, (material, object) => {
+                if (!material) return;
+
+                const isMSDFText =
+                    object.userData?.msdfTextPilot === true;
+
+                material.transparent = true;
+                material.depthWrite = false;
+
+                if (isMSDFText) {
+                    // Preserve MSDF rendering behaviour.
+                    material.depthTest = false;
+
+                    // MSDF text colour is controlled by this uniform.
+                    if (material.uniforms?.uColor?.value) {
+                        material.uniforms.uColor.value.setHex(0x00e5ff);
+                    }
+
+                    material.needsUpdate = true;
+                    return;
+                }
+
+                material.depthTest = true;
+                material.opacity = 0.68;
+
+                if (material.color) {
+                    material.color.setHex(0x00e5ff);
+                }
+            });
+
+            copy.visible = true;
+            copy.updateMatrixWorld(true);
+
+            scene.add(copy);
+
+            return copy;
+        });
+
+        return previews;
     }
 
     function fadePendingCutObjects(objects) {
@@ -371,7 +448,7 @@
                 if (pendingCutPaste && Array.isArray(options.cutSources)) {
                     pendingCutObjects = options.cutSources.slice();
                 }
-                previewObjects = Utils.cloneForPreview(context, sourceObjects);
+                previewObjects = createCopyPreview(context, sourceObjects);
                 context.updateState({ isDrawing: true, basePoint });
                 context.setPrompt('PASTECLIP — Move cursor to insertion point and click:');
             } else {
@@ -386,7 +463,7 @@
 
             if (!basePoint) {
                 basePoint = point.clone();
-                previewObjects = Utils.cloneForPreview(context, sourceObjects);
+                previewObjects = createCopyPreview(context, sourceObjects);
                 context.updateState({ isDrawing: true, basePoint });
                 context.setPrompt('COPY — Move cursor to destination and click to place:');
                 return;
@@ -484,7 +561,7 @@
                 );
             }
 
-            previewObjects = Utils.cloneForPreview(context, sourceObjects);
+            previewObjects = createCopyPreview(context, sourceObjects);
             context.translateObjects(previewObjects, dx, dy, dz);
             previewDelta = { x: dx, y: dy, z: dz };
         },
@@ -503,7 +580,21 @@
                 dz - previewDelta.z
             );
 
+            // Diagnostic must be here, AFTER translateObjects().
+            console.log("COPY POSITION:", JSON.stringify({
+                dx,
+                dy,
+                dz,
+                local: previewObjects[0]?.position.toArray(),
+                world: previewObjects[0]
+                    ?.getWorldPosition(new THREE.Vector3()).toArray(),
+                visible: previewObjects[0]?.visible,
+                material: previewObjects[0]?.material?.type,
+                isMSDF: previewObjects[0]?.userData?.msdfTextPilot
+            }));
+
             previewDelta = { x: dx, y: dy, z: dz };
+
             context.setPrompt(
                 `COPY — X: ${context.formatValue(dx)} | Y: ${context.formatValue(dy)} | Z: ${context.formatValue(dz)} | Click to place`
             );

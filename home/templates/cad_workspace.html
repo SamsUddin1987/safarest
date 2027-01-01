@@ -973,6 +973,17 @@
 <script src="{% static 'js/cad/commands/draw/arc.js' %}?v=20261201-autocad-arc-radius-first-v41"></script>
 <script src="{% static 'js/cad/commands/draw/text.js' %}?v=20261123-5"></script>
 
+<!-- SAFAR EDGE MSDF TEXT PILOT -->
+<script>
+    window.SAFAR_EDGE_MSDF_ATLAS_URL =
+        "{% static 'fonts/noto-sans/msdf/noto-sans-atlas.png' %}";
+
+    window.SAFAR_EDGE_MSDF_JSON_URL =
+        "{% static 'fonts/noto-sans/msdf/noto-sans-atlas.json' %}";
+</script>
+
+<script src="{% static 'js/cad/renderers/cad-msdf-text-renderer.js' %}?v=20270101-msdf-pilot-2"></script>
+
 <!-- MODIFY COMMANDS -->
 <script src="{% static 'js/cad/core/modify-utils.js' %}?v=20261201-arc-methods-v36"></script>
 <script src="{% static 'js/cad/commands/modify/erase.js' %}?v=20261123-5"></script>
@@ -1044,7 +1055,7 @@
 <script src="{% static 'js/cad/io/cad-text-style.js' %}?v=20261202-v8-font-style-1"></script>
 
 <!-- KEYBOARD AND IMPORT -->
-<script src="{% static 'js/cad/interaction/cad-keyboard.js' %}?v=20261204-osnap-incremental-1"></script>
+<script src="{% static 'js/cad/interaction/cad-keyboard.js' %}?v=20270101-touchpad-zoom-1"></script>
 <script src="{% static 'js/cad/io/cad-import.js' %}?v=20261123-5"></script>
 <script src="{% static 'js/cad/io/cad-pdf-import.js' %}?v=20261223-pdf04-deferred-stream-progress-1"></script>
 

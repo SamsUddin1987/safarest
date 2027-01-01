@@ -45,22 +45,52 @@
     function cloneForPreview(context, sourceObjects) {
         const scene = context.getScene();
 
+        function preparePreview(object) {
+            if (object.material) {
+                const materials = Array.isArray(object.material)
+                    ? object.material
+                    : [object.material];
+
+                materials.forEach(material => {
+                    if (!material) return;
+
+                    const isMSDFText =
+                        object.userData?.msdfTextPilot === true;
+
+                    material.transparent = true;
+                    material.depthWrite = false;
+
+                    if (isMSDFText) {
+                        // Preserve the MSDF renderer's original depth behaviour.
+                        material.depthTest = false;
+
+                        // Change the preview colour using the actual shader uniform.
+                        if (material.uniforms?.uColor?.value) {
+                            material.uniforms.uColor.value.setHex(0x00e5ff);
+                        }
+
+                        return;
+                    }
+
+                    material.depthTest = true;
+                    material.opacity = 0.68;
+
+                    if (material.color) {
+                        material.color.setHex(0x00e5ff);
+                    }
+                });
+            }
+
+            object.children.forEach(preparePreview);
+        }
+
         return sourceObjects.map(source => {
             const copy = context.cloneObject(source);
-            const materials = Array.isArray(copy.material)
-                ? copy.material
-                : [copy.material];
 
-            materials.forEach(material => {
-                if (!material) return;
-                material.transparent = true;
-                material.opacity = 0.68;
-                material.depthWrite = false;
-                material.depthTest = true;
-                if (material.color) material.color.setHex(0x00e5ff);
-            });
+            preparePreview(copy);
 
             scene.add(copy);
+
             return copy;
         });
     }
@@ -70,12 +100,34 @@
 
         (objects || []).forEach(object => {
             scene.remove(object);
+
             object.traverse(child => {
-                if (child.geometry) child.geometry.dispose();
-                if (child.material) {
-                    if (Array.isArray(child.material)) child.material.forEach(material => { if (material.map) material.map.dispose(); material.dispose(); });
-                    else { if (child.material.map) child.material.map.dispose(); child.material.dispose(); }
+                if (child.geometry) {
+                    child.geometry.dispose();
                 }
+
+                if (!child.material) return;
+
+                const materials = Array.isArray(child.material)
+                    ? child.material
+                    : [child.material];
+
+                materials.forEach(material => {
+                    if (!material) return;
+
+                    // Dispose only textures specifically cloned for this preview.
+                    // Original TEXT textures and shared MSDF atlases are preserved.
+                    if (
+                        material.userData?.safarEdgePreviewOwnsMap === true &&
+                        material.map
+                    ) {
+                        material.map.dispose();
+                        material.map = null;
+                        delete material.userData.safarEdgePreviewOwnsMap;
+                    }
+
+                    material.dispose();
+                });
             });
         });
     }

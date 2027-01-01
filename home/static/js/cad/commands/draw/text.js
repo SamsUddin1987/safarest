@@ -25,27 +25,36 @@
 
         const canvas = document.createElement('canvas');
 
-        canvas.width = 256;
-        canvas.height = 64;
+        canvas.width = 2048;
+        canvas.height = 512;
 
         const ctx = canvas.getContext('2d');
 
-        if (!ctx) {
-            throw new Error('TEXT: Unable to create canvas context.');
-        }
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
 
         ctx.fillStyle = '#00ffcc';
-        ctx.font = 'bold 24px Consolas, monospace';
+        ctx.font = 'bold 192px Consolas, monospace';
+        ctx.textBaseline = 'alphabetic';
+        ctx.fillText(textValue, 80, 336);
 
-        ctx.fillText(textValue, 10, 42);
+        const texture = new THREE.CanvasTexture(canvas);
 
-        const texture =
-            new THREE.CanvasTexture(canvas);
+        texture.colorSpace = THREE.SRGBColorSpace;
+        texture.magFilter = THREE.LinearFilter;
+        texture.minFilter = THREE.LinearMipmapLinearFilter;
+        texture.generateMipmaps = true;
+        texture.anisotropy = renderer?.capabilities?.getMaxAnisotropy?.() || 1;
+        texture.needsUpdate = true;
 
-        const spriteMaterial =
-            new THREE.SpriteMaterial({
-                map: texture
-            });
+        const spriteMaterial = new THREE.SpriteMaterial({
+            map: texture,
+            color: 0xffffff,
+            transparent: true,
+            opacity: 1,
+            depthTest: false,
+            depthWrite: false,
+            toneMapped: false
+        });
 
         const sprite = new THREE.Sprite(spriteMaterial);
 
@@ -64,6 +73,20 @@
         };
 
         context.addEntity(sprite);
+
+        // Keep CAD text visible above drawing geometry.
+        sprite.material.color.setHex(0xffffff);
+        sprite.material.opacity = 1;
+        sprite.material.depthTest = false;
+        sprite.material.depthWrite = false;
+        sprite.material.toneMapped = false;
+        sprite.material.needsUpdate = true;
+
+        sprite.renderOrder = 1000;
+        sprite.visible = true;
+
+        sprite.updateMatrix();
+        sprite.updateMatrixWorld(true);
 
         return sprite;
     }

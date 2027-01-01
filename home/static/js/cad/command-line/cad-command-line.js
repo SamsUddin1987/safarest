@@ -1470,15 +1470,55 @@ function deleteSelectedObjects() {
     }
 
     const removed = [...selectedObjects];
+
     removed.forEach(obj => {
-        obj.material.color.setHex(obj.userData.originalColor || 0xffffff);
-        removeEntity(obj);   // geometry is kept so UNDO can bring it back
+        if (!obj) return;
+
+        // Restore original colour safely before deletion.
+        // Supports material arrays, grouped objects and MSDF materials.
+        const restoreMaterialColour = material => {
+            if (!material || !material.color ||
+                typeof material.color.setHex !== 'function') {
+                return;
+            }
+
+            const originalColor =
+                obj.userData && obj.userData.originalColor;
+
+            if (originalColor !== undefined) {
+                material.color.setHex(originalColor);
+            }
+        };
+
+        if (typeof obj.traverse === 'function') {
+            obj.traverse(child => {
+                if (Array.isArray(child.material)) {
+                    child.material.forEach(restoreMaterialColour);
+                } else {
+                    restoreMaterialColour(child.material);
+                }
+            });
+        } else {
+            if (Array.isArray(obj.material)) {
+                obj.material.forEach(restoreMaterialColour);
+            } else {
+                restoreMaterialColour(obj.material);
+            }
+        }
+
+        removeEntity(obj);
     });
 
     selectedObjects = [];
     hoverObject = null;
-    undoStack.push({ type: 'delete', objs: removed });
+
+    undoStack.push({
+        type: 'delete',
+        objs: removed
+    });
+
     redoStack = [];
+
     notify(`Erased ${removed.length} object(s). (Ctrl+Z to undo)`);
 }
 
